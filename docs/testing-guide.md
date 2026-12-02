@@ -1,0 +1,215 @@
+# 全流程测试指南（M1 → M2 → M3）
+
+| 文档属性 | 内容 |
+| --- | --- |
+| **文档版本** | v1.0 |
+| **适用范围** | 开发自测、并发集成测试、性能压测、全栈部署验收与灾备恢复验证 |
+| **关联文档** | [需求文档](requirements.md) · [系统设计文档](system-design.md) · [实现方案索引](implementation/README.md) |
+
+---
+
+## 一、测试环境拓扑与职责分工
+
+本项目测试采用**“本机写码与跑测试 + 远程 Docker 测试机托管依赖与全栈部署”**的两机协作模式，并配合实验室真实宿主机完成 M2 真机网络验证：
+
+```text
+┌────────────────────────────────────┐        ┌──────────────────────────────────────────┐
+│ 本地开发机（编写代码 / 跑 go test）   │        │ 远程测试机（如 njudilabTest, 4C4G / 40G） │
+│ - Go 1.23+ (实测 1.27.3)            │        │ - Debian 13 + Docker 26 + Compose v2     │
+│ - Node 20+ / npm (实测 24)          │        │ - 阶段开发期：只起依赖容器（PG / CK）     │
+│ - 无需本地装 Docker / PostgreSQL    │───LAN──▶│ - 阶段验收期：Compose 一键起 3 个独立容器 │
+└────────────────────────────────────┘        │   (postgres + backend + nginx)           │
+                                              └──────────────────────────────────────────┘
+```
+
+### 关键架构与资源注意事项
+1. **多容器编排，非单一大容器**：全栈验收与正式部署均通过同一份 `deploy/docker-compose.yml` 编排拉起 **3 个独立小容器**（`postgres`、`backend`、`nginx`）。本地文件卷 `/data/files` **只挂载给 `backend`**，`nginx` 无权访问磁盘文件目录。
+2. **4C 4G（无 Swap）测试机防 OOM 构建规范**：
+   - 构建镜像时**不要并行同时编译 Go 后端与 Vite 前端**，按顺序串行构建：
+     ```bash
+     docker compose -f deploy/docker-compose.yml build backend
+     docker compose -f deploy/docker-compose.yml build nginx
+     ```
+   - `deploy/frontend.Dockerfile` 构建阶段固定设置 `ENV NODE_OPTIONS="--max-old-space-size=2048"`；
+   - M3 测试用 ClickHouse 容器显式限制内存上限（`mem_limit: 1536m`），防止抢占宿主机内存触发 OOM；
+   - 多次反复构建后可定期执行 `docker builder prune -f` 释放 40 GB 磁盘中的历史缓存层。
+
+---
+
+## 二、测试前置准备与环境变量
+
+### 2.1 环境变量模板（`.env.test`，严禁提交至 Git）
+
+```dotenv
+# 数据库连接（开发期指向测试机暴露的 PG 端口；Compose 内部用服务名 postgres:5432）
+DB_DSN=postgres://njudilab:test_pass_change_me@<TEST_HOST_IP>:5432/njudilab_test?sslmode=disable
+
+# 认证与首个管理员引导
+JWT_SECRET=<至少32字节随机字符串>
+JWT_TTL_HOURS=24
+INIT_ADMIN_STUDENT_ID=admin001
+INIT_ADMIN_NAME=系统管理员
+INIT_ADMIN_PASSWORD=AdminPass123!
+NJU_SSO_ENABLED=false
+
+# 小组、文件与探活
+GROUP_MAX_MEMBERS=4
+FILE_STORAGE_DIR=/data/files
+MAX_PDF_SIZE_MB=50
+MAX_ATTACHMENT_SIZE_MB=200
+HIVE_ADDR=127.0.0.1:19000
+KAFKA_ADDR=127.0.0.1:19092
+DATASOURCE_PROBE_INTERVAL_SEC=30
+
+# M2/M3 启用：Base64 解码后恰好 32 字节（openssl rand -base64 32）
+CREDENTIAL_ENC_KEY=<openssl rand -base64 32 生成>
+JUDGE_WORKERS=6
+```
+
+### 2.2 网络包源建议
+- Go 模块代理：`GOPROXY=https://goproxy.cn,direct`
+- npm 镜像：按需在构建参数中配置 `https://registry.npmmirror.com`
+- Docker 镜像：M1 仅需 `postgres:16-alpine`、`nginx:1.27-alpine`、`golang:1.23-alpine`、`node:20-alpine`、`alpine:3.20`
+
+---
+
+## 三、M1（阶段一、二）全流程测试步骤
+
+M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验收期（M1-4）** 两步执行。
+
+### 3.1 第一步：仅启动测试数据库（M1-1 ~ M1-3 开发期）
+
+1. **在测试机启动 PostgreSQL 16 容器**：
+   ```bash
+   docker compose -f deploy/docker-compose.yml up -d postgres
+   docker compose -f deploy/docker-compose.yml ps   # 确认状态为 healthy
+   ```
+2. **在本机开发机直连测试库跑自动化集成测试**：
+   ```bash
+   export DB_DSN="postgres://njudilab:test_pass_change_me@<TEST_HOST_IP>:5432/njudilab_test?sslmode=disable"
+   go test -v -race ./...
+   ```
+3. **分步必验用例清单（对应 [phase-1-2.md](implementation/phase-1-2.md#L458-L497)）**：
+   - **M1-1（认证与名册）**：
+     - 空库执行 `0001` 迁移并自动创建首个 `ADMIN`；重启幂等不覆盖；缺引导参数且无管理员时 fail-fast 退出；
+     - CSV/XLSX 名册导入：同号同名自动去重、同号异名返回 `400` 与行号、原样重导 `updated=0`、更名重导同步更新已注册用户 `real_name`；
+     - 并发执行“名册更名 + 学生注册”，断言 `FOR SHARE` 锁保证姓名一致；
+     - 错学号/错姓名注册 `400`；中文密码超 72 **字节**被拒；管理员手建 `STUDENT` 自动同步名册；
+     - 登出、改密（新令牌可用、旧令牌 `401`）、改角色、重置密码后旧 JWT 均返回 `401`；2 并发降权最后一名 `ADMIN` 至少保留 1 名；`TA` 调用户/名册/自助建组均返 `403`。
+   - **M1-2（小组并发安全，全部在 PG 16 上断言最终 DB 成员、人数、组长与组号）**：
+     - 10 并发建组获得 `group_no = 1..10`；删除第 3 组后再建组复用到 `3`；
+     - 2 并发抢最后 1 个名额仅 1 人成功、另 1 人 `409`；同一用户并发加 2 组仅 1 次成功；
+     - “退组 vs 调人作用于同一人”仅一方成功、另一方 `409`；“删空组 vs 入组并发”无级联误删；助教建空组首人入组自动任 `leader_id`；调入满组返 `409`；
+     - 校验登录、`/api/user/me`、`/api/groups`、`/api/groups/my`、建组/入组响应均不含 `expected_watermarks`；
+     - 用真实 `TA` 会话通过 `GET /api/admin/groups?include_candidates=true` 选取未分组学生完成编组、调人、锁解锁与批量导水印。
+   - **M1-3（升级迁移、受控文件流、探活与压测）**：
+     - 从**已有用户与小组数据的 `0001` 库**升级至 `0002`，验证实验创建、全量更新（清 `deadline`/`score_cap`/归档与解归档）、删除闭环；归档实验对学生四条读路径均返 `404`；
+     - 伪造 `.pdf` 魔数拦截 `400`、超大小 `413`；同实验重复上传相同内容 PDF 或 DB 更新失败后，当前版本仍完整可读；
+     - 启动两个本地 mock TCP 监听端口，验证 30s 探活在线/离线切换与 `kafka_group_id` 渲染；
+     - **NFR-01 性能压测**：预置 150 学生、50 小组、5 实验，使用 150 个已登录会话 JWT、30 个同时在途并发请求持续 60s 混合请求 `GET /api/experiments`、`GET /api/groups`、`GET /api/datasource/status`，记录请求总数、错误数（须为 `0`）与 P95 延迟（须 ≤ `500ms`）。
+
+### 3.2 第二步：全栈 3 容器拉起与浏览器验收（M1-4）
+
+1. **同步代码至测试机，串行构建并拉起全部 3 个独立容器**：
+   ```bash
+   docker compose -f deploy/docker-compose.yml build backend
+   docker compose -f deploy/docker-compose.yml build nginx
+   docker compose -f deploy/docker-compose.yml up -d
+   docker compose -f deploy/docker-compose.yml ps
+   ```
+2. **命令行边界核查（经 Nginx 入口请求）**：
+   ```bash
+   # 1. 验证 Nginx 无法直出本地文件卷（应返回 404 或 SPA 首页而非文件内容）
+   curl -i http://<TEST_HOST_IP>/data/files/experiments/1/test.pdf
+
+   # 2. 验证未鉴权 PDF 请求被拒（401）
+   curl -i http://<TEST_HOST_IP>/api/experiments/1/pdf
+
+   # 3. 验证带 Bearer Token 的 PDF Range 分段请求（206 + Content-Range + 精确 1024 字节）
+   curl -i -H "Authorization: Bearer <TOKEN>" -H "Range: bytes=0-1023" \
+     http://<TEST_HOST_IP>/api/experiments/1/pdf
+   ```
+3. **浏览器端端到端验收（从开发机浏览器访问 `http://<TEST_HOST_IP>`）**：
+   - 管理员登录 → 导入名册 → 2 名学生双字段注册 → 建组/按列表与组号入组；
+   - 真实 `TA` 登录 → 仅见小组管理菜单，从候选列表将未分组学生编入小组；强行访问 `/admin/users` 被拒；
+   - 管理员发布含 `<script>alert(1)</script>`、`<img src=x onerror=alert(1)>`、代码块、PDF 与中文名 `.zip` 附件的《数据集成作业三》；
+   - 学生浏览实验详情页：
+     - 打开 DevTools 检查最终 DOM，确认所有 `<script>`、`onerror`、`javascript:` 属性已被 DOMPurify 移除；
+     - 点击高亮代码块复制按钮，粘贴核对原文逐字一致（同时验证在非 HTTPS 的 `http://<TEST_HOST_IP>` 上下文下降级复制生效）；
+     - 翻页/缩放 PDF 确认 Network 中产生 `206 Partial Content` 分段请求；
+     - 下载中文名附件并校验文件名与 SHA-256 完整；确认数据源卡片展示 `group_student_01`；
+   - 在 Chrome、Edge、Firefox、Safari 桌面版抽测 PDF 翻页与复制功能。
+
+---
+
+## 四、M2（阶段三）全流程测试步骤
+
+M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机平台机制验证（M2-1 ~ M2-3）**。
+
+### 4.1 M2-0：实验室单台真实宿主机编码前置验证
+1. 确认 5 台宿主机真实 IP、学生入口 IP、外层 NAT 模式（A 或 B）及 `172.28.0.0/16` 与校内路由无冲突；
+2. 离线导入 `lab-base:ubuntu2204-v1` 与 `nginx:1.27-alpine`，配置 Docker daemon mTLS `:2376` 并校验服务端证书；
+3. 执行 `deploy/host-init/init_host.sh` 初始化 `lab_net`（`enable_icc=false`）、`current -> releases/v0` 软链与防火墙规则（重启后验证防火墙持久化）；
+4. 实测网关 `v0 → v1` 首次切换与真实 TCP 转发、从学生网络 SSH 长连接登录、DNS 与校内源 `mirrors.nju.edu.cn` 访问、容器内 Spark 读 1 张远程 Hive 表（`192.168.0.216:10000`）及消费 1 条远程 Kafka 记录（`192.168.0.216:9092`），留存记录供其余 4 台宿主机复用。
+
+### 4.2 M2-1 ~ M2-3：测试机机制与故障恢复验证
+*(在 `njudilabTest` 上测试时，将 `lab_hosts` 配额临时调小为 `cpu_limit_cores=1, memory_limit_mb=512`，容器内用轻量 Python/BusyBox HTTP 服务监听 `0.0.0.0:8081` 模拟 Flink UI。)*
+
+1. **升级迁移与镜像安全（M2-1）**：
+   - 从带真实数据的 `0002` 库升级至 `0003`；
+   - 开通 2 个测试容器：验证两组 SSH 主机指纹不同、同容器重启指纹不变且学生自改密码不被覆盖；执行 `docker inspect <cid>` 确认 `Config.Env` 中无明文密码；
+   - 验证 `EnvGroupProtector` 冻结 `PROVISIONING` 期间成员变更，且已开环境组禁止解锁/退组解散/删空组。
+2. **并发开通、故障注入与 4 步热发布（M2-2）**：
+   - 同组并发重复点击开通仅留 1 个环境；两组并发争抢宿主机最后 1 席仅 1 组成功；
+   - **三类崩溃恢复实测**：分别在① `PROVISIONING` 预占后、② `RESETTING` 删旧容器后、③ 网关 `reload` 成功但写回 `applied` 前强杀后端进程，重启后逐一核对 **DB 状态、远端 Docker 容器、实际 TCP 转发** 三方一致；
+   - **热改端口与回滚实测**：保持一条活跃 SSH 连接，同机两组并发保存 `PUT /api/env/ports`，验证 3s 内新端口可访问且 SSH 不断线；故意在宿主机预占某目标端口触发 reload 失败，验证已确认回滚（`50002`）与故意破坏回滚后返回未确认告警（`50003`）及页面展示；尝试改 `base+0~2` 或组外端口返 `400`。
+3. **无损静态回退与隔离（M2-3）**：
+   - 执行“托管 → 切 `managed=false` 录入 `static_override` → 切回 `managed=true`”，验证静态期间调用启停/重置/改端口全部返 `40302`，切回托管后原容器、初始密码、端口映射与 `/workspace` 完好无损；
+   - 验证两学生容器互 ping 与跨组端口（按 `20000 + g*20` 公式）不可达、容器无法访问宿主机 `:2376` 与管理 SSH；执行带二次确认的容器重置，验证系统盘恢复空白且 `/workspace` 数据留存。
+
+---
+
+## 五、M3（阶段四、五）全流程测试步骤
+
+### 5.1 启动临时 ClickHouse 测试库（测试机）
+在 `njudilabTest` 启动一个限内存的测试 ClickHouse 容器（例如 `mem_limit: 1536m`，暴露 HTTP `8123` 映射到测试组 `base+1` 或静态端点），按课程实际 MergeTree DDL 建表、灌入含刻意重复/全空/脏数据的教学样本，并创建带最小只读权限的测试账号。
+
+### 5.2 M3-1 ~ M3-2：预检、双模评测与 10 组并发压测
+1. **迁移与连接预检（M3-1）**：
+   - 从带数据的 `0003` 库升级至 `0004`（验证 `experiments.test_unit_id` 与 `submissions` 复合快照外键成功建立）；
+   - 用真实只读账号实测：控制台无 `experiment_id` 预检成功、提交弹窗三阶段预检（连通失败/认证失败/缺失表名/全匹配）、整次耗时 ≤ 3s、`3s` 冷却限流 `42901`、数据库零提交记录。
+2. **双模正确性、并发与边界（M3-2）**：
+   - **无托管容器小组**完成离线 CSV 提交并自动锁组；两组连续上传同名表不同数据的离线 CSV，验证每任务独立 `:memory:` SQLite 零串数据；
+   - 用“同表多分片、空表、缺表、重复汇总行”样本核对在线 ClickHouse 与离线 SQLite 逐项得分完全一致且同满分；确认水印诊断不泄露预期原文；
+   - **选版与状态边界**：验证有效 `0` 分优于 `NOT_TESTED`、全未测选最新、规则更新后旧入队任务重启仍按旧快照执行、`SYSTEM_ERROR` 与有效 `0` 分区分、重测中并发写回与人工切版无死锁/无旧 `run_seq` 覆盖、服务优雅停机不误标超时、15s 预算耗尽后独立上下文成功写回终态不卡 `TESTING`；验证超期后学生提交/首次测/重测均返 `40303`、非本组触发 `POST /api/judge/run` 返 `40301`。
+   - **10 组并发性能压测**：在线、离线模式分别用 **10 组并发**同时触发典型作业三规则（1 水印 + 10 SQL、离线 CSV ≤ 20MB），从 `submissions` 的 `queued_at`、`started_at`、`judged_at` 分别统计排队、纯执行、终态写回三段耗时，验证纯执行 ≤ `5s`、P95 端到端 ≤ `15s`。
+
+### 5.3 M3-3 ~ M3-4：批阅导出与灾备恢复验证
+1. **批阅与归属冲突（M3-3）**：
+   - 验证全宽 PDF 翻页、源码下载与非本组学生访问 `/api/submissions/:id/{report,code}` 返回 `40301`；
+   - 模拟打开批阅页后同组重测，提交旧 `expected_run_seq` 被 `40910` 拦截；
+   - 覆盖同组先后批两版切正式版、批后调组导致同生跨两组时分别测试 `conflict_resolutions` 选择“保留原组”与“移交本组”；
+   - 构造覆盖“未注册、未入组、零提交、未测试、系统异常、未批阅、已批零分、多版本最高分、批后调组裁定、个人系数微调”的全场景测试名册，逐人比对导出 CSV、XLSX 与学生端页面，确认三方对同一学号的归属、状态与最终得分 100% 一致。
+2. **全栈生产部署与配套灾备恢复（M3-4）**：
+   - 从空环境一键拉起中心 `deploy/docker-compose.yml` 配合宿主机清单端到端走通 `UC-01 ~ UC-06`；
+   - 执行 `deploy/scripts/backup_restore.sh` 在一致性时点完成 PostgreSQL + `/data/files` 备份（并妥善留存独立的 `CREDENTIAL_ENC_KEY`）；
+   - 清空容器与数据卷后执行恢复，验证所有既有提交 PDF/源码、成绩快照完整可读，且独立密钥可正确解密既有 SSH 与 ClickHouse 凭据。
+
+---
+
+## 六、常用测试运维与清理命令参考
+
+```bash
+# 查看三容器运行状态与实时日志
+docker compose -f deploy/docker-compose.yml ps
+docker compose -f deploy/docker-compose.yml logs -f backend
+
+# 进入测试数据库快速核对表数据
+docker compose -f deploy/docker-compose.yml exec postgres psql -U njudilab -d njudilab_test
+
+# 彻底清空测试库与测试文件卷（重新跑空库迁移验收前执行）
+docker compose -f deploy/docker-compose.yml down -v
+
+# 清理 Docker 构建缓存（40GB 磁盘定期释放空间）
+docker builder prune -f
+```
