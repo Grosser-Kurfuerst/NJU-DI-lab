@@ -1,0 +1,18 @@
+# 本地环境与密钥
+.env
+.env.*
+!.env.example
+
+# 构建产物
+/bin/
+*.test
+
+# 文件存储卷
+/data/
+
+# 前端
+web/node_modules/
+web/dist/
+
+# 系统文件
+.DS_Store

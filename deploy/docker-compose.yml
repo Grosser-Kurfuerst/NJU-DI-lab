@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-njudilab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-test_pass_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-njudilab_test}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-njudilab} -d ${POSTGRES_DB:-njudilab_test}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  pgdata:
