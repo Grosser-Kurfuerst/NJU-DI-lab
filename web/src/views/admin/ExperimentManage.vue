@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Document, FolderOpened, Plus, Upload } from '@element-plus/icons-vue'
 import {
   createExperiment,
   deleteExperiment,
@@ -9,7 +10,7 @@ import {
   type ExperimentInput,
 } from '@/api/admin'
 import { getExperiment, listExperiments } from '@/api/experiment'
-import { errorMessage } from '@/api/http'
+import { errorMessage, isForbiddenHandled } from '@/api/http'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import type { ExperimentSummary } from '@/api/types'
 
@@ -20,9 +21,15 @@ const editingId = ref<number | null>(null)
 const preview = ref(false)
 const saving = ref(false)
 let editSeq = 0
+
 const form = reactive({
-  category: '', title: '', description: '', markdown_content: '',
-  eval_mode: 'BOTH', auto_max_score: 60, manual_max_score: 40,
+  category: '',
+  title: '',
+  description: '',
+  markdown_content: '',
+  eval_mode: 'BOTH',
+  auto_max_score: 60,
+  manual_max_score: 40,
   score_cap: undefined as number | undefined,
   deadline: null as Date | null,
   archived: false,
@@ -33,14 +40,18 @@ const uploadTarget = ref<ExperimentSummary | null>(null)
 const uploadKind = ref<'pdf' | 'attachment'>('pdf')
 const uploadFile = ref<File | null>(null)
 const uploadPercent = ref(0)
+const uploading = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
+
+const publishedCount = computed(() => items.value.filter((i) => !i.archived).length)
+const archivedCount = computed(() => items.value.filter((i) => i.archived).length)
 
 async function load() {
   loading.value = true
   try {
     items.value = await listExperiments({ include_archived: true })
   } catch (error) {
-    ElMessage.error(errorMessage(error))
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
     loading.value = false
   }
@@ -50,9 +61,16 @@ function openCreate() {
   editSeq++
   editingId.value = null
   Object.assign(form, {
-    category: '', title: '', description: '', markdown_content: '',
-    eval_mode: 'BOTH', auto_max_score: 60, manual_max_score: 40,
-    score_cap: undefined, deadline: null, archived: false,
+    category: '',
+    title: '',
+    description: '',
+    markdown_content: '',
+    eval_mode: 'BOTH',
+    auto_max_score: 60,
+    manual_max_score: 40,
+    score_cap: undefined,
+    deadline: null,
+    archived: false,
   })
   preview.value = false
   dialogVisible.value = true
@@ -79,7 +97,7 @@ async function openEdit(item: ExperimentSummary) {
     preview.value = false
     dialogVisible.value = true
   } catch (error) {
-    ElMessage.error(errorMessage(error))
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   }
 }
 
@@ -112,7 +130,7 @@ async function save() {
     dialogVisible.value = false
     await load()
   } catch (error) {
-    ElMessage.error(errorMessage(error))
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
     saving.value = false
   }
@@ -120,12 +138,12 @@ async function save() {
 
 async function remove(item: ExperimentSummary) {
   try {
-    await ElMessageBox.confirm(`确认删除实验「${item.title}」？`, '删除实验')
+    await ElMessageBox.confirm(`确认永久删除实验「${item.title}」及其全部文件？`, '删除实验', { type: 'warning' })
     await deleteExperiment(item.id)
     ElMessage.success('实验已删除')
     await load()
   } catch (error) {
-    if (error !== 'cancel') ElMessage.error(errorMessage(error))
+    if (error !== 'cancel' && !isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   }
 }
 
@@ -145,9 +163,10 @@ function pickFile(event: Event) {
 
 async function submitUpload() {
   if (!uploadTarget.value || !uploadFile.value) {
-    ElMessage.error('请选择文件')
+    ElMessage.error('请选择要上传的文件')
     return
   }
+  uploading.value = true
   try {
     await uploadExperimentFile(uploadTarget.value.id, uploadKind.value, uploadFile.value, (percent) => {
       uploadPercent.value = percent
@@ -157,7 +176,9 @@ async function submitUpload() {
     if (fileInput.value) fileInput.value.value = ''
     await load()
   } catch (error) {
-    ElMessage.error(errorMessage(error))
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+  } finally {
+    uploading.value = false
   }
 }
 
@@ -166,110 +187,321 @@ onMounted(load)
 
 <template>
   <div>
-    <div class="toolbar">
-      <h2>实验管理</h2>
-      <el-button type="primary" @click="openCreate">新建实验</el-button>
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">实验管理</h1>
+        <p class="page-subtitle">发布与维护各阶段实验文档，独立上传或替换受控 PDF 与附件压缩包</p>
+      </div>
+      <div class="page-actions">
+        <el-button type="primary" @click="openCreate">
+          <el-icon><Plus /></el-icon>
+          <span>新建实验</span>
+        </el-button>
+      </div>
     </div>
 
-    <el-table v-loading="loading" :data="items" border>
-      <el-table-column prop="title" label="标题" />
-      <el-table-column prop="category" label="分类" width="130" />
-      <el-table-column prop="eval_mode" label="模式" width="100" />
-      <el-table-column label="实验文档" width="170">
-        <template #default="{ row }">
-          <el-tag v-if="row.has_pdf" size="small">PDF</el-tag>
-          <el-tag v-if="row.has_attachment" size="small" type="success">附件</el-tag>
-        </template>
-      </el-table-column>
-      <el-table-column label="截止时间" width="180">
-        <template #default="{ row }">{{ row.deadline ? new Date(row.deadline).toLocaleString() : '未设置' }}</template>
-      </el-table-column>
-      <el-table-column label="状态" width="90">
-        <template #default="{ row }">
-          <el-tag :type="row.archived ? 'info' : 'success'">{{ row.archived ? '归档' : '发布' }}</el-tag>
-        </template>
-      </el-table-column>
-      <el-table-column label="操作" width="330">
-        <template #default="{ row }">
-          <el-button size="small" @click="openEdit(row)">编辑</el-button>
-          <el-button size="small" @click="openUpload(row, 'pdf')">上传 PDF</el-button>
-          <el-button size="small" @click="openUpload(row, 'attachment')">上传附件</el-button>
-          <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
-        </template>
-      </el-table-column>
-    </el-table>
+    <div class="stat-grid">
+      <div class="stat-card">
+        <div class="stat-label">实验总数</div>
+        <div class="stat-value">{{ items.length }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">已发布</div>
+        <div class="stat-value">{{ publishedCount }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">已归档</div>
+        <div class="stat-value">{{ archivedCount }}</div>
+      </div>
+    </div>
 
-    <el-dialog v-model="dialogVisible" :title="editingId === null ? '新建实验' : '编辑实验'" width="760px" top="5vh">
-      <el-form label-width="110px">
-        <el-form-item label="分类"><el-input v-model="form.category" maxlength="64" /></el-form-item>
-        <el-form-item label="标题"><el-input v-model="form.title" maxlength="128" /></el-form-item>
-        <el-form-item label="简介"><el-input v-model="form.description" type="textarea" :rows="2" /></el-form-item>
-        <el-form-item label="评测模式">
-          <el-select v-model="form.eval_mode">
-            <el-option label="ONLINE" value="ONLINE" />
-            <el-option label="OFFLINE" value="OFFLINE" />
-            <el-option label="BOTH" value="BOTH" />
-          </el-select>
+    <div class="surface-card table-wrap">
+      <el-table v-loading="loading" :data="items">
+        <el-table-column label="实验" min-width="220">
+          <template #default="{ row }">
+            <div class="exp-name">{{ row.title }}</div>
+            <div class="exp-cat">{{ row.category }} · {{ row.eval_mode }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="分值设置" width="160">
+          <template #default="{ row }">
+            <span class="tabular">{{ row.auto_max_score }} + {{ row.manual_max_score }}</span>
+            <span v-if="row.score_cap" class="cap tabular">（顶 {{ row.score_cap }}）</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="文档与附件" min-width="200">
+          <template #default="{ row }">
+            <div class="files-cell">
+              <span v-if="row.has_pdf" class="file-pill" :title="row.pdf_filename">
+                <el-icon><Document /></el-icon>{{ row.pdf_filename || 'PDF' }}
+              </span>
+              <span v-if="row.has_attachment" class="file-pill zip" :title="row.attachment_filename">
+                <el-icon><FolderOpened /></el-icon>{{ row.attachment_filename || '附件' }}
+              </span>
+              <span v-if="!row.has_pdf && !row.has_attachment" class="muted">仅 Markdown</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="截止时间" width="180">
+          <template #default="{ row }">
+            <span class="tabular">{{ row.deadline ? new Date(row.deadline).toLocaleString('zh-CN', { hour12: false }) : '未设置' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="90">
+          <template #default="{ row }">
+            <el-tag :type="row.archived ? 'info' : 'success'" effect="light" size="small">
+              {{ row.archived ? '归档' : '发布' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="320" align="right">
+          <template #default="{ row }">
+            <el-button size="small" plain @click="openEdit(row)">编辑</el-button>
+            <el-button size="small" plain @click="openUpload(row, 'pdf')">PDF</el-button>
+            <el-button size="small" plain @click="openUpload(row, 'attachment')">附件</el-button>
+            <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <el-dialog v-model="dialogVisible" :title="editingId === null ? '新建实验' : '编辑实验'" width="820px" top="4vh">
+      <el-form label-position="top">
+        <div class="form-row">
+          <el-form-item label="阶段 / 分类">
+            <el-input v-model="form.category" maxlength="64" placeholder="如：第一阶段 · 批处理集成" />
+          </el-form-item>
+          <el-form-item label="实验标题">
+            <el-input v-model="form.title" maxlength="128" placeholder="如：数据集成作业三" />
+          </el-form-item>
+        </div>
+
+        <el-form-item label="简介摘要">
+          <el-input v-model="form.description" type="textarea" :rows="2" placeholder="展示在实验大厅卡片上的简短介绍" />
         </el-form-item>
-        <el-form-item label="自动/人工分">
-          <div class="scores">
-            <el-input-number v-model="form.auto_max_score" :min="0" />
-            <el-input-number v-model="form.manual_max_score" :min="0" />
-          </div>
-        </el-form-item>
-        <el-form-item label="分数封顶">
-          <el-input-number v-model="form.score_cap" :min="0.01" :step="0.5" placeholder="不封顶" />
-        </el-form-item>
-        <el-form-item label="截止时间">
-          <el-date-picker v-model="form.deadline" type="datetime" placeholder="留空为不设置" />
-        </el-form-item>
-        <el-form-item v-if="editingId !== null" label="归档">
-          <el-switch v-model="form.archived" />
-        </el-form-item>
-        <el-form-item label="Markdown">
+
+        <div class="form-row-4">
+          <el-form-item label="评测模式">
+            <el-select v-model="form.eval_mode" style="width: 100%">
+              <el-option label="BOTH（在线/离线）" value="BOTH" />
+              <el-option label="ONLINE（在线）" value="ONLINE" />
+              <el-option label="OFFLINE（离线）" value="OFFLINE" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="自动评测满分">
+            <el-input-number v-model="form.auto_max_score" :min="0" :max="9999.99" style="width: 100%" />
+          </el-form-item>
+          <el-form-item label="人工批阅满分">
+            <el-input-number v-model="form.manual_max_score" :min="0" :max="9999.99" style="width: 100%" />
+          </el-form-item>
+          <el-form-item label="分数封顶（可选）">
+            <el-input-number
+              v-model="form.score_cap"
+              :min="0.01"
+              :max="9999.99"
+              :step="0.5"
+              placeholder="不封顶"
+              style="width: 100%"
+            />
+          </el-form-item>
+        </div>
+
+        <div class="form-row">
+          <el-form-item label="截止时间（留空清除）">
+            <el-date-picker v-model="form.deadline" type="datetime" placeholder="选择截止时间" style="width: 100%" />
+          </el-form-item>
+          <el-form-item v-if="editingId !== null" label="归档状态">
+            <div class="archive-switch">
+              <el-switch v-model="form.archived" />
+              <span class="muted">{{ form.archived ? '已归档（对学生四条读路径隐藏）' : '正常发布（对全班学生可见）' }}</span>
+            </div>
+          </el-form-item>
+        </div>
+
+        <el-form-item label="Markdown 实验指导正文">
           <div class="md-editor">
             <div class="md-head">
-              <el-button size="small" @click="preview = !preview">{{ preview ? '编辑' : '预览' }}</el-button>
+              <span class="muted">支持代码块语法高亮与自动 DOMPurify 安全清洗</span>
+              <el-button size="small" @click="preview = !preview">{{ preview ? '返回编辑' : '安全预览' }}</el-button>
             </div>
-            <el-input v-if="!preview" v-model="form.markdown_content" type="textarea" :rows="12" />
-            <MarkdownViewer v-else :content="form.markdown_content" />
+            <el-input
+              v-if="!preview"
+              v-model="form.markdown_content"
+              type="textarea"
+              :rows="12"
+              class="mono-input"
+              placeholder="# 实验目标&#10;&#10;在此编写 Markdown 指导文档…"
+            />
+            <div v-else class="md-preview">
+              <MarkdownViewer :content="form.markdown_content" />
+            </div>
           </div>
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <el-button type="primary" :loading="saving" @click="save">保存实验</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="uploadVisible" :title="uploadKind === 'pdf' ? '上传实验 PDF' : '上传附件'" width="480px">
-      <input ref="fileInput" type="file" :accept="uploadKind === 'pdf' ? '.pdf' : '.zip,.tar.gz,.tgz'" @change="pickFile" />
+    <el-dialog v-model="uploadVisible" :title="uploadKind === 'pdf' ? '上传实验 PDF 文档' : '上传实验附件压缩包'" width="480px">
+      <p class="dialog-hint">
+        目标实验：<strong>{{ uploadTarget?.title }}</strong>（{{
+          uploadKind === 'pdf' ? '仅支持真实 %PDF- 魔数，上限 50MB' : '仅支持 .zip / .tar.gz / .tgz，上限 200MB'
+        }}）
+      </p>
+      <label class="file-drop">
+        <input
+          ref="fileInput"
+          type="file"
+          :accept="uploadKind === 'pdf' ? '.pdf' : '.zip,.tar.gz,.tgz'"
+          @change="pickFile"
+        />
+        <el-icon class="drop-icon"><Upload /></el-icon>
+        <span>{{ uploadFile ? uploadFile.name : '点击选择本地文件' }}</span>
+      </label>
       <el-progress v-if="uploadPercent > 0" :percentage="uploadPercent" class="progress" />
       <template #footer>
         <el-button @click="uploadVisible = false">取消</el-button>
-        <el-button type="primary" @click="submitUpload">上传</el-button>
+        <el-button type="primary" :loading="uploading" @click="submitUpload">开始上传</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <style scoped>
-.toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.table-wrap {
+  padding: 6px;
 }
-.scores {
+
+.exp-name {
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.exp-cat {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.cap {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.files-cell {
   display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.file-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: var(--surface-muted);
+  color: var(--ink-secondary);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-pill.zip {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.muted {
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 12px;
 }
+
+.form-row-4 {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr 1fr 1fr;
+  gap: 12px;
+}
+
+.archive-switch {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+}
+
 .md-editor {
   width: 100%;
 }
+
 .md-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   margin-bottom: 8px;
 }
+
+.mono-input :deep(textarea) {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.md-preview {
+  border: 1px solid var(--line-subtle);
+  border-radius: 8px;
+  padding: 16px 20px;
+  min-height: 220px;
+  max-height: 400px;
+  overflow-y: auto;
+  background: #ffffff;
+}
+
+.dialog-hint {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.file-drop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 16px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.file-drop:hover {
+  border-color: var(--nju-purple);
+  background: var(--nju-purple-soft);
+}
+
+.file-drop input {
+  display: none;
+}
+
+.drop-icon {
+  font-size: 24px;
+  color: var(--nju-purple);
+}
+
 .progress {
-  margin-top: 12px;
+  margin-top: 14px;
 }
 </style>

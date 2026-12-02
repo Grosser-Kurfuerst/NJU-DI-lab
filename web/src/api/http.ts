@@ -1,9 +1,14 @@
 import axios, { type AxiosRequestConfig } from 'axios'
 
 let unauthorizedHandler: (() => void) | null = null
+let forbiddenHandler: ((message: string) => void) | null = null
 
 export function setUnauthorizedHandler(handler: () => void) {
   unauthorizedHandler = handler
+}
+
+export function setForbiddenHandler(handler: (message: string) => void) {
+  forbiddenHandler = handler
 }
 
 export const http = axios.create({ baseURL: '/api', timeout: 60000 })
@@ -21,6 +26,10 @@ http.interceptors.response.use(
     if (status === 401) {
       localStorage.removeItem('token')
       unauthorizedHandler?.()
+    } else if (status === 403) {
+      const msg = error.response?.data?.message || '当前角色无权执行该操作'
+      forbiddenHandler?.(msg)
+      ;(error as { __handled403?: boolean }).__handled403 = true
     }
     return Promise.reject(error)
   },
@@ -51,6 +60,10 @@ export async function put<T>(url: string, body?: unknown): Promise<T> {
 export async function del<T>(url: string): Promise<T> {
   const { data } = await http.delete<Envelope<T>>(url)
   return data.data
+}
+
+export function isForbiddenHandled(error: unknown): boolean {
+  return Boolean((error as { __handled403?: boolean } | null)?.__handled403)
 }
 
 export function errorMessage(error: unknown): string {

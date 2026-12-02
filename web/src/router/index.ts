@@ -58,6 +58,7 @@ router.beforeEach(async (to) => {
   }
   const roles = to.meta.roles as string[] | undefined
   if (roles && auth.user && !roles.includes(auth.user.role)) {
+    ElMessage.warning('无权访问该页面')
     return '/experiments'
   }
   return true

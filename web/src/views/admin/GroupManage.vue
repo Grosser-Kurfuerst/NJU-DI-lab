@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Plus, Search, Switch, Upload } from '@element-plus/icons-vue'
 import {
   createAdminGroup,
   deleteAdminGroup,
@@ -9,7 +10,7 @@ import {
   moveMember,
   setGroupLock,
 } from '@/api/admin'
-import { errorMessage } from '@/api/http'
+import { errorMessage, isForbiddenHandled } from '@/api/http'
 import type { AdminGroup, StudentCandidate } from '@/api/types'
 
 const groups = ref<AdminGroup[]>([])
@@ -18,6 +19,7 @@ const loading = ref(false)
 const query = reactive({ keyword: '', locked: 'all' })
 
 const ungrouped = computed(() => candidates.value.filter((item) => item.group_id === null))
+const lockedCount = computed(() => groups.value.filter((g) => g.locked).length)
 
 const createVisible = ref(false)
 const createForm = reactive({ name: '', member_ids: [] as number[] })
@@ -39,7 +41,7 @@ async function load() {
     groups.value = data.groups
     candidates.value = data.candidates || []
   } catch (error) {
-    ElMessage.error(errorMessage(error))
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
     loading.value = false
   }
@@ -58,7 +60,7 @@ async function submitCreate() {
     createVisible.value = false
     await load()
   } catch (error) {
-    ElMessage.error(errorMessage(error))
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   }
 }
 
@@ -80,32 +82,34 @@ async function submitMove() {
   const target = moveForm.target === '__none__' ? null : Number(moveForm.target)
   try {
     await moveMember(moveForm.user_id, target)
-    ElMessage.success('调人成功')
+    ElMessage.success('成员调整成功')
     moveVisible.value = false
     await load()
   } catch (error) {
-    ElMessage.error(errorMessage(error))
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   }
 }
 
 async function toggleLock(group: AdminGroup) {
   try {
     await setGroupLock(group.id, !group.locked)
-    ElMessage.success(group.locked ? '已解锁' : '已锁定')
+    ElMessage.success(group.locked ? '已解锁小组' : '已锁定小组')
     await load()
   } catch (error) {
-    ElMessage.error(errorMessage(error))
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   }
 }
 
 async function removeGroup(group: AdminGroup) {
   try {
-    await ElMessageBox.confirm(`确认删除第 ${group.group_no} 组「${group.name}」？仅空组可删除。`, '删除小组')
+    await ElMessageBox.confirm(`确认删除第 ${group.group_no} 组「${group.name}」？仅未锁定空组可删除。`, '删除小组', {
+      type: 'warning',
+    })
     await deleteAdminGroup(group.id)
     ElMessage.success('小组已删除')
     await load()
   } catch (error) {
-    if (error !== 'cancel') ElMessage.error(errorMessage(error))
+    if (error !== 'cancel' && !isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   }
 }
 
@@ -129,13 +133,17 @@ async function submitWatermarks() {
       if (!Array.isArray(parsed)) throw new Error('JSON 必须为数组')
       await importWatermarks(parsed)
     }
-    ElMessage.success('水印已导入')
+    ElMessage.success('Kafka 水印已导入')
     watermarkVisible.value = false
     watermarkFile.value = null
     if (watermarkInput.value) watermarkInput.value.value = ''
     await load()
   } catch (error) {
-    ElMessage.error(error instanceof SyntaxError ? 'JSON 格式错误' : errorMessage(error))
+    if (error instanceof SyntaxError) {
+      ElMessage.error('JSON 格式错误')
+    } else if (!isForbiddenHandled(error)) {
+      ElMessage.error(errorMessage(error))
+    }
   }
 }
 
@@ -144,63 +152,135 @@ onMounted(load)
 
 <template>
   <div>
-    <h2>小组管理</h2>
-    <div class="toolbar">
-      <el-input v-model="query.keyword" placeholder="组号/名称" class="search" clearable @keyup.enter="load" />
-      <el-select v-model="query.locked" class="select" @change="load">
-        <el-option label="全部" value="all" />
-        <el-option label="已锁定" value="locked" />
-        <el-option label="未锁定" value="open" />
-      </el-select>
-      <el-button @click="load">查询</el-button>
-      <el-button type="primary" @click="openCreate">强制建组</el-button>
-      <el-button @click="openMove">调人</el-button>
-      <el-button @click="openWatermark">导入水印</el-button>
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">小组管理</h1>
+        <p class="page-subtitle">查看全班实验小组与成员明细，支持强制建组、跨组调人、锁定状态控制与 Kafka 水印导入</p>
+      </div>
+      <div class="page-actions">
+        <el-button @click="openWatermark">
+          <el-icon><Upload /></el-icon>
+          <span>导入水印</span>
+        </el-button>
+        <el-button @click="openMove">
+          <el-icon><Switch /></el-icon>
+          <span>调整成员</span>
+        </el-button>
+        <el-button type="primary" @click="openCreate">
+          <el-icon><Plus /></el-icon>
+          <span>强制建组</span>
+        </el-button>
+      </div>
     </div>
 
-    <el-table v-loading="loading" :data="groups" border>
-      <el-table-column type="expand">
-        <template #default="{ row }">
-          <div class="expand">
-            <el-table :data="row.members" size="small" border>
-              <el-table-column prop="student_id" label="学号" width="140" />
-              <el-table-column prop="real_name" label="姓名" width="140" />
-              <el-table-column prop="username" label="昵称" />
-              <el-table-column label="组长" width="80">
-                <template #default="scope">{{ scope.row.is_leader ? '是' : '' }}</template>
-              </el-table-column>
-            </el-table>
-            <div class="watermarks">
-              <strong>水印：</strong>
-              <el-tag v-for="(wm, idx) in row.expected_watermarks" :key="idx" size="small" class="wm">{{ wm }}</el-tag>
-              <span v-if="row.expected_watermarks.length === 0" class="muted">未导入</span>
-            </div>
-          </div>
-        </template>
-      </el-table-column>
-      <el-table-column prop="group_no" label="组号" width="80" />
-      <el-table-column prop="name" label="名称" />
-      <el-table-column prop="leader_name" label="组长" width="120" />
-      <el-table-column label="人数" width="90">
-        <template #default="{ row }">{{ row.member_count }} / {{ row.max_members }}</template>
-      </el-table-column>
-      <el-table-column label="锁定" width="90">
-        <template #default="{ row }">
-          <el-switch :model-value="row.locked" @change="toggleLock(row)" />
-        </template>
-      </el-table-column>
-      <el-table-column label="操作" width="100">
-        <template #default="{ row }">
-          <el-button size="small" type="danger" text @click="removeGroup(row)">删除</el-button>
-        </template>
-      </el-table-column>
-    </el-table>
+    <div class="stat-grid">
+      <div class="stat-card">
+        <div class="stat-label">实验小组数</div>
+        <div class="stat-value">{{ groups.length }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">已锁定小组</div>
+        <div class="stat-value">{{ lockedCount }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">未入组学生</div>
+        <div class="stat-value">{{ ungrouped.length }}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">已注册学生</div>
+        <div class="stat-value">{{ candidates.length }}</div>
+      </div>
+    </div>
 
-    <el-dialog v-model="createVisible" title="强制建组" width="480px">
-      <el-form label-width="90px">
-        <el-form-item label="小组名称"><el-input v-model="createForm.name" maxlength="64" /></el-form-item>
-        <el-form-item label="初始成员">
-          <el-select v-model="createForm.member_ids" multiple filterable placeholder="可留空建空组">
+    <div class="toolbar-bar">
+      <div class="toolbar-group">
+        <el-input
+          v-model="query.keyword"
+          placeholder="搜索组号 / 名称"
+          class="search"
+          clearable
+          :prefix-icon="Search"
+          @keyup.enter="load"
+        />
+        <el-select v-model="query.locked" class="select" @change="load">
+          <el-option label="全部状态" value="all" />
+          <el-option label="已锁定" value="locked" />
+          <el-option label="未锁定" value="open" />
+        </el-select>
+        <el-button @click="load">查询</el-button>
+      </div>
+    </div>
+
+    <div class="surface-card table-wrap">
+      <el-table v-loading="loading" :data="groups">
+        <el-table-column type="expand">
+          <template #default="{ row }">
+            <div class="expand">
+              <div class="expand-meta">
+                <span>Kafka 消费组：<code class="mono">group_student_{{ String(row.group_no).padStart(2, '0') }}</code></span>
+              </div>
+              <el-table :data="row.members" size="small" empty-text="空组（暂无成员）">
+                <el-table-column prop="student_id" label="学号" width="150">
+                  <template #default="scope"><span class="mono">{{ scope.row.student_id }}</span></template>
+                </el-table-column>
+                <el-table-column prop="real_name" label="真实姓名" width="150" />
+                <el-table-column prop="username" label="昵称" />
+                <el-table-column label="身份" width="100">
+                  <template #default="scope">
+                    <el-tag v-if="scope.row.is_leader" size="small" effect="light">组长</el-tag>
+                    <span v-else class="muted">成员</span>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div class="watermarks">
+                <span class="wm-label">预期 Kafka 水印：</span>
+                <el-tag v-for="(wm, idx) in row.expected_watermarks" :key="idx" size="small" effect="plain" class="wm mono">
+                  {{ wm }}
+                </el-tag>
+                <span v-if="row.expected_watermarks.length === 0" class="muted">暂未导入</span>
+              </div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="组号" width="90">
+          <template #default="{ row }">
+            <span class="mono tabular">#{{ String(row.group_no).padStart(2, '0') }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="name" label="小组名称" min-width="160" />
+        <el-table-column prop="leader_name" label="组长" width="130">
+          <template #default="{ row }">{{ row.leader_name || '—' }}</template>
+        </el-table-column>
+        <el-table-column label="人数" width="100">
+          <template #default="{ row }">
+            <span class="tabular">{{ row.member_count }} / {{ row.max_members }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="水印数" width="90">
+          <template #default="{ row }">
+            <span class="tabular">{{ row.expected_watermarks.length }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="锁定" width="90">
+          <template #default="{ row }">
+            <el-switch :model-value="row.locked" @change="toggleLock(row)" />
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="90" align="right">
+          <template #default="{ row }">
+            <el-button size="small" type="danger" text @click="removeGroup(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <el-dialog v-model="createVisible" title="强制建组" width="500px">
+      <el-form label-position="top">
+        <el-form-item label="小组名称">
+          <el-input v-model="createForm.name" maxlength="64" placeholder="请输入小组名称" />
+        </el-form-item>
+        <el-form-item label="初始成员（可留空建空组）">
+          <el-select v-model="createForm.member_ids" multiple filterable placeholder="选择未分组学生" style="width: 100%">
             <el-option
               v-for="student in ungrouped"
               :key="student.user_id"
@@ -212,29 +292,30 @@ onMounted(load)
       </el-form>
       <template #footer>
         <el-button @click="createVisible = false">取消</el-button>
-        <el-button type="primary" @click="submitCreate">创建</el-button>
+        <el-button type="primary" @click="submitCreate">创建小组</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="moveVisible" title="调整成员" width="480px">
-      <el-form label-width="90px">
-        <el-form-item label="学生">
-          <el-select v-model="moveForm.user_id" filterable placeholder="选择学生">
+    <el-dialog v-model="moveVisible" title="调整成员归属" width="500px">
+      <p class="dialog-hint">助教/管理员调人可越过小组锁定状态，但目标小组仍受最大人数限制。</p>
+      <el-form label-position="top">
+        <el-form-item label="选择学生">
+          <el-select v-model="moveForm.user_id" filterable placeholder="按姓名或学号检索" style="width: 100%">
             <el-option
               v-for="student in candidates"
               :key="student.user_id"
-              :label="`${student.real_name}（${student.student_id}${student.group_no ? ` · 第${student.group_no}组` : ''}）`"
+              :label="`${student.real_name}（${student.student_id}${student.group_no ? ` · 第 ${student.group_no} 组` : ' · 未入组'}）`"
               :value="student.user_id"
             />
           </el-select>
         </el-form-item>
         <el-form-item label="目标小组">
-          <el-select v-model="moveForm.target" placeholder="选择目标小组或移出">
-            <el-option label="移出小组" value="__none__" />
+          <el-select v-model="moveForm.target" filterable placeholder="选择目标小组或移出小组" style="width: 100%">
+            <el-option label="移出当前小组（置为未分组）" value="__none__" />
             <el-option
               v-for="group in groups"
               :key="group.id"
-              :label="`第${group.group_no}组 ${group.name}`"
+              :label="`第 ${group.group_no} 组 · ${group.name}（${group.member_count}/${group.max_members}）`"
               :value="String(group.id)"
             />
           </el-select>
@@ -242,50 +323,92 @@ onMounted(load)
       </el-form>
       <template #footer>
         <el-button @click="moveVisible = false">取消</el-button>
-        <el-button type="primary" @click="submitMove">提交</el-button>
+        <el-button type="primary" @click="submitMove">确认调整</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="watermarkVisible" title="导入 Kafka 水印" width="560px">
-      <p class="muted">上传 CSV（group_no,watermark）或直接粘贴 JSON 数组；按组覆盖。</p>
-      <input ref="watermarkInput" type="file" accept=".csv" @change="pickWatermarkFile" />
-      <el-input v-model="watermarkText" type="textarea" :rows="8" class="json" />
+    <el-dialog v-model="watermarkVisible" title="批量导入 Kafka 水印" width="580px">
+      <p class="dialog-hint">支持上传 CSV（表头 `group_no,watermark`）或直接粘贴 JSON 数组；将按组号覆盖写入。</p>
+      <label class="file-drop">
+        <input ref="watermarkInput" type="file" accept=".csv" @change="pickWatermarkFile" />
+        <span>{{ watermarkFile ? `已选择 CSV：${watermarkFile.name}` : '点击选择 CSV 文件（可选，不选则读取下方 JSON）' }}</span>
+      </label>
+      <el-input v-model="watermarkText" type="textarea" :rows="8" class="json mono" />
       <template #footer>
         <el-button @click="watermarkVisible = false">取消</el-button>
-        <el-button type="primary" @click="submitWatermarks">导入</el-button>
+        <el-button type="primary" @click="submitWatermarks">开始导入</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <style scoped>
-.toolbar {
+.search {
+  width: 220px;
+}
+
+.select {
+  width: 136px;
+}
+
+.table-wrap {
+  padding: 6px;
+}
+
+.expand {
+  padding: 14px 20px 16px;
+  background: var(--surface-subtle);
+}
+
+.expand-meta {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  margin-bottom: 10px;
+}
+
+.watermarks {
+  margin-top: 12px;
   display: flex;
   align-items: center;
-  gap: 12px;
   flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wm-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.muted {
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.dialog-hint {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.file-drop {
+  display: block;
+  padding: 12px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  font-size: 13px;
+  color: var(--ink-secondary);
+  cursor: pointer;
   margin-bottom: 12px;
 }
-.search {
-  width: 200px;
+
+.file-drop input {
+  display: none;
 }
-.select {
-  width: 130px;
-}
-.expand {
-  padding: 12px;
-}
-.watermarks {
-  margin-top: 10px;
-}
-.wm {
-  margin-right: 6px;
-}
-.muted {
-  color: var(--el-text-color-secondary);
-  font-size: 13px;
-}
-.json {
-  margin-top: 12px;
+
+.json :deep(textarea) {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
 }
 </style>

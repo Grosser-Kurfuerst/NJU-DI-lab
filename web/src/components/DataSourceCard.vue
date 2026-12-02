@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Check, CopyDocument } from '@element-plus/icons-vue'
 import { copyText } from '@/utils/clipboard'
 import type { DataSourceStatus } from '@/api/types'
 
 const props = defineProps<{ status: DataSourceStatus | null }>()
+const copied = ref(false)
 
 const items = computed(() => {
   if (!props.status) return []
@@ -18,7 +20,9 @@ async function copyKafkaId() {
   const value = props.status?.kafka_group_id
   if (!value) return
   if (await copyText(value)) {
+    copied.value = true
     ElMessage.success('已复制 Kafka 消费组')
+    window.setTimeout(() => (copied.value = false), 1800)
   } else {
     ElMessage.error('复制失败，请手动选择')
   }
@@ -26,54 +30,188 @@ async function copyKafkaId() {
 </script>
 
 <template>
-  <el-card shadow="never" class="ds-card">
-    <template #header>数据源状态</template>
-    <div v-if="!status" class="muted">加载中…</div>
-    <template v-else>
-      <div v-for="row in items" :key="row.key" class="row">
-        <span class="name">{{ row.label }}</span>
-        <el-tag :type="row.item.online ? 'success' : 'danger'" size="small">
-          {{ row.item.online ? '在线' : '离线' }}
-        </el-tag>
-        <span class="muted">{{ row.item.addr }}</span>
-        <span class="muted">{{ row.item.latency_ms }} ms</span>
-        <span v-if="!row.item.online && row.item.error" class="error">{{ row.item.error }}</span>
+  <section class="ds-panel surface-card">
+    <div v-if="!status" class="ds-loading">正在获取内网数据源探活状态…</div>
+    <div v-else class="ds-grid">
+      <div class="ds-nodes">
+        <div v-for="row in items" :key="row.key" class="node-pill">
+          <span class="dot" :class="row.item.online ? 'online' : 'offline'" />
+          <div class="node-body">
+            <div class="node-head">
+              <span class="node-label">{{ row.label }}</span>
+              <span class="node-state" :class="row.item.online ? 'online' : 'offline'">
+                {{ row.item.online ? '在线' : '离线' }}
+              </span>
+              <span class="node-latency mono tabular">{{ row.item.latency_ms }} ms</span>
+            </div>
+            <div class="node-addr mono">{{ row.item.addr }}</div>
+            <div v-if="!row.item.online && row.item.error" class="node-error" :title="row.item.error">
+              {{ row.item.error }}
+            </div>
+          </div>
+        </div>
       </div>
-      <el-divider />
-      <div class="row">
-        <span class="name">Kafka 消费组</span>
-        <template v-if="status.kafka_group_id">
-          <code>{{ status.kafka_group_id }}</code>
-          <el-button size="small" text type="primary" @click="copyKafkaId">复制</el-button>
-        </template>
-        <span v-else class="muted">加入小组后生成</span>
+
+      <div class="kafka-box">
+        <div class="kafka-label">本组 Kafka 消费组 ID</div>
+        <div v-if="status.kafka_group_id" class="kafka-value-row">
+          <code class="kafka-code">{{ status.kafka_group_id }}</code>
+          <el-button size="small" :type="copied ? 'success' : 'primary'" plain @click="copyKafkaId">
+            <el-icon><component :is="copied ? Check : CopyDocument" /></el-icon>
+            <span>{{ copied ? '已复制' : '复制' }}</span>
+          </el-button>
+        </div>
+        <div v-else class="kafka-empty">加入实验小组后自动分配</div>
       </div>
-    </template>
-  </el-card>
+    </div>
+  </section>
 </template>
 
 <style scoped>
-.ds-card {
-  margin-bottom: 16px;
+.ds-panel {
+  padding: 14px 18px;
+  margin-bottom: 18px;
 }
-.row {
+
+.ds-loading {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.ds-grid {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin: 6px 0;
+  justify-content: space-between;
+  gap: 16px;
   flex-wrap: wrap;
 }
-.name {
-  width: 90px;
-  color: var(--el-text-color-secondary);
+
+.ds-nodes {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex: 1;
 }
-.muted {
-  color: var(--el-text-color-secondary);
-  font-size: 13px;
+
+.node-pill {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line-subtle);
+  min-width: 230px;
+  flex: 1;
 }
-.error {
-  color: var(--el-color-danger);
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  margin-top: 6px;
+  flex-shrink: 0;
+}
+
+.dot.online {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+}
+
+.dot.offline {
+  background: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.16);
+}
+
+.node-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.node-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.node-label {
+  font-weight: 650;
+  font-size: 13.5px;
+  color: var(--ink-primary);
+}
+
+.node-state {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+}
+
+.node-state.online {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.node-state.offline {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.node-latency {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+
+.node-addr {
+  margin-top: 2px;
   font-size: 12px;
-  word-break: break-all;
+  color: var(--ink-secondary);
+}
+
+.node-error {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: #b91c1c;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 280px;
+}
+
+.kafka-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--nju-purple-soft);
+  border: 1px solid var(--nju-purple-border);
+  min-width: 240px;
+}
+
+.kafka-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--nju-purple);
+}
+
+.kafka-value-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.kafka-code {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.kafka-empty {
+  font-size: 12.5px;
+  color: var(--ink-muted);
 }
 </style>
