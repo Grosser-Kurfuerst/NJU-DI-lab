@@ -16,5 +16,43 @@ services:
       timeout: 3s
       retries: 12
 
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/backend.Dockerfile
+    restart: unless-stopped
+    environment:
+      HTTP_ADDR: ":8080"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET 必须设置（至少 32 字节）}
+      JWT_TTL_HOURS: ${JWT_TTL_HOURS:-24}
+      DB_DSN: ${DB_DSN:?DB_DSN 必须设置（例如 postgres://user:pass@postgres:5432/db?sslmode=disable）}
+      INIT_ADMIN_STUDENT_ID: ${INIT_ADMIN_STUDENT_ID:-}
+      INIT_ADMIN_NAME: ${INIT_ADMIN_NAME:-系统管理员}
+      INIT_ADMIN_PASSWORD: ${INIT_ADMIN_PASSWORD:-}
+      GROUP_MAX_MEMBERS: ${GROUP_MAX_MEMBERS:-4}
+      FILE_STORAGE_DIR: /data/files
+      MAX_PDF_SIZE_MB: ${MAX_PDF_SIZE_MB:-50}
+      MAX_ATTACHMENT_SIZE_MB: ${MAX_ATTACHMENT_SIZE_MB:-200}
+      HIVE_ADDR: ${HIVE_ADDR:-192.168.0.216:10000}
+      KAFKA_ADDR: ${KAFKA_ADDR:-192.168.0.216:9092}
+      DATASOURCE_PROBE_INTERVAL_SEC: ${DATASOURCE_PROBE_INTERVAL_SEC:-30}
+      NJU_SSO_ENABLED: "false"
+    volumes:
+      - files:/data/files
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  nginx:
+    build:
+      context: ..
+      dockerfile: deploy/frontend.Dockerfile
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+
 volumes:
   pgdata:
+  files:

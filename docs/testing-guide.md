@@ -79,12 +79,14 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
 
 ### 3.1 第一步：仅启动测试数据库（M1-1 ~ M1-3 开发期）
 
-1. **在测试机启动 PostgreSQL 16 容器**：
+1. **在测试机启动 PostgreSQL 16 容器**（Compose 对整个文件做变量插值，即使只启动 postgres 也需提供必填变量）：
    ```bash
+   export DB_DSN="postgres://njudilab:test_pass_change_me@postgres:5432/njudilab_test?sslmode=disable"
+   export JWT_SECRET="$(openssl rand -hex 32)"
    docker compose -f deploy/docker-compose.yml up -d postgres
    docker compose -f deploy/docker-compose.yml ps   # 确认状态为 healthy
    ```
-2. **在本机开发机直连测试库跑自动化集成测试**：
+2. **在本机开发机直连测试库跑自动化集成测试**（变量集中在 `.env.test` 时先 `set -a; source .env.test; set +a`；Compose 只自动读取 `deploy/.env` 与 shell 环境）：
    ```bash
    export DB_DSN="postgres://njudilab:test_pass_change_me@<TEST_HOST_IP>:5432/njudilab_test?sslmode=disable"
    go test -v -race ./...
