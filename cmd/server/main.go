@@ -20,6 +20,8 @@ import (
 	"njudilab/internal/api"
 	"njudilab/internal/config"
 	"njudilab/internal/pkg/auth"
+	"njudilab/internal/pkg/filestore"
+	"njudilab/internal/pkg/probe"
 	"njudilab/internal/service"
 	"njudilab/migrations"
 )
@@ -52,6 +54,15 @@ func main() {
 		slog.Error("连接数据库失败", "error", err)
 		os.Exit(1)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		slog.Error("获取数据库连接池失败", "error", err)
+		os.Exit(1)
+	}
+	sqlDB.SetMaxOpenConns(50)
+	sqlDB.SetMaxIdleConns(25)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := service.EnsureInitialAdmin(ctx, db, cfg); err != nil {
 		slog.Error("首个管理员引导失败", "error", err)
 		os.Exit(1)
@@ -61,7 +72,17 @@ func main() {
 	authSvc := service.NewAuthService(db, tokens, auth.NewLocalAuthProvider(db))
 	adminUserSvc := service.NewAdminUserService(db)
 	groupSvc := service.NewGroupService(db, cfg.GroupMaxMembers, nil)
-	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc)
+	store, err := filestore.New(cfg.FileStorageDir)
+	if err != nil {
+		slog.Error("初始化文件存储失败", "error", err)
+		os.Exit(1)
+	}
+	prober := probe.NewProber(cfg.HiveAddr, cfg.KafkaAddr, time.Duration(cfg.ProbeIntervalSec)*time.Second)
+	prober.Start()
+	defer prober.Stop()
+	experimentSvc := service.NewExperimentService(db, store, nil,
+		int64(cfg.MaxPDFSizeMB)<<20, int64(cfg.MaxAttachmentSizeMB)<<20)
+	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc, experimentSvc, store, prober)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

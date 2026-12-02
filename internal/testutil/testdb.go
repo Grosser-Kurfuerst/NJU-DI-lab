@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -49,6 +50,11 @@ func NewDB(t *testing.T) *gorm.DB {
 		dropSchema(adminDB, schema)
 		adminDB.Close()
 		t.Fatalf("连接测试 schema 失败: %v", err)
+	}
+	if sqlDB, err := gormDB.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(40)
+		sqlDB.SetMaxIdleConns(20)
+		sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	}
 
 	migrateCfg := connCfg.Copy()

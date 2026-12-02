@@ -1,0 +1,221 @@
+// Package filestore 提供受控的本地文件暂存、原子发布与安全读取。
+package filestore
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// 文件存储相关哨兵错误。
+var (
+	ErrTooLarge          = errors.New("文件超过大小上限")
+	ErrUnsupportedFormat = errors.New("文件格式或魔数不合法")
+	ErrUnsafePath        = errors.New("文件路径不安全")
+	ErrFileNotFound      = errors.New("文件不存在")
+)
+
+// Store 管理 FILE_STORAGE_DIR 下的实验文件树。
+type Store struct {
+	root string
+	tmp  string
+}
+
+// New 创建存储根目录与临时目录。
+func New(root string) (*Store, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	tmp := filepath.Join(abs, ".tmp")
+	if err := os.MkdirAll(tmp, 0o750); err != nil {
+		return nil, fmt.Errorf("创建文件存储目录失败: %w", err)
+	}
+	return &Store{root: abs, tmp: tmp}, nil
+}
+
+// Root 返回存储根目录。
+func (s *Store) Root() string { return s.root }
+
+// Saved 是写入临时目录后的文件信息。
+type Saved struct {
+	TempPath string
+	SHA256   string
+	Ext      string
+	Size     int64
+}
+
+// SaveTemp 流式写入临时文件并校验大小与魔数，同时计算 SHA-256。
+func (s *Store) SaveTemp(r io.Reader, maxBytes int64, ext string, magics [][]byte) (*Saved, error) {
+	f, err := os.CreateTemp(s.tmp, "upload-*")
+	if err != nil {
+		return nil, err
+	}
+	tempPath := f.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tempPath)
+		}
+	}()
+
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, maxBytes+1))
+	closeErr := f.Close()
+	if copyErr != nil {
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if n > maxBytes {
+		return nil, ErrTooLarge
+	}
+	if len(magics) > 0 {
+		head, err := readHead(tempPath, 512)
+		if err != nil {
+			return nil, err
+		}
+		matched := false
+		for _, magic := range magics {
+			if bytes.HasPrefix(head, magic) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, ErrUnsupportedFormat
+		}
+	}
+	keep = true
+	return &Saved{
+		TempPath: tempPath,
+		SHA256:   hex.EncodeToString(h.Sum(nil)),
+		Ext:      strings.ToLower(ext),
+		Size:     n,
+	}, nil
+}
+
+// Publish 将临时文件原子发布到 experiments/{id}/{sha256}{ext}；
+// 相同内容已存在时保留原文件并删除临时文件。
+func (s *Store) Publish(expID int64, saved *Saved) (string, error) {
+	rel := filepath.Join("experiments", strconv.FormatInt(expID, 10), saved.SHA256+saved.Ext)
+	abs, err := s.absPath(rel)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(abs); err == nil {
+		_ = os.Remove(saved.TempPath)
+		return rel, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.Rename(saved.TempPath, abs); err != nil {
+		return "", err
+	}
+	return rel, nil
+}
+
+// RemoveTemp 清理临时文件（不存在时忽略）。
+func (s *Store) RemoveTemp(path string) {
+	if path != "" {
+		_ = os.Remove(path)
+	}
+}
+
+// CleanupExperiment 删除某实验的整个文件目录。
+func (s *Store) CleanupExperiment(expID int64) error {
+	if expID <= 0 {
+		return ErrUnsafePath
+	}
+	return os.RemoveAll(filepath.Join(s.root, "experiments", strconv.FormatInt(expID, 10)))
+}
+
+// Open 打开受控相对路径并返回文件与状态信息。
+func (s *Store) Open(relPath string) (*os.File, os.FileInfo, error) {
+	abs, err := s.absPath(relPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, ErrFileNotFound
+		}
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, ErrFileNotFound
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+// ContentDisposition 生成兼容中文文件名的 Content-Disposition 值。
+func ContentDisposition(filename string, inline bool) string {
+	kind := "attachment"
+	if inline {
+		kind = "inline"
+	}
+	return fmt.Sprintf("%s; filename*=UTF-8''%s", kind, encodeRFC5987(filename))
+}
+
+// encodeRFC5987 按 RFC 5987 attr-char 白名单做百分号编码。
+func encodeRFC5987(value string) string {
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isAttr := strings.ContainsRune("!#$&+-.^_`|~", rune(c))
+		if isAlphaNum || isAttr {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+func (s *Store) absPath(rel string) (string, error) {
+	if rel == "" {
+		return "", ErrFileNotFound
+	}
+	clean := filepath.Clean(rel)
+	sep := string(os.PathSeparator)
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+sep) {
+		return "", ErrUnsafePath
+	}
+	abs := filepath.Join(s.root, clean)
+	inside, err := filepath.Rel(s.root, abs)
+	if err != nil || inside == ".." || strings.HasPrefix(inside, ".."+sep) {
+		return "", ErrUnsafePath
+	}
+	return abs, nil
+}
+
+func readHead(path string, n int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	read, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return buf[:read], nil
+}

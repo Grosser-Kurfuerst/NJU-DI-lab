@@ -10,12 +10,16 @@ import (
 	"njudilab/internal/api/middleware"
 	"njudilab/internal/model"
 	"njudilab/internal/pkg/auth"
+	"njudilab/internal/pkg/filestore"
+	"njudilab/internal/pkg/probe"
 	"njudilab/internal/pkg/response"
 	"njudilab/internal/service"
 )
 
 // NewRouter 装配全部 M1 HTTP 路由。
-func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, adminUserSvc *service.AdminUserService, groupSvc *service.GroupService) *gin.Engine {
+func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, adminUserSvc *service.AdminUserService,
+	groupSvc *service.GroupService, experimentSvc *service.ExperimentService,
+	store *filestore.Store, prober *probe.Prober) *gin.Engine {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
 	r.Use(gin.CustomRecovery(func(c *gin.Context, _ any) {
@@ -34,6 +38,12 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	adminH := &AdminUserHandler{svc: adminUserSvc}
 	groupH := &GroupHandler{svc: groupSvc}
 	adminGroupH := &AdminGroupHandler{svc: groupSvc}
+	expH := &ExperimentHandler{svc: experimentSvc, store: store, groups: groupSvc, prober: prober}
+	adminExpH := &AdminExperimentHandler{
+		svc:                experimentSvc,
+		maxPDFBytes:        experimentSvc.MaxPDFBytes(),
+		maxAttachmentBytes: experimentSvc.MaxAttachmentBytes(),
+	}
 
 	api := r.Group("/api")
 	api.POST("/auth/register", authH.register)
@@ -52,6 +62,11 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	authed.POST("/groups/create", middleware.RequireRoles(model.RoleStudent), groupH.create)
 	authed.POST("/groups/join", middleware.RequireRoles(model.RoleStudent), groupH.join)
 	authed.POST("/groups/leave", middleware.RequireRoles(model.RoleStudent), groupH.leave)
+	authed.GET("/experiments", expH.list)
+	authed.GET("/experiments/:id", expH.get)
+	authed.GET("/experiments/:id/pdf", expH.pdf)
+	authed.GET("/experiments/:id/attachment", expH.attachment)
+	authed.GET("/datasource/status", expH.status)
 
 	adminGroups := authed.Group("/admin/groups")
 	adminGroups.Use(middleware.RequireRoles(model.RoleTA, model.RoleAdmin))
@@ -61,6 +76,14 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	adminGroups.PUT("/:id/lock", adminGroupH.setLock)
 	adminGroups.DELETE("/:id", adminGroupH.delete)
 	adminGroups.POST("/watermarks/import", adminGroupH.importWatermarks)
+
+	adminExperiments := authed.Group("/admin/experiments")
+	adminExperiments.Use(middleware.RequireRoles(model.RoleAdmin))
+	adminExperiments.POST("", adminExpH.create)
+	adminExperiments.PUT("/:id", adminExpH.update)
+	adminExperiments.DELETE("/:id", adminExpH.delete)
+	adminExperiments.POST("/:id/pdf", adminExpH.uploadPDF)
+	adminExperiments.POST("/:id/attachment", adminExpH.uploadAttachment)
 
 	admin := authed.Group("/admin")
 	admin.Use(middleware.RequireRoles(model.RoleAdmin))

@@ -17,6 +17,8 @@ import (
 	"njudilab/internal/api"
 	"njudilab/internal/model"
 	"njudilab/internal/pkg/auth"
+	"njudilab/internal/pkg/filestore"
+	"njudilab/internal/pkg/probe"
 	"njudilab/internal/service"
 	"njudilab/internal/testutil"
 )
@@ -24,12 +26,15 @@ import (
 func init() { gin.SetMode(gin.TestMode) }
 
 type testEnv struct {
-	db       *gorm.DB
-	router   *gin.Engine
-	tokens   *auth.Manager
-	authSvc  *service.AuthService
-	adminSvc *service.AdminUserService
-	groupSvc *service.GroupService
+	db            *gorm.DB
+	router        *gin.Engine
+	tokens        *auth.Manager
+	authSvc       *service.AuthService
+	adminSvc      *service.AdminUserService
+	groupSvc      *service.GroupService
+	store         *filestore.Store
+	experimentSvc *service.ExperimentService
+	prober        *probe.Prober
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -43,13 +48,24 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	authSvc := service.NewAuthService(db, tokens, auth.NewLocalAuthProvider(db))
 	adminSvc := service.NewAdminUserService(db)
 	groupSvc := service.NewGroupService(db, 4, nil)
+	store, err := filestore.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("初始化测试文件存储失败: %v", err)
+	}
+	experimentSvc := service.NewExperimentService(db, store, nil, 1<<20, 2<<20)
+	prober := probe.NewProber("127.0.0.1:1", "127.0.0.1:1", time.Hour)
+	prober.Start()
+	t.Cleanup(prober.Stop)
 	return &testEnv{
-		db:       db,
-		router:   api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc),
-		tokens:   tokens,
-		authSvc:  authSvc,
-		adminSvc: adminSvc,
-		groupSvc: groupSvc,
+		db:            db,
+		router:        api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc, store, prober),
+		tokens:        tokens,
+		authSvc:       authSvc,
+		adminSvc:      adminSvc,
+		groupSvc:      groupSvc,
+		store:         store,
+		experimentSvc: experimentSvc,
+		prober:        prober,
 	}
 }
 
