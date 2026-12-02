@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"log/slog"
 	"net/http"
 	"os"
@@ -48,7 +49,11 @@ func main() {
 	migrateDB.Close()
 
 	db, err := gorm.Open(postgres.Open(cfg.DBDSN), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Warn),
+		Logger: logger.New(log.New(os.Stdout, "", log.LstdFlags), logger.Config{
+			SlowThreshold:             200 * time.Millisecond,
+			LogLevel:                  logger.Warn,
+			IgnoreRecordNotFoundError: true,
+		}),
 	})
 	if err != nil {
 		slog.Error("连接数据库失败", "error", err)

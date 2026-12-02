@@ -801,17 +801,11 @@ func (s *GroupService) listCandidates(ctx context.Context) ([]StudentCandidateDT
 }
 
 // removeMembershipTx 在已锁定相关组行的事务内移除成员并维护组长不变量。
+// 助教/管理员后台调人允许越过 locked 与历史资源保护（支撑 M3 批后调组）。
 func (s *GroupService) removeMembershipTx(tx *gorm.DB, groupID, userID int64) error {
 	var group model.LabGroup
 	if err := tx.First(&group, groupID).Error; err != nil {
 		return err
-	}
-	protected, err := s.protector.IsGroupProtectedTx(tx, groupID)
-	if err != nil {
-		return err
-	}
-	if protected {
-		return response.Conflict(response.CodeGroupLocked, "小组存在受保护的历史资源，无法调整成员")
 	}
 	res := tx.Where("user_id = ? AND group_id = ?", userID, groupID).Delete(&model.LabGroupMember{})
 	if res.Error != nil {

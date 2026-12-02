@@ -651,6 +651,57 @@ func TestOnlyOpenGroupFiltering(t *testing.T) {
 	}
 }
 
+type staticProtector struct {
+	protected map[int64]bool
+}
+
+func (p staticProtector) IsGroupProtectedTx(_ *gorm.DB, groupID int64) (bool, error) {
+	return p.protected[groupID], nil
+}
+
+func TestGroupProtectorAllowsAdminMoveWhileBlockingUnlockAndDelete(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	users := seedStudents(t, e.db, 3)
+
+	g1, err := e.groupSvc.AdminCreateGroup(ctx, "受保护组", []int64{users[0].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := e.groupSvc.AdminCreateGroup(ctx, "目标组", []int64{users[1].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.groupSvc.AdminSetLock(ctx, g1.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	protectedSvc := service.NewGroupService(e.db, 4, staticProtector{protected: map[int64]bool{g1.ID: true}})
+
+	if _, err := protectedSvc.AdminSetLock(ctx, g1.ID, false); err == nil {
+		t.Fatal("受保护小组应禁止解锁")
+	}
+	if err := protectedSvc.LeaveGroup(ctx, users[0].ID); err == nil {
+		t.Fatal("受保护小组应禁止学生退组")
+	}
+	if _, err := protectedSvc.JoinGroup(ctx, users[2].ID, &g1.ID, nil); err == nil {
+		t.Fatal("受保护小组应禁止学生入组")
+	}
+
+	// 助教调人必须允许越过历史资源保护，以支撑 M3 批后调组。
+	if err := protectedSvc.AdminMoveMember(ctx, users[0].ID, &g2.ID); err != nil {
+		t.Fatalf("受保护小组应允许助教调人，得到错误: %v", err)
+	}
+
+	// 成员移空后，即便手动置 unlocked，受保护空组仍不可被删除。
+	if err := e.db.Model(&model.LabGroup{}).Where("id = ?", g1.ID).Update("locked", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := protectedSvc.AdminDeleteGroup(ctx, g1.ID); err == nil {
+		t.Fatal("受保护空组应禁止删除")
+	}
+}
+
 func waitForLockWaiters(ctx context.Context, db *gorm.DB, want int64) error {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {

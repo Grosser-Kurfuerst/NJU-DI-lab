@@ -285,8 +285,8 @@ func validateExperimentInput(in *ExperimentInput) error {
 	if in.AutoMaxScore > 9999.99 || in.ManualMaxScore > 9999.99 {
 		return response.BadRequest("分值上限不能超过 9999.99")
 	}
-	if in.ScoreCap != nil && *in.ScoreCap <= 0 {
-		return response.BadRequest("score_cap 必须大于 0")
+	if in.ScoreCap != nil && (*in.ScoreCap <= 0 || *in.ScoreCap > 9999.99) {
+		return response.BadRequest("score_cap 必须在 (0, 9999.99] 范围内")
 	}
 	return nil
 }

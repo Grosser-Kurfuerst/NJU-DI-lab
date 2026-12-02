@@ -36,7 +36,7 @@ services:
       HIVE_ADDR: ${HIVE_ADDR:-192.168.0.216:10000}
       KAFKA_ADDR: ${KAFKA_ADDR:-192.168.0.216:9092}
       DATASOURCE_PROBE_INTERVAL_SEC: ${DATASOURCE_PROBE_INTERVAL_SEC:-30}
-      NJU_SSO_ENABLED: "false"
+      NJU_SSO_ENABLED: ${NJU_SSO_ENABLED:-false}
     volumes:
       - files:/data/files
     depends_on:

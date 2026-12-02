@@ -160,6 +160,10 @@ func parseWatermarkJSON(r io.Reader) ([]service.WatermarkEntry, error) {
 	var raw json.RawMessage
 	decoder := json.NewDecoder(r)
 	if err := decoder.Decode(&raw); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, response.New(response.CodeFileTooLarge, http.StatusRequestEntityTooLarge, "水印数据超过大小上限")
+		}
 		return nil, response.BadRequest("水印 JSON 格式错误")
 	}
 	var entries []service.WatermarkEntry
