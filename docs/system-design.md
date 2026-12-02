@@ -2,7 +2,7 @@
 
 | 文档属性 | 内容 |
 | --- | --- |
-| **文档版本** | v2.1（Codex 评审修订稿） |
+| **文档版本** | v2.2（Codex 评审收敛版，现场网络项暂定） |
 | **需求依据** | [《数据集成》实验教学与自动评测平台 — 需求文档](./requirements.md) |
 | **核心技术栈** | Go 1.23+ (Gin + GORM) / PostgreSQL 16 / Vue 3 + TypeScript + Vite + Element Plus / Docker TLS + Nginx Stream |
 
@@ -58,7 +58,7 @@ flowchart TB
     end
 
     subgraph Infra["存储与实验基础设施"]
-        PG[("PostgreSQL 16 (8 张核心表)")]
+        PG[("PostgreSQL 16 (9 张核心表)")]
         LocalFS["本地文件卷 (/data/files/)"]
         DataSrc["校内中心数据源 (192.168.0.216)<br/>远程 Hive :10000 | 远程 Kafka :9092"]
         Hosts["5 台实验宿主机 (10.60.254.38~43)<br/>单实例 Nginx Stream 四层网关 (--network=host)<br/>+ 隔离网桥 lab_net 纯净 Ubuntu/Debian SSH 容器"]
@@ -86,9 +86,10 @@ flowchart TB
 
 ### 2.1 双轨认证、角色权限与自助组队设计
 
-- **双轨登录、JWT 失效与 NJU 统一认证边界（对应 `FR-01`）**：
+- **课程名册校验、双轨登录与 JWT 失效（对应 `FR-01`）**：
+  - 管理员开课前通过 `POST /api/admin/roster/import` 导入全班课程名册（`course_roster`：`学号 + 真实姓名`）。学生注册本地账号时校验学号存在于名册中，自动绑定不可篡改的 `users.real_name`（`username` 仅作可自定义显示昵称）。
   - 无论通过本地学号密码还是后续 NJU SSO 登录，后端统一签发含 `uid`、`student_id`、`role`、`auth_version` 及过期时间的 JWT；鉴权中间件核验 `auth_version` 与数据库一致。用户登出、修改密码或被管理员降权时递增 `users.auth_version`，立即使该用户全部旧令牌失效（语义为全端下线，简单可靠）。
-  - NJU SSO 阶段一默认关闭，仅保留 `AuthProvider` 接入边界与回调占位；正式启用前须先确认校方协议及既有本地自报学号账号的核验绑定策略，禁止未经核验直接按自报学号自动合并既有本地账号。
+  - NJU SSO 阶段一默认关闭，仅保留 `AuthProvider` 接入边界与回调占位；正式启用前须先确认校方协议及既有本地账号的核验绑定策略，禁止未经核验直接按自报学号自动合并既有本地账号。
   - RBAC 中间件按 `STUDENT < TA < ADMIN` 分级鉴权（`TA` 可管小组与批阅但无权授予/变更用户角色），同时对小组文件、PDF 报告与容器操作执行归属组校验，防止跨组越权访问。
 - **组队并发一致性与锁定机制（对应 `FR-02`, `C-05`）**：
   - **并发建组**：使用短事务锁（如 PostgreSQL Advisory Lock）串行分配最小可用整数 `group_no`（从 `1` 起递增，对应 Kafka `group_student_{group_no}`），并在同一事务内写入 `lab_groups` 与组长的 `lab_group_members` 记录，避免并发拿到重复组号。
@@ -143,23 +144,25 @@ flowchart TB
 - **双模提交与基于 DB 事实的异步状态机（对应 `FR-05.2`, `FR-06`, `C-04`）**：
   - 组内任一成员提交时上传公共文件（`report.pdf`、`source.zip`、`watermark.txt`），并根据实验允许模式选择 **在线直连**（免填 IP/端口，仅填库名与只读凭据，服务端应用层加密存储）或 **离线 CSV**（无需开通托管容器，按规则槽位上传导出的 `.csv`）。文件先写入临时目录完成后缀与大小校验后再原子移入只读受控存储目录，并与提交记录、锁组事务配合清理异常残留文件。
   - **DB 持有事实 + Channel 唤醒**：提交创建 `submissions` 记录（独立 ID、不可覆盖文件清单、状态 `NOT_TESTED`）；手动点击“开始测试”时，后端通过数据库条件更新将允许的状态转为 `QUEUED` 并递增 `run_seq`（并发重复点击仅一个成功，其余返回 `409 Conflict`），再非阻塞向内存 `chan` 发送唤醒信号。Worker 通过数据库条件更新领取 `QUEUED` 任务置为 `TESTING`，评测结束按 `run_seq` 一次性写回结果、总分、规则版本、评测时间与终态（`PASSED / PARTIAL_PASSED / FAILED / SYSTEM_ERROR`）。单活后端启动接流量前将上次进程退出遗留的 `TESTING` 恢复为 `QUEUED` 并触发消费（`NFR-03`）。
-  - **按模式编排 `CheckStrategy`**（公共水印核验 + 当前提交模式对应策略，离线模式严禁依赖托管容器）：
+  - **按模式编排 `CheckStrategy`**（公共水印核验 + 当前提交模式对应策略，离线模式严禁依赖托管容器；**在线与离线模式享有相同的自动评测满分**，离线模式无法穿透全表核验的环节由 PDF 报告截图与源码包复核承接）：
     1. `WatermarkStrategy`（公共）：比对上传的 `groupNo` 专属验证消息与 `lab_groups.expected_watermarks`；结果诊断仅向学生展示命中条数/状态，**严禁回显完整预期水印答案**；
-    2. `ClickHouseProbeStrategy`（在线模式）：复用唯一端点解析函数直连小组固定 `base+1` HTTP 评测口，显式启用 `readonly=1`、单 SQL `5s` 超时与结果行数/体积上限，执行管理员编写的 ClickHouse SQL 探针；
-    3. `OfflineCsvStrategy`（离线模式）：由管理员规则固定每个槽位的目标表名、列名、类型、必填性及上传字节/行列上限；Go 流式读取 CSV，在**单任务专属的单个 SQLite 连接**（`sql.Conn`，避免连接池切连接丢失 `:memory:` 库）内通过事务和参数绑定建表导入（学生文件名、表头、单元格严禁拼入 SQL），执行管理员编写的 SQLite 适配 SQL 断言后立即关闭连接释放内存。
-  - 两种引擎为同一计分项共享稳定 `check_id`、分值与 `AssertionEvaluator` 比较语义（明确空串/NULL、精度与集合比较），分别编写各自方言的 SQL。单条 SQL 超时或目标表异常仅记该检查项 `FAIL` 并继续后续规则（与平台规则损坏/基础设施故障对应的 `SYSTEM_ERROR` 明确区分）；前端通过轮询（`TESTING` 1s / `QUEUED` 3s）实时渲染得分明细与失败项筛选。
+    2. `ClickHouseProbeStrategy`（在线模式）：复用唯一端点解析函数直连小组固定 `base+1` HTTP 评测口，显式启用 `readonly=1`、单 SQL `3s` 超时与结果行数/体积上限，执行管理员编写的 ClickHouse SQL 探针（优先查询 `system.parts` 一次性核验 10 张离线表 + 14 张流表行数，避免 14 次全表扫描）；
+    3. `OfflineCsvStrategy`（离线模式）：由管理员规则固定每个槽位的目标表名、列名、类型、必填性及上传上限（典型单次提交离线 CSV 合计 ≤ 20MB / ≤ 20 万行）；Go 流式读取 CSV，在**单任务专属的单个 SQLite 连接**（`sql.Conn`，避免连接池切连接丢失 `:memory:` 库）内通过事务和参数绑定建表导入（学生文件名、表头、单元格严禁拼入 SQL），执行管理员编写的 SQLite 适配 SQL 断言后立即关闭连接释放内存。
+  - **规则规模、超时硬预算与压测口径**：依据《数据集成作业三说明文档》，单次实验典型客观评测规则为 **1 项 Kafka 水印 + 8~12 条轻量校验 SQL**（元数据表行数汇总 1~2 条 + `pri_cust_contact_info` 聚合去脏专项 3~4 条 + 其余离线表脏数据抽检 2~4 条 + 14 张交易流表分布与时间窗抽检 2 条）。两种引擎为同一计分项共享稳定 `check_id`、分值与 `AssertionEvaluator` 比较语义（明确空串/NULL、精度与集合比较），分别编写各自方言的 SQL。整次评测任务设 **`15s` 硬总预算**（单 SQL `3s` 超时；单条超时或表异常仅记该项 `FAIL` 并继续，总预算耗尽则剩余项标 `TIMEOUT` 释放 Worker，与平台规则/基础设施故障对应的 `SYSTEM_ERROR` 明确区分）；验收基准为 **10 组并发同时点击测试下，单次纯执行 ≤ 5s、P95 端到端（含排队）≤ 15s**。前端通过轮询（`TESTING` 1s / `QUEUED` 3s）实时渲染得分明细与失败项筛选。
 
-### 2.4 在线批阅与主客观分数合并设计
+### 2.4 在线批阅、正式计分版本与名册成绩导出设计
 
-- **批阅闭环（对应 `FR-07`, `C-06`）**：
-  - 助教在后台按实验查看全部小组进度，点击小组进入批阅页面：页面主区域直接全宽通过 `pdfjs-dist` 流式渲染学生 PDF 报告（支持缩放翻页及一键下载源码包），无需分屏；页面顶部或底部常驻批阅打分栏，可查看自动评测得分并展开明细、直接录入主观分、加分项及备注评语。
-  - **成绩公式与个人系数预留**：组总分 `group_total = auto_score + manual_score + bonus_score`（支持实验级配置是否按满分封顶）。通过 `lab_group_members.default_weight` 与 `submissions.member_adjustments` 预留 `weight`（默认 `1.00`）和 `offset`（默认 `0`）：
+- **正式计分版本与截止约束（对应 `FR-05.2`, `FR-07`, `C-06`）**：
+  - 默认以小组在**截止时间前最新一次提交**作为当前计分版本（`submissions.is_final = true`，数据库通过部分唯一索引 `UNIQUE (experiment_id, group_id) WHERE is_final = true` 保证每组每实验至多一条计分版本）。
+  - **截止时间边界**：超过实验 `deadline` 后，学生侧禁止新提交与触发重测；助教可在批阅页随时查看该组历史提交列表，按需手动切换/锁定任意版本为正式计分版本（`POST /api/admin/submissions/{id}/set-final`）或由助教发起重测。
+  - **批阅闭环与快照固化**：助教在后台按实验从全量小组出发查看完成进度，点击小组进入批阅页面：页面主区域直接全宽通过 `pdfjs-dist` 流式渲染学生 PDF 报告（支持缩放翻页及一键下载源码包），无需分屏；页面顶部或底部常驻批阅打分栏，可查看自动评测得分并展开明细、直接录入主观分、加分项及备注评语。**助教点击保存评分时，同步记录 `reviewed_at`、固化当时采用的客观分（`graded_auto_score`）及小组成员与个人系数快照（`member_snapshot`）**，避免后续调组或未确认重测污染已批阅成绩。
+  - **成绩公式与个人系数预留**：组总分 `group_total = graded_auto_score + manual_score + bonus_score`（支持实验级 `score_cap` 封顶）。通过 `lab_group_members.default_weight` 与 `submissions.member_adjustments` 预留 `weight`（默认 `1.00`）和 `offset`（默认 `0`）：
 
 $$
 \text{个人最终得分} = \text{round}(\text{group\_total} \times \text{weight} + \text{offset},\ 2)
 $$
 
-- 导出全班成绩单（`.csv` / `.xlsx`）时自动按学生学号展开，未建组或未提交学生显式标记为缺交。
+- **全班名册基准成绩导出**：导出全班成绩单（`.csv` / `.xlsx`）时，以 `course_roster`（全班学号 + 真实姓名）为左表关联学生账号、小组归属及正式计分提交（已批阅优先读取固化的 `member_snapshot`），确保未注册、未入组、零提交、未测试、未批阅与已批 0 分均清晰区分并准确展示真实姓名。
 
 ---
 
@@ -172,7 +175,7 @@ data-integration-platform/
 ├── cmd/server/main.go               # 程序入口：配置加载、依赖装配、Worker 恢复与 HTTP 启动
 ├── internal/
 │   ├── api/                         # Gin 路由注册、Handler、JWT/RBAC 中间件、限流中间件
-│   ├── model/                       # GORM 实体模型（8 张核心表）
+│   ├── model/                       # GORM 实体模型（9 张核心表）
 │   ├── service/                     # 认证、组队、实验分发、提交、批阅导出业务逻辑
 │   ├── envprovider/                 # EnvProvider 接口、docker_provider.go (含 Stream 网关)、static_provider.go
 │   ├── judge/                       # 同步连接预检、Worker Pool、Watermark / ClickHouse / CSV-SQLite 策略
@@ -181,27 +184,28 @@ data-integration-platform/
 └── deploy/                          # docker-compose.yml、纯净 Ubuntu/Debian+SSH 镜像 Dockerfile、宿主机网关初始化脚本
 ```
 
-### 3.2 核心数据库表结构（共 8 张）
+### 3.2 核心数据库表结构（共 9 张）
 
 | 表名 | 核心字段设计 | 职责与关键约束 |
 | --- | --- | --- |
-| `users` | `id`, `student_id` (UK), `username`, `email`, `password_hash` (NULLABLE), `auth_source` (`LOCAL`/`NJU_SSO`), `role` (`STUDENT`/`TA`/`ADMIN`), `auth_version` (INT DEFAULT 1), `created_at` | 用户与三角色鉴权；`LOCAL` 账号 `password_hash` 非空；`role`/`auth_source` 枚举约束；`auth_version` 支持登出/改密/降权立即失效旧 JWT |
-| `lab_hosts` | `id`, `name`, `ip`, `public_ip`, `docker_port`, `tls_cert_path`, `gateway_container`, `gateway_conf_dir`, `base_image`, `managed` (BOOL), `max_groups`, `enabled` (BOOL), `desired_config_version`, `applied_config_version` | 登记实验宿主机（真实清单见部署前确认）；`managed` 为自动托管/静态回退权威开关，`enabled` 控制是否参与新调度；记录网关配置版本 |
+| `course_roster` | `id`, `student_id` (UK), `real_name`, `created_at` | 课程学生名册；管理员开课前导入，注册校验学号绑定真名，作为全班成绩导出左连接基准 |
+| `users` | `id`, `student_id` (UK), `real_name`, `username`, `email`, `password_hash` (NULLABLE), `auth_source` (`LOCAL`/`NJU_SSO`), `role` (`STUDENT`/`TA`/`ADMIN`), `auth_version` (INT DEFAULT 1), `created_at` | 用户与三角色鉴权；`real_name` 源自名册不可自改；`LOCAL` 账号 `password_hash` 非空；`auth_version` 支持登出/改密/降权立即失效旧 JWT |
+| `lab_hosts` | `id`, `name`, `ip`, `public_ip`, `docker_port`, `tls_cert_path`, `gateway_container`, `gateway_conf_dir`, `base_image`, `managed` (BOOL), `max_groups`, `allowed_group_range` (NULLABLE), `enabled` (BOOL), `desired_config_version`, `applied_config_version` | 登记实验宿主机（真实清单与 NAT 拓扑暂定待现场确认）；预留 `allowed_group_range` 兼容固定 NAT 分段或自由最低负载调度；`managed` 为权威开关，`enabled` 控制新调度 |
 | `lab_groups` | `id`, `group_no` (UK, 1..N), `name`, `leader_id` (FK), `locked` (BOOL), `expected_watermarks` (JSONB), `created_at` | 小组主体、防乱锁定状态及各组 Kafka 水印预期答案（开放列表 DTO 严禁序列化水印字段） |
 | `lab_group_members` | `id`, `group_id` (FK, IDX), `user_id` (FK, UK), `default_weight` (DEFAULT `1.00`), `joined_at` | `user_id` 唯一约束保证一人仅属一组；`group_id` 索引；预留个人默认权重 |
 | `group_environments` | `id`, `group_id` (FK, UK), `host_id` (FK, IDX), `container_id`, `container_ip`, `base_port`, `port_mappings` (JSONB), `port_config_version` (INT), `ssh_user`, `ssh_password_enc`, `static_endpoint` (JSONB), `status` (`PROVISIONING`/`RUNNING`/`STOPPED`/`STATIC`), `updated_at` | 托管模式 `(host_id, container_ip)` 唯一约束；`ssh_password_enc` 与静态凭据应用层 AES-GCM 加密（密钥独立于 DB）；`port_config_version` 乐观锁防并发覆盖 |
 | `experiments` | `id`, `category`, `title`, `description`, `markdown_content`, `pdf_path`, `attachment_path`, `eval_mode` (`ONLINE`/`OFFLINE`/`BOTH`), `auto_max_score`, `manual_max_score`, `score_cap` (NULLABLE), `deadline`, `test_unit_id` (FK, NULLABLE), `archived` (BOOL), `created_at` | 实验元数据、双格式文档与附件路径、封顶配置与截止时间；`test_unit_id` 可空支持先发文档后绑规则；已有提交的实验仅归档不硬删 |
-| `test_units` | `id`, `version` (INT), `description`, `expected_tables` (JSONB), `watermark_rule` (JSONB), `online_rules` (JSONB), `offline_slots_and_rules` (JSONB), `export_script_hint`, `updated_at` | 声明式评测规则（含版本号与预检目标表名列表），发布时校验各模式 `check_id`、槽位与满分边界 |
-| `submissions` | `id`, `experiment_id` (FK), `group_id` (FK), `submitter_id` (FK), `used_eval_mode`, `report_path`, `code_path`, `watermark_path`, `offline_files` (JSONB), `ch_auth_params_enc`, `test_unit_version`, `run_seq` (INT), `test_status`, `judged_at`, `auto_score`, `validation_results` (JSONB), `manual_score`, `bonus_score`, `review_comment`, `reviewer_id` (FK, NULLABLE), `reviewed_at` (NULLABLE), `member_adjustments` (JSONB), `created_at`, `updated_at` | 独立提交与不可覆盖文件清单；`ch_auth_params_enc` 应用层加密；`reviewed_at` 区分“未批阅”与“批了 0 分”；建 `(experiment_id, group_id, created_at)` 与 `test_status` 索引；本地文件卷禁止静态公开暴露 |
+| `test_units` | `id`, `version` (INT), `description`, `expected_tables` (JSONB), `watermark_rule` (JSONB), `online_rules` (JSONB), `offline_slots_and_rules` (JSONB), `export_script_hint`, `updated_at` | 声明式评测规则（含版本号与预检目标表名列表），发布时校验在线/离线同构 `check_id`、槽位与满分一致 |
+| `submissions` | `id`, `experiment_id` (FK), `group_id` (FK), `submitter_id` (FK), `used_eval_mode`, `is_final` (BOOL), `report_path`, `code_path`, `watermark_path`, `offline_files` (JSONB), `ch_auth_params_enc`, `test_unit_version`, `run_seq` (INT), `test_status`, `judged_at`, `auto_score`, `validation_results` (JSONB), `graded_auto_score`, `manual_score`, `bonus_score`, `review_comment`, `reviewer_id` (FK, NULLABLE), `reviewed_at` (NULLABLE), `member_snapshot` (JSONB), `member_adjustments` (JSONB), `created_at`, `updated_at` | 独立提交与不可覆盖文件清单；部分唯一索引 `(experiment_id, group_id) WHERE is_final = true` 锁定唯一计分版；`reviewed_at` 区分未批与 0 分；批阅固化 `graded_auto_score` 与 `member_snapshot`；`ch_auth_params_enc` 应用层加密；建 `(experiment_id, group_id, created_at)` 与 `test_status` 索引 |
 
 ### 3.3 核心 API 分组概览
 
-- **认证与用户**：`POST /api/auth/{register,login,logout}`、`GET /api/auth/sso/{login,callback}`、`GET/PUT /api/user/{me,profile,password}`、`GET/POST/PUT /api/admin/users/*`
+- **认证与用户**：`POST /api/auth/{register,login,logout}`、`GET /api/auth/sso/{login,callback}`、`GET/PUT /api/user/{me,profile,password}`、`GET/POST/PUT /api/admin/users/*`、`POST /api/admin/roster/import`
 - **小组管理**：`GET /api/groups`、`GET /api/groups/my`、`POST /api/groups/{create,join,leave}`、`GET/POST/PUT /api/admin/groups/*`、`POST /api/admin/groups/watermarks/import`
 - **实验与数据源**：`GET /api/experiments/*`、`GET /api/experiments/{id}/{pdf,attachment}`、`GET /api/datasource/status`、`POST/PUT/DELETE /api/admin/experiments/*`
 - **容器与端口**：`GET /api/env/my`、`POST /api/env/{provision,start,stop,reset}`、`PUT /api/env/ports`、`GET/POST/PUT /api/admin/hosts/*`
 - **预检与评测**：`POST /api/judge/ping-clickhouse`、`POST /api/experiments/{id}/submit`、`GET /api/submissions/group`、`POST /api/judge/run`、`GET /api/judge/result/{submissionId}`、`POST/PUT /api/admin/test-units/*`
-- **批阅与导出**：`GET /api/admin/experiments/{id}/submissions`、`GET /api/admin/submissions/{id}/{report,code}`、`POST /api/admin/submissions/{id}/review`、`GET /api/admin/experiments/{id}/export-grades`
+- **批阅与导出**：`GET /api/admin/experiments/{id}/submissions`、`GET /api/admin/submissions/{id}/{report,code}`、`POST /api/admin/submissions/{id}/set-final`、`POST /api/admin/submissions/{id}/review`、`GET /api/admin/experiments/{id}/export-grades`
 
 ---
 
@@ -211,9 +215,9 @@ data-integration-platform/
 
 | 需求编号 | 需求 / 约束摘要 | 具体实现模块 / 代码路径 | 关联表、接口或机制 | 实现阶段 |
 | --- | --- | --- | --- | --- |
-| **FR-01.1** | 学号注册/登录/登出与 NJU 认证支持 | `internal/service/auth_service.go`<br/>`internal/api/auth_handler.go`<br/>`web/src/views/Login.vue` | `users` 表（`auth_source`, `password_hash` 可空）；`POST /api/auth/{register,login}`；`GET /api/auth/sso/{login,callback}` | 阶段一 |
-| **FR-01.2** | 个人资料查看与用户名/邮箱/密码修改 | `internal/service/user_service.go`<br/>`web/src/components/UserProfileDrawer.vue` | `PUT /api/user/{profile,password}`；原密码校验与密码强度检查 | 阶段一 |
-| **FR-01.3** | 管理员用户列表、新增账号与三角色管理 | `internal/api/admin_user_handler.go`<br/>`web/src/views/admin/UserManage.vue` | `GET/POST/PUT /api/admin/users/*`；RBAC 中间件区分 `STUDENT`/`TA`/`ADMIN` | 阶段一 |
+| **FR-01.1** | 课程名册校验注册、登录/登出与 NJU 认证边界 | `internal/service/auth_service.go`<br/>`internal/api/auth_handler.go`<br/>`web/src/views/Login.vue` | `course_roster` + `users`（`real_name` 源自名册、`auth_version` 失效控制）；`POST /api/auth/{register,login,logout}`；NJU SSO 预留边界 | 阶段一 |
+| **FR-01.2** | 个人资料查看与昵称/邮箱/密码修改 | `internal/service/user_service.go`<br/>`web/src/components/UserProfileDrawer.vue` | `PUT /api/user/{profile,password}`；原密码校验与密码强度检查（`real_name` 不可自改） | 阶段一 |
+| **FR-01.3** | 管理员课程名册导入、用户列表与三角色管理 | `internal/api/admin_user_handler.go`<br/>`web/src/views/admin/UserManage.vue` | `POST /api/admin/roster/import`、`GET/POST/PUT /api/admin/users/*`；RBAC 中间件区分 `STUDENT`/`TA`/`ADMIN` | 阶段一 |
 | **FR-02.1** | 学生自助建组（有序 `group_no`）与入组 | `internal/service/group_service.go`<br/>`web/src/views/MyGroup.vue` | `lab_groups`, `lab_group_members`；事务内分配最小可用 `group_no`；开放小组列表/按组号加入；`GET /api/groups`、`POST /api/groups/{create,join}` | 阶段一 |
 | **FR-02.2** | 人数上限控制、未锁可退与开通/提交后自动锁定 | `internal/service/group_service.go`<br/>`internal/service/env_service.go` | `lab_groups.locked` 标志；开通容器或首次提交自动置 `true`；`POST /api/groups/leave` 校验拦截 | 阶段一（锁定联动在阶段三/四） |
 | **FR-02.3** | 助教强制编组/调人/锁定与解锁/导入 Kafka 水印 | `internal/api/admin_group_handler.go`<br/>`web/src/views/admin/GroupManage.vue` | `lab_groups.expected_watermarks`；`POST /api/admin/groups/watermarks/import` 与成员调度接口 | 阶段一 |
@@ -231,9 +235,9 @@ data-integration-platform/
 | **FR-06.3** | Kafka 水印、ClickHouse SQL、离线 CSV 三策略 | `internal/judge/{watermark,ch_probe,csv_sqlite}.go` | 公共水印（诊断不泄完整答案）+ 按模式择一执行 `ClickHouseProbeStrategy`（`readonly=1`）或 `OfflineCsvStrategy`（单连接内存 SQLite 参数化导入） | 阶段四 |
 | **FR-06.4** | 前端状态轮询与逐项诊断明细展示 | `web/src/composables/usePolling.ts`<br/>`web/src/components/JudgeResultModal.vue` | `TESTING` 1s / `QUEUED` 3s 轮询；展示总分、通过/失败数、仅看失败项筛选与诊断原因 | 阶段四 |
 | **FR-07.1** | 助教查看全班各组实验进度与筛选 | `internal/api/admin_review_handler.go`<br/>`web/src/views/admin/SubmissionProgress.vue` | `GET /api/admin/experiments/{id}/submissions`；按提交/批阅状态筛选 | 阶段五 |
-| **FR-07.2** | 在线预览 PDF 报告、下载源码与打分备注 | `web/src/views/admin/SubmissionReview.vue`<br/>`internal/api/admin_review_handler.go` | `GET /api/admin/submissions/{id}/{report,code}`；主区域全宽 `pdfjs-dist` 阅读，顶部/底部栏展示自动得分并录入评分与备注 | 阶段五 |
-| **FR-07.3** | 主客观合分、个人系数预留微调与成绩导出 | `internal/service/grade_export_service.go` | `submissions.member_adjustments` + `lab_group_members.default_weight`；`GET /api/admin/experiments/{id}/export-grades`（CSV/XLSX 含缺交标记） | 阶段五 |
-| **NFR-01** | 性能与响应（150 并发、P95 ≤ 500ms、预检 ≤ 3s、评测 ≤ 15s、建容器 ≤ 30s、热改端口 ≤ 3s） | 全链路数据库连接池 + `context.WithTimeout` + Nginx Stream 热重载 | GORM 连接池；探活 30s 缓存；预检 `3s`/单 SQL `5s` 超时；Worker Pool 6 并发；`nginx -s reload` 毫秒级生效 | 阶段二~四 |
+| **FR-07.2** | 在线预览 PDF 报告、锁定计分版本、下载源码与打分 | `web/src/views/admin/SubmissionReview.vue`<br/>`internal/api/admin_review_handler.go` | `GET /api/admin/submissions/{id}/{report,code}`、`POST /api/admin/submissions/{id}/{set-final,review}`；主区域全宽 `pdfjs-dist` 阅读，顶/底栏切版本与打分并固化 `graded_auto_score` 与 `member_snapshot` | 阶段五 |
+| **FR-07.3** | 主客观合分、个人系数微调与名册基准成绩导出 | `internal/service/grade_export_service.go` | 以 `course_roster` 为左表关联计分提交与 `member_snapshot`/`member_adjustments`；`GET /api/admin/experiments/{id}/export-grades`（CSV/XLSX 区分未注册/未交/未测/未批/0 分） | 阶段五 |
+| **NFR-01** | 性能与响应（150 并发、P95 ≤ 500ms、预检 ≤ 3s、评测 ≤ 15s、建容器 ≤ 30s、热改端口 ≤ 3s） | 全链路数据库连接池 + `context.WithTimeout` + Nginx Stream 热重载 | GORM 连接池；探活 30s 缓存；预检总预算 `3s`；单 SQL `3s`/整次任务 `15s` 硬预算，10 组并发下 P95 ≤ 15s（纯执行 ≤ 5s）；Worker Pool 默认 6 并发；`nginx -s reload` 热生效 | 阶段二~四 |
 | **NFR-02** | 安全与隔离（无宿主机 root、非特权、`enable_icc=false`、防 SSRF、只读探针、防越权、bcrypt） | `internal/api/middleware/`、`internal/envprovider/`、`internal/judge/ch_probe.go` | Docker mTLS `:2376`；`lab_net` 关闭 ICC；锁定槽位与端口池边界强校验；固定评测口 + `READONLY=1`；JWT 归属校验 + `bcrypt` | 阶段一、三、四、五 |
 | **NFR-03** | 可靠与容错（资源硬限额、数据防丢、重启恢复队列、单 SQL 隔离、静态降级） | `internal/envprovider/`、`internal/judge/worker_pool.go` | 容器 CPU/RAM 硬限制；热改端口不删容器 + `/workspace` 挂载；启动扫描恢复 `QUEUED/TESTING` 任务；`StaticManualProvider` 降级 | 阶段三、四 |
 | **NFR-04** | 可扩展与可维护（接口抽象与零迁表预留） | `EnvProvider` / `CheckStrategy` / `AuthProvider` 接口、`submissions` 表 | 策略/适配器模式解耦；`JSONB` 规则与 `member_adjustments` 零结构迁移扩展 | 贯穿全阶段 |
@@ -263,12 +267,12 @@ data-integration-platform/
 
 - **本阶段覆盖需求**：`FR-01.1`、`FR-01.2`、`FR-01.3`、`FR-02.1`、`FR-02.2`（建组/入组/上限/未锁退组）、`FR-02.3`；约束与非功能：`C-01`、`C-05`、`NFR-02`（bcrypt 与 JWT/RBAC）、`NFR-05`（基础 Compose 编排）。
 - **具体实现步骤与改动点**：
-  1. 初始化 Go 后端工程、PostgreSQL 连接与 `users`、`lab_groups`、`lab_group_members` 表自动迁移；配置 `deploy/docker-compose.yml` 基础环境。
-  2. 实现 `AuthProvider` 接口：完成本地学号密码注册/登录/登出/修改资料，落实 `auth_version` 令牌失效机制，预留默认关闭的 NJU SSO 接入边界；实现 JWT 解析与 `STUDENT`/`TA`/`ADMIN` 角色鉴权中间件。
+  1. 初始化 Go 后端工程、PostgreSQL 连接与 `course_roster`、`users`、`lab_groups`、`lab_group_members` 表自动迁移；配置 `deploy/docker-compose.yml` 基础环境。
+  2. 实现课程名册批量导入（`POST /api/admin/roster/import`）与 `AuthProvider` 接口：学生注册校验学号在名册内并绑定不可自改的 `real_name`，完成登录/登出/修改资料及 `auth_version` 令牌失效机制，预留默认关闭的 NJU SSO 接入边界；实现 JWT 解析与 `STUDENT`/`TA`/`ADMIN` 角色鉴权中间件。
   3. 实现学生自助建组（短事务锁串行分配最小可用 `group_no` 并同步写组长成员）、开放小组列表 DTO（脱敏水印字段）与按组号/列表入组（行锁校验上限与锁定态）、未锁定状态退出/组长顺位交接/解散空组；实现助教后台查看全班小组、强制编组/调人、锁定/解锁及批量导入各组 `expected_watermarks`。
-  4. 初始化 Vue 3 + TypeScript + Element Plus 前端工程，完成登录页、顶部导航、个人资料抽屉、“我的小组”页面及管理员“用户管理”与“小组管理”页面。
+  4. 初始化 Vue 3 + TypeScript + Element Plus 前端工程，完成登录页、顶部导航、个人资料抽屉、“我的小组”页面及管理员“用户与名册管理”、“小组管理”页面。
 - **明确验收条件**：
-  - 学生能正常注册登录并修改邮箱/密码；登出、改密或被管理员降权后旧 JWT 立即被拒；`TA` 可调组但无权授予/修改用户角色；`ADMIN` 可创建用户并调整角色。
+  - 管理员可批量导入全班名册（学号 + 真实姓名）；不在名册中的学号注册被拦截，已注册学生自动绑定真实姓名且无法自行篡改；登出、改密或被管理员降权后旧 JWT 立即被拒；`TA` 可调组但无权授予/修改用户角色；`ADMIN` 可创建用户并调整角色。
   - 并发建组获得互不重复的有序 `group_no`；两人同时抢占小组最后一个名额仅一人成功；超出人数上限、小组已锁定或已入组学生重复加组均被拦截；组长退组后自动顺位交接或空组解散；开放小组列表响应不含水印答案；助教可强制调整成员并批量导入各组 Kafka 水印预期集。
 
 ### 阶段二：实验内容分发（MD + PDF 双格式）与数据源探活看板
@@ -301,35 +305,35 @@ data-integration-platform/
 
 - **本阶段覆盖需求**：`FR-05.1`、`FR-05.2`、`FR-06.1`、`FR-06.2`、`FR-06.3`、`FR-06.4`、`FR-02.2`（提交自动锁定小组）；约束与非功能：`C-02`（零消息队列）、`C-04`、`NFR-01`（预检 ≤ 3s、单次评测 ≤ 15s、150 并发支撑）、`NFR-02`（固定端口防 SSRF、`READONLY=1`、文件归属校验）、`NFR-03`（启动恢复队列、单 SQL 失败隔离）、`NFR-04`（`CheckStrategy` 策略化）。
 - **具体实现步骤与改动点**：
-  1. 迁移 `test_units` 与 `submissions` 表；用课程真实样本确定在线/离线双模评分样例、CSV 体积与行列上限，开发测试单元 JSON 规则管理接口（发布校验 `check_id`、槽位与满分）。
+  1. 迁移 `test_units` 与 `submissions` 表（含 `is_final` 部分唯一索引）；依据作业三真实样本配置双模评分样例（1 项水印 + 8~12 条 SQL，在线/离线同满分，离线 CSV 总计 ≤ 20MB / ≤ 20 万行），开发测试单元 JSON 规则管理接口（发布校验 `check_id`、槽位与满分一致）。
   2. 实现 `POST /api/judge/ping-clickhouse` 同步连接预检接口（整次请求共享 `3s` 超时 + `3s` 限流，复用唯一端点解析函数、禁重定向与代理），依次校验固定 `base+1` HTTP 连通、`SELECT version()` 与参数化 `system.tables` 表名比对。
-  3. 实现小组双模提交接口（在线免填 IP/端口并加密存储 `ch_auth_params_enc`，离线模式支持未开通托管容器的小组提交并校验 `.csv` 槽位与临时落盘原子发布；提交即确保 `lab_groups.locked = true`）。
-  4. 实现 `internal/judge`：DB 条件更新入队/领取（`run_seq` 防重与 `409 Conflict`）、`chan` 唤醒 Worker Pool、启动接流量前恢复遗留 `TESTING`/`QUEUED` 任务、按模式编排 `WatermarkStrategy`（诊断不泄完整答案）+ `ClickHouseProbeStrategy`（`readonly=1` + 单 SQL `5s` 超时）或 `OfflineCsvStrategy`（单连接内存 SQLite 参数化导入）。
+  3. 实现小组双模提交接口（截止时间前新提交自动置为 `is_final = true`，超期禁止学生侧新提交与重测；在线免填 IP/端口并加密存储 `ch_auth_params_enc`，离线模式支持未开通托管容器的小组提交并校验 `.csv` 槽位与临时落盘原子发布；提交即确保 `lab_groups.locked = true`）。
+  4. 实现 `internal/judge`：DB 条件更新入队/领取（`run_seq` 防重与 `409 Conflict`）、`chan` 唤醒 Worker Pool、启动接流量前恢复遗留 `TESTING`/`QUEUED` 任务、整次任务 `15s` 硬预算与单 SQL `3s` 超时、按模式编排 `WatermarkStrategy`（诊断不泄完整答案）+ `ClickHouseProbeStrategy`（`readonly=1`）或 `OfflineCsvStrategy`（单连接内存 SQLite 参数化导入）。
   5. 前端在**容器控制台**与**在线提交弹窗**两个入口均集成“测试评测连接”按钮，实现带进度条的双模提交弹窗、小组提交记录页及 `usePolling` 自动轮询评测明细弹窗（支持“仅看失败项”筛选）。
 - **明确验收条件**：
   - **连接预检**：容器控制台与提交弹窗两处入口均可不上传文件直接测试，整次请求 ≤ 3 秒，准确报告失败阶段或“已匹配 X/Y 张目标表及缺失表名”，且数据库零提交记录。
-  - **在线/离线双模评测**：完全未开通托管容器的小组可正常完成离线提交并触发锁组；两模式对同一课程样本产出一致的逐项判定与得分；单条 SQL 超时不中断其余项，平台规则/基础设施故障与有效作业 0 分状态明确区分；模拟“入队后重启”与“执行中途重启”均能确定恢复；并发重复点击返回 `409`；按约定负载实测端到端耗时指标。
+  - **在线/离线双模评测**：完全未开通托管容器的小组可正常完成离线提交并触发锁组；两模式对同一课程样本产出一致的逐项判定与相同满分；单条 SQL 超时不中断其余项，总预算耗尽后剩余项标 `TIMEOUT`，平台故障（`SYSTEM_ERROR`）与有效作业 0 分明确区分；模拟“入队后重启”与“执行中途重启”均能确定恢复；并发重复点击返回 `409`；10 组并发触发典型作业三规则时单次纯执行 ≤ 5s、P95 端到端 ≤ 15s。
 
 ### 阶段五：助教在线批阅、主客观合分与成绩导出
 
 - **本阶段覆盖需求**：`FR-07.1`、`FR-07.2`、`FR-07.3`；约束与非功能：`C-06`（默认统一总分 + 个人系数预留）、`NFR-02`（报告与源码下载鉴权）、`NFR-04`（个人系数零迁表扩展）、`NFR-05`（完整 Docker Compose 一键部署交付）。
 - **具体实现步骤与改动点**：
   1. 开发管理端实验进度列表接口（从全量小组出发查询，支持筛出零提交/待批阅小组）、受角色与归属鉴权保护的报告 PDF 分段流式接口与源码 ZIP 下载接口。
-  2. 开发评分保存接口 `POST /api/admin/submissions/{id}/review`（记录 `reviewed_at` 区分未批阅与 0 分，支持封顶配置与 `member_adjustments` 个人 `weight`/`offset`）与全班成绩单导出接口 `GET /api/admin/experiments/{id}/export-grades`（支持 `.csv` / `.xlsx`，区分未交、未测、未批与 0 分）。
-  3. 前端实现“实验提交情况总览”页与全宽 PDF 在线批阅页（主区域由 `pdfjs-dist` 翻页缩放阅读报告，顶部/底部打分栏查看自动得分、录入评分与备注并支持下载源码；学生端同步展示最终总分与助教评语）。
+  2. 开发计分版本切换接口 `POST /api/admin/submissions/{id}/set-final`、评分保存接口 `POST /api/admin/submissions/{id}/review`（记录 `reviewed_at` 区分未批阅与 0 分，固化 `graded_auto_score` 与 `member_snapshot`，支持封顶配置与 `member_adjustments` 个人 `weight`/`offset`）与全班成绩单导出接口 `GET /api/admin/experiments/{id}/export-grades`（以 `course_roster` 为左表关联，支持 `.csv` / `.xlsx`，区分未注册、未入组、零提交、未测、未批与 0 分）。
+  3. 前端实现“实验提交情况总览”页与全宽 PDF 在线批阅页（主区域由 `pdfjs-dist` 翻页缩放阅读报告，顶部/底部打分栏支持切换/锁定正式计分版本、查看自动得分、录入评分与备注并支持下载源码；学生端同步展示最终总分与助教评语）。
   4. 完善中心服务 `deploy/docker-compose.yml` 与 Nginx 生产反向代理配置，并独立整理 5 台宿主机初始化清单，完成端到端集成联调及一次数据库与文件卷配套备份恢复验证。
 - **明确验收条件**：
-  - 助教在浏览器内即可完成全班 PDF 报告阅读、源码复核与打分，学生端实时看到总评成绩与评语；非本组普通学生越权请求他人报告或源码链接返回 `403`。
-  - 使用涵盖“未入组、零提交、已批零分、多版本提交、批后调组”的测试数据逐人核对导出成绩单，确认学号、组号、各项分值与状态准确无误。
+  - 助教在浏览器内即可完成全班 PDF 报告阅读、切换计分版本、源码复核与打分，学生端实时看到总评成绩与评语；批阅后即使再调组也不会篡改已固化的历史成绩归属；非本组普通学生越权请求他人报告或源码链接返回 `403`。
+  - 使用涵盖“未注册、未入组、零提交、已批零分、多版本提交、批后调组”的测试名册逐人核对导出成绩单，确认学号、真实姓名、组号、各项分值与状态准确无误。
   - 中心服务从空环境通过单份 `docker-compose.yml` 一键拉起，配合按清单初始化的实验宿主机走通 UC-01 ~ UC-06 全部主链路，并验证一次数据库与本地文件卷配套恢复成功。
 
 ---
 
-## 七、编码前待确认项（需课程方 / 运维拍板）
+## 七、编码前暂定项（待现场确认）
 
-以下 4 项依赖现场基础设施信息或课程教学规则，需在对应阶段编码前明确：
+以下 1 项依赖机房现场网络核实，**暂定保留灵活适配能力**（`lab_hosts` 已预留可空 `allowed_group_range` 字段），待现场确认后于阶段三编码前落定：
 
-1. **宿主机真实清单与校园网 NAT 拓扑（阻塞阶段三调度）**：确认实际 5 台宿主机 IP（`10.60.254.38~43` 为 6 个地址），以及校园网外层 NAT 是“各机独立入口且均预放行端口段”（允许自由按最低负载调度）还是“按组号/端口段固定映射到特定宿主机”（调度须受 NAT 归属约束），同时确认 `172.28.0.0/16` 与现场路由无重叠。
-2. **多次提交与重测后的正式计分版本规则（阻塞阶段五成绩模型）**：明确小组多次提交或批阅后重测/调组时，正式成绩取“截止前最新提交”还是“助教显式指定的计分版本”，以及截止时间对提交、重测、批阅三者的约束边界。
-3. **全班成绩单的名单来源与真实姓名（影响阶段一与阶段五）**：确认是否需要管理员预导入全班课程名册（含真实姓名，学生按名册绑定注册并据此导出缺交名单），还是仅导出已在平台注册的学生并同步收窄 `UC-06` 口径。
-4. **离线 CSV 证据强度与 15s 耗时验收口径（影响阶段四规则与压测）**：确认离线模式是否与在线模式享有相同自动评测满分（不足部分交由报告与源码人工复核），并明确单次实验的典型检查项数、样本量与同时触发评测的并发压测基准。
+1. **【暂定】5 台实验宿主机真实 IP 清单与校园网 NAT 拓扑（阻塞阶段三调度实现）**：
+   - 核实实际 5 台宿主机 IP（`10.60.254.38~43` 闭区间为 6 个地址），给出逐台管理 IP、学生入口 IP、已放行端口段与承载容量；
+   - 确认校园网外层 NAT 属于 **模式 A（各机独立入口且均放行端口段，自由按最低负载调度）** 还是 **模式 B（共用入口或按组号/端口段固定转发至特定宿主机，调度须按 `allowed_group_range` 约束）**；
+   - 核实 `172.28.0.0/16` 容器网桥子网与机房/校园网路由无冲突。
