@@ -223,6 +223,32 @@ func (s *ExperimentService) upload(ctx context.Context, id int64, filename strin
 	return s.Get(ctx, id, true)
 }
 
+// ClearPDF 清空实验已关联的 PDF 元数据（旧哈希文件保留至删实验时统一清理，零并发读竞态）。
+func (s *ExperimentService) ClearPDF(ctx context.Context, id int64) error {
+	return s.clearFile(ctx, id, "pdf_path", "pdf_filename")
+}
+
+// ClearAttachment 清空实验已关联的附件元数据（旧哈希文件保留至删实验时统一清理）。
+func (s *ExperimentService) ClearAttachment(ctx context.Context, id int64) error {
+	return s.clearFile(ctx, id, "attachment_path", "attachment_filename")
+}
+
+func (s *ExperimentService) clearFile(ctx context.Context, id int64, pathColumn, nameColumn string) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var e model.Experiment
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&e, id).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return response.NotFound("实验不存在")
+		}
+		if err != nil {
+			return err
+		}
+		return tx.Model(&model.Experiment{}).Where("id = ?", id).Updates(map[string]any{
+			pathColumn: "", nameColumn: "", "updated_at": time.Now(),
+		}).Error
+	})
+}
+
 // PDFFile 返回可读的 PDF 相对路径与展示文件名。
 func (s *ExperimentService) PDFFile(ctx context.Context, id int64, staff bool) (string, string, error) {
 	e, err := s.experimentForRead(ctx, id, staff)

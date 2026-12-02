@@ -314,6 +314,37 @@ func TestUploadValidationRangeAndReplace(t *testing.T) {
 	if rec.Code != http.StatusOK || resp.Code != 0 {
 		t.Fatalf("tar.gz 附件上传失败: %d/%d", rec.Code, resp.Code)
 	}
+
+	// 非管理员删除 PDF/附件返回 403。
+	if rec, _ := e.do(t, http.MethodDelete, pdfURL, studentToken, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("学生删除 PDF 应 403，得到 %d", rec.Code)
+	}
+	if rec, _ := e.do(t, http.MethodDelete, fmt.Sprintf("/api/admin/experiments/%d/attachment", detail.ID), studentToken, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("学生删除附件应 403，得到 %d", rec.Code)
+	}
+
+	// 管理员移除 PDF 与附件后，详情标记置 false 且下载返回 404。
+	if rec, resp := e.do(t, http.MethodDelete, pdfURL, adminToken, nil); rec.Code != http.StatusOK || resp.Code != 0 {
+		t.Fatalf("删除 PDF 失败: %d/%d", rec.Code, resp.Code)
+	}
+	if rec, resp := e.do(t, http.MethodDelete, fmt.Sprintf("/api/admin/experiments/%d/attachment", detail.ID), adminToken, nil); rec.Code != http.StatusOK || resp.Code != 0 {
+		t.Fatalf("删除附件失败: %d/%d", rec.Code, resp.Code)
+	}
+	var cleared service.ExperimentDetailDTO
+	rec, resp = e.do(t, http.MethodGet, fmt.Sprintf("/api/experiments/%d", detail.ID), adminToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("读取实验详情失败: %d", rec.Code)
+	}
+	decodeData(t, resp, &cleared)
+	if cleared.HasPDF || cleared.PDFFilename != "" || cleared.HasAttachment || cleared.AttachmentFilename != "" {
+		t.Fatalf("删除后文件元数据应清空: %+v", cleared)
+	}
+	if rec := e.binaryRequest(t, readURL, studentToken, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("删除后读 PDF 应 404，得到 %d", rec.Code)
+	}
+	if rec := e.binaryRequest(t, fmt.Sprintf("/api/experiments/%d/attachment", detail.ID), studentToken, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("删除后读附件应 404，得到 %d", rec.Code)
+	}
 }
 
 func TestDataSourceStatusIncludesKafkaGroup(t *testing.T) {

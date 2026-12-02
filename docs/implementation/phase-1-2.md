@@ -355,7 +355,7 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
   - **`MyGroupDTO`**（脱敏）：`{ id, group_no, name, leader_id, locked, kafka_group_id, max_members, members: [{ user_id, student_id, real_name, username, is_leader, joined_at }] }`
   - **`DataSourceStatusDTO`**：`{ hive: { name, addr, online, latency_ms, checked_at, error }, kafka: { name, addr, online, latency_ms, checked_at, error }, group_no: number | null, kafka_group_id: string | null }`
 
-### 5.2 接口清单（共 35 个接口）
+### 5.2 接口清单（共 37 个接口）
 
 #### A. 认证与个人资料（8 个）
 
@@ -397,7 +397,7 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
 | `DELETE /api/admin/groups/:id` | `TA`/`ADMIN` | 无 | 先锁组行再复核 `locked=false` 且 0 成员后删除，否则 `409` |
 | `POST /api/admin/groups/watermarks/import` | `TA`/`ADMIN` | JSON 数组或 `multipart/form-data` CSV | 按 `group_no` 升序加锁核验存在性后按 ID 覆盖 `expected_watermarks` |
 
-#### D. 实验内容、受控文件与数据源探活（10 个）
+#### D. 实验内容、受控文件与数据源探活（12 个）
 
 | Method & Path | 角色 | 请求参数 | 核心响应 / 说明 |
 | --- | --- | --- | --- |
@@ -410,7 +410,9 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
 | `PUT /api/admin/experiments/:id` | `ADMIN` | 全量更新体（同上 + `archived: bool`） | **采用全量替换语义**：显式传 `deadline: null` 清除截止时间、`score_cap: null` 取消封顶、`archived: false` 解除归档 |
 | `DELETE /api/admin/experiments/:id` | `ADMIN` | 无 | 锁实验行删除（M1 无提交物理删并清目录；预留 `SubmissionChecker`） |
 | `POST /api/admin/experiments/:id/pdf` | `ADMIN` | `multipart/form-data` (`file`: `.pdf`) | `MaxBytesReader` + `%PDF-` 魔数校验 + 锁实验行原子发布 |
+| `DELETE /api/admin/experiments/:id/pdf` | `ADMIN` | 无 | 锁实验行清空 `pdf_path` 与 `pdf_filename`（保留磁盘旧哈希文件至删实验统一清理，零并发读竞态） |
 | `POST /api/admin/experiments/:id/attachment` | `ADMIN` | `multipart/form-data` (`file`: `.zip`/`.tar.gz`) | `MaxBytesReader` + 魔数校验 + 锁实验行原子发布 |
+| `DELETE /api/admin/experiments/:id/attachment` | `ADMIN` | 无 | 锁实验行清空 `attachment_path` 与 `attachment_filename`（保留磁盘旧哈希文件至删实验统一清理） |
 
 ---
 
@@ -426,7 +428,7 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
 | `/my-group` | `MyGroup.vue` | 已登录 | 学生可建组/按开放列表或组号加入/未锁退组；`TA`/`ADMIN` 展示引导前往后台小组管理 |
 | `/admin/groups` | `admin/GroupManage.vue` | `TA` / `ADMIN` | 全班小组、通过 `include_candidates=true` 选取未分组学生建组/调人、锁/解锁、导入水印 |
 | `/admin/users` | `admin/UserManage.vue` | 仅 `ADMIN` | Tab1 课程名册导入与状态检索；Tab2 用户列表、手动建号、改角色、重置密码 |
-| `/admin/experiments` | `admin/ExperimentManage.vue` | 仅 `ADMIN` | 实验 CRUD、Markdown 编辑预览、PDF/附件独立上传替换与进度条 |
+| `/admin/experiments` | `admin/ExperimentManage.vue` | 仅 `ADMIN` | 实验 CRUD、Markdown 编辑预览、PDF/附件独立上传替换与移除 |
 
 - **Axios 拦截器**（`web/src/api/http.ts`）：自动附加 `Authorization: Bearer <token>`；收到 `401` 时清空 Pinia/localStorage 令牌并跳转 `/login`；收到 `403` 弹出无权限提示；展示后端 `message`。
 
@@ -436,7 +438,7 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
    - 因 `v-html` 内容不绑定 Vue `@click`，在最外层容器上绑定**原生点击事件委托**，点击 `[data-copy-btn]` 时向上查找代码块并读取对应 `<code>` 节点的 `textContent`（确保复制的是原始纯文本而非高亮 `<span>` 标签）；
    - 复制工具函数同时覆盖 `navigator.clipboard` 缺失或 `writeText` 抛错拒绝（HTTP 非安全上下文），自动降级为隐藏 `<textarea>` + `document.execCommand('copy')` 并根据实际返回值弹出成功/失败提示。
 2. **`PdfViewer.vue`（通用分段流式预览，供阶段五批阅直接复用）**：
-   - 组件接收通用受控 `pdfUrl: string` prop（M1 传 `/api/experiments/${id}/pdf`，M3 批阅页传 `/api/submissions/${id}/report`），使用 `pdfjs-dist` 配置 `httpHeaders: { Authorization: 'Bearer ' + token }` 与 `disableAutoFetch: true` 请求流式分片（配合后端 `Range` 返回 `206`，大 PDF 首屏秒开）；支持翻页、跳页、缩放与适应宽度。
+   - 组件接收通用受控 `pdfUrl: string` prop（M1 传 `/api/experiments/${id}/pdf`，M3 批阅页传 `/api/submissions/${id}/report`），使用 `pdfjs-dist` 配置 `httpHeaders: { Authorization: 'Bearer ' + token }` 与 `disableAutoFetch: true` 请求流式分片（配合后端 `Range` 返回 `206`，大 PDF 首屏秒开）；支持**单页翻页与竖向连续滚动切换**（连续模式按视口懒渲染，避免大文档爆内存）、跳页、缩放与适应宽度。
 3. **带鉴权的附件下载**：
    - 浏览器原生 `<a href>` 无法携带 `Authorization: Bearer`，前端点击下载附件时通过 Axios 发起 `GET /api/experiments/:id/attachment`（`responseType: 'blob'` + `onDownloadProgress` 显示下载进度），解析响应头 `Content-Disposition` 中的 `filename*` 还原中文文件名，触发临时 `URL.createObjectURL(blob)` 下载并在完成后立即调用 `URL.revokeObjectURL` 释放内存。
 4. **`UserProfileDrawer.vue`**：

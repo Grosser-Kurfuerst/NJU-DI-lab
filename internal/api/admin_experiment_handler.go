@@ -76,6 +76,30 @@ func (h *AdminExperimentHandler) uploadAttachment(c *gin.Context) {
 	})
 }
 
+func (h *AdminExperimentHandler) deletePDF(c *gin.Context) {
+	id, ok := parseExperimentID(c)
+	if !ok {
+		return
+	}
+	if err := h.svc.ClearPDF(c.Request.Context(), id); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
+}
+
+func (h *AdminExperimentHandler) deleteAttachment(c *gin.Context) {
+	id, ok := parseExperimentID(c)
+	if !ok {
+		return
+	}
+	if err := h.svc.ClearAttachment(c.Request.Context(), id); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, nil)
+}
+
 func (h *AdminExperimentHandler) upload(c *gin.Context, maxBytes int64,
 	do func(id int64, filename string, r io.Reader) error) {
 	id, ok := parseExperimentID(c)

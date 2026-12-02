@@ -5,6 +5,7 @@ import { Document, FolderOpened, Plus, Upload } from '@element-plus/icons-vue'
 import {
   createExperiment,
   deleteExperiment,
+  deleteExperimentFile,
   updateExperiment,
   uploadExperimentFile,
   type ExperimentInput,
@@ -41,7 +42,19 @@ const uploadKind = ref<'pdf' | 'attachment'>('pdf')
 const uploadFile = ref<File | null>(null)
 const uploadPercent = ref(0)
 const uploading = ref(false)
+const removingFile = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
+
+const currentUploadFilename = computed(() => {
+  if (!uploadTarget.value) return ''
+  return uploadKind.value === 'pdf'
+    ? uploadTarget.value.has_pdf
+      ? uploadTarget.value.pdf_filename || '已上传 PDF'
+      : ''
+    : uploadTarget.value.has_attachment
+      ? uploadTarget.value.attachment_filename || '已上传附件'
+      : ''
+})
 
 const publishedCount = computed(() => items.value.filter((i) => !i.archived).length)
 const archivedCount = computed(() => items.value.filter((i) => i.archived).length)
@@ -179,6 +192,29 @@ async function submitUpload() {
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
     uploading.value = false
+  }
+}
+
+async function removeUploadedFile() {
+  if (!uploadTarget.value) return
+  const label = uploadKind.value === 'pdf' ? 'PDF 文档' : '附件压缩包'
+  try {
+    await ElMessageBox.confirm(`确认移除实验「${uploadTarget.value.title}」当前的${label}？`, `移除${label}`, {
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+  removingFile.value = true
+  try {
+    await deleteExperimentFile(uploadTarget.value.id, uploadKind.value)
+    ElMessage.success(`已移除${label}`)
+    uploadVisible.value = false
+    await load()
+  } catch (error) {
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+  } finally {
+    removingFile.value = false
   }
 }
 
@@ -344,12 +380,21 @@ onMounted(load)
       </template>
     </el-dialog>
 
-    <el-dialog v-model="uploadVisible" :title="uploadKind === 'pdf' ? '上传实验 PDF 文档' : '上传实验附件压缩包'" width="480px">
+    <el-dialog v-model="uploadVisible" :title="uploadKind === 'pdf' ? '管理实验 PDF 文档' : '管理实验附件压缩包'" width="500px">
       <p class="dialog-hint">
         目标实验：<strong>{{ uploadTarget?.title }}</strong>（{{
           uploadKind === 'pdf' ? '仅支持真实 %PDF- 魔数，上限 50MB' : '仅支持 .zip / .tar.gz / .tgz，上限 200MB'
         }}）
       </p>
+      <div v-if="currentUploadFilename" class="current-file-bar">
+        <div class="current-file-meta">
+          <span class="muted">当前已绑定</span>
+          <span class="current-file-name mono" :title="currentUploadFilename">{{ currentUploadFilename }}</span>
+        </div>
+        <el-button size="small" type="danger" plain :loading="removingFile" @click="removeUploadedFile">
+          移除当前{{ uploadKind === 'pdf' ? ' PDF' : '附件' }}
+        </el-button>
+      </div>
       <label class="file-drop">
         <input
           ref="fileInput"
@@ -358,7 +403,7 @@ onMounted(load)
           @change="pickFile"
         />
         <el-icon class="drop-icon"><Upload /></el-icon>
-        <span>{{ uploadFile ? uploadFile.name : '点击选择本地文件' }}</span>
+        <span>{{ uploadFile ? uploadFile.name : currentUploadFilename ? '点击选择新文件以覆盖替换' : '点击选择本地文件' }}</span>
       </label>
       <el-progress v-if="uploadPercent > 0" :percentage="uploadPercent" class="progress" />
       <template #footer>
@@ -469,6 +514,33 @@ onMounted(load)
   margin: 0 0 14px;
   font-size: 13px;
   color: var(--ink-secondary);
+}
+
+.current-file-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line-subtle);
+}
+
+.current-file-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.current-file-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .file-drop {

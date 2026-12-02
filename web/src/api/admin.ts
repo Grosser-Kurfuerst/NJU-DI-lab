@@ -124,3 +124,7 @@ export async function uploadExperimentFile(id: number, kind: 'pdf' | 'attachment
   })
 }
 
+export function deleteExperimentFile(id: number, kind: 'pdf' | 'attachment') {
+  return del<null>(`/admin/experiments/${id}/${kind}`)
+}
+

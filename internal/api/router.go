@@ -83,7 +83,9 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	adminExperiments.PUT("/:id", adminExpH.update)
 	adminExperiments.DELETE("/:id", adminExpH.delete)
 	adminExperiments.POST("/:id/pdf", adminExpH.uploadPDF)
+	adminExperiments.DELETE("/:id/pdf", adminExpH.deletePDF)
 	adminExperiments.POST("/:id/attachment", adminExpH.uploadAttachment)
+	adminExperiments.DELETE("/:id/attachment", adminExpH.deleteAttachment)
 
 	admin := authed.Group("/admin")
 	admin.Use(middleware.RequireRoles(model.RoleAdmin))
