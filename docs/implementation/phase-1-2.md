@@ -2,7 +2,7 @@
 
 | 文档属性 | 内容 |
 | --- | --- |
-| **文档版本** | v1.1（依据 Codex 评审修订） |
+| **文档版本** | v1.2（补齐跨阶段接口对齐） |
 | **所属里程碑** | M1（合并实施系统设计中的阶段一 + 阶段二，按方案 B 推进） |
 | **设计依据** | [需求文档（v1.2）](../requirements.md) · [系统设计文档（v2.3）](../system-design.md) |
 | **适用范围** | 编码前可直接据以开发的详细工程规格（数据库迁移、Go 后端、Vue 3 前端、基础部署与验收） |
@@ -252,7 +252,8 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
   - Claims 结构体：`{ uid, student_id, role, auth_version, exp, iat }`；解析时**强制仅接受 `HS256` 算法**并要求存在有效 `exp`；
   - 按 `uid` 查 `users` 核对 **`user.AuthVersion == claims.AuthVersion`**，后续 RBAC 鉴权与业务处理统一以**查库所得最新 `user.Role`** 为准；
   - 触发 `auth_version = auth_version + 1` 的 4 个动作（同事务提交）：**用户登出**、**用户修改密码**（改密后以新 `auth_version` 签发新 `token` 返回）、**管理员变更用户角色**、**管理员重置用户密码**，立即令旧 JWT 返回 `401`。
-- **RBAC 权限边界**：
+- **RBAC 权限边界（按端点精确装配，不按粗粒度路径前缀一刀切）**：
+  - M1 路由按下方矩阵装配；后续 M2 新增 `PUT /api/admin/groups/:id/static-env` 仅限 `ADMIN`、M3 新增 `/api/admin/experiments/:id/{submissions,export-grades}` 放行 `TA`/`ADMIN`，均在路由注册处显式按端点指定角色中间件。
 
 | 路由分组 | `STUDENT` | `TA` | `ADMIN` |
 | --- | :---: | :---: | :---: |
@@ -295,7 +296,7 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
    - 查询剩余成员（`ORDER BY joined_at ASC, id ASC`）：若为空组直接 `DELETE FROM lab_groups WHERE id = ?`；若原组长退出则更新 `lab_groups.leader_id = remaining[0].UserID`。
 4. **公共锁组与跨阶段保护契约（供 M2/M3 复用）**：
    - 提供 `LockGroupTx(tx *gorm.DB, groupID int64) error`；
-   - **跨阶段保护契约**：M1 保留助教手动 `locked=true/false`；后续 M2（开通容器）与 M3（产生提交）接入后，**手动解锁、末人退组解散空组、后台删空组**三条路径均须在组行锁内通过扩展检查器核验该组不存在历史环境或提交记录，历史组永不释放/复用其 `group_no`（助教仍可通过 `move-member` 调整锁定组人员）。
+   - 定义可组合保护接口 `type GroupProtector interface { IsGroupProtectedTx(tx *gorm.DB, groupID int64) (bool, error) }`：M1 默认注入空实现，M2 注入 `EnvGroupProtector`（含 `PROVISIONING` 临时冻结与历史环境记录），M3 组合 `SubmissionGroupProtector`，**二者取并集并在调用方已持组锁的事务 `tx` 内判定**，统一保护手动解锁、末人退组解散空组与后台删空组三条路径。
 5. **助教后台干预**：
    - **全局 DTO 脱敏**：学生侧所有涉及小组的响应（`GET /api/groups`、`GET /api/groups/my`、`POST /api/groups/{create,join}`、`GET /api/user/me.group`、`POST /api/auth/login`）统一只序列化专用 `PublicGroupDTO` / `MyGroupDTO`，**结构体内严禁包含 `expected_watermarks`**，杜绝直接序列化 GORM 实体。
    - **未分组学生候选（解决 TA 无权查 `/api/admin/users`）**：`GET /api/admin/groups` 扩展支持或新增查询参数 `include_candidates=true`（或同模块内提供最小候选字段），返回全班学生最小编组视图 `[{ user_id, student_id, real_name, group_id, group_no }]`（仅限 `STUDENT` 角色，不含邮箱/密码/管理员信息），让 `TA` 在小组管理页直接选取未入组学生完成强制建组与调人。
@@ -324,7 +325,7 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
      - 附件下载设置 `Content-Disposition: attachment; filename*=UTF-8''<escaped>`；**二进制文件成功响应不包裹 JSON 信封，仅错误时返回统一 JSON 错误体**。
 2. **归档实验访问控制与删除扩展点**：
    - **归档实验一致权限**：`archived = true` 的实验对 `STUDENT` 在列表、详情（`GET /api/experiments/:id`）、PDF（`GET /api/experiments/:id/pdf`）与附件（`GET /api/experiments/:id/attachment`）四条路径**一律不可见（返回 `404`）**；`TA` / `ADMIN` 可继续读取归档实验（供历史批阅复核）。
-   - **删除扩展点**：定义 `type SubmissionChecker interface { HasSubmissions(ctx context.Context, experimentID int64) (bool, error) }`；M1 默认注入 `NoopSubmissionChecker`（恒返回 `false`），事务锁住实验行删除记录后清理 `experiments/{exp_id}/` 目录；M3（阶段四）接入 `submissions` 后替换为真实实现，有提交则转为 `archived = true`。
+   - **删除扩展点**：定义 `type SubmissionChecker interface { HasSubmissionsTx(tx *gorm.DB, experimentID int64) (bool, error) }`；M1 默认注入 `NoopSubmissionChecker`（恒返回 `false`），事务锁住实验行（`FOR UPDATE`）删除记录后清理 `experiments/{exp_id}/` 目录；M3（阶段四）接入 `submissions` 后替换为真实实现，并与提交事务共用先锁实验行的顺序，保证“先有提交就归档、先删除就拒交”。
 
 ### 4.6 远程数据源 30s 定时探活（`internal/pkg/probe/datasource.go`）
 - 结构体：`ProbeItem { Name, Addr string; Online bool; LatencyMs int64; CheckedAt time.Time; Error string }`；
@@ -341,8 +342,8 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
 // JSON 接口成功响应（HTTP 200 / 201；二进制文件接口成功时直接返回文件流及 200/206）
 { "code": 0, "message": "ok", "data": { ... } }
 
-// 统一错误响应（HTTP 400 / 401 / 403 / 404 / 409 / 413 / 416 / 500 / 501）
-// details 仅在批量校验出错时非空，如 { "row_errors": [{ "row": 5, "reason": "..." }] } 或 { "missing_group_nos": [3, 7] }
+// 统一错误响应（HTTP 400 / 401 / 403 / 404 / 409 / 413 / 416 / 429 / 500 / 501）
+// details 仅在批量校验或冲突裁定时非空，如 row_errors / missing_group_nos / conflicts
 { "code": 40901, "message": "该小组人数已达上限", "data": null, "details": null }
 ```
 
@@ -401,7 +402,7 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
 | Method & Path | 角色 | 请求参数 | 核心响应 / 说明 |
 | --- | --- | --- | --- |
 | `GET /api/experiments` | 已登录 | Query: `category`, `include_archived`（仅 `TA`/`ADMIN` 生效） | 返回实验摘要数组（`STUDENT` 恒过滤 `archived=true`） |
-| `GET /api/experiments/:id` | 已登录 | 无 | 返回实验详情（`STUDENT` 读归档实验返回 `404`） |
+| `GET /api/experiments/:id` | 已登录 | 无 | 返回实验详情（含 `markdown_content`、PDF/附件元信息及可选 `submission_spec` 脱敏提交规格，M1 为 `null`、M3 填充；`STUDENT` 读归档实验返回 `404`） |
 | `GET /api/experiments/:id/pdf` | 已登录 | 无（支持 `Range` 请求头） | **二进制流**：`200`/`206` PDF 流或 `416`；`STUDENT` 读归档返回 `404` |
 | `GET /api/experiments/:id/attachment` | 已登录 | 无 | **二进制流**：`200` 附件下载流；`STUDENT` 读归档返回 `404` |
 | `GET /api/datasource/status` | 已登录 | 无 | 返回 `DataSourceStatusDTO` |
@@ -434,8 +435,8 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
    - 渲染顺序固定为：`marked` 渲染 → 代码块用 `shiki` 高亮并包一层含 `data-copy-btn` 属性的按钮容器 → 全部 HTML 经 **`DOMPurify.sanitize`** 清洗后挂载 `v-html`；
    - 因 `v-html` 内容不绑定 Vue `@click`，在最外层容器上绑定**原生点击事件委托**，点击 `[data-copy-btn]` 时向上查找代码块并读取对应 `<code>` 节点的 `textContent`（确保复制的是原始纯文本而非高亮 `<span>` 标签）；
    - 复制工具函数同时覆盖 `navigator.clipboard` 缺失或 `writeText` 抛错拒绝（HTTP 非安全上下文），自动降级为隐藏 `<textarea>` + `document.execCommand('copy')` 并根据实际返回值弹出成功/失败提示。
-2. **`PdfViewer.vue`（分段流式预览，供阶段五批阅直接复用）**：
-   - 使用 `pdfjs-dist` 配置 `httpHeaders: { Authorization: 'Bearer ' + token }` 与 `disableAutoFetch: true` 携带 JWT 请求 `/api/experiments/:id/pdf`（配合后端 `Range` 返回 `206`，大 PDF 首屏秒开）；支持翻页、跳页、缩放与适应宽度。
+2. **`PdfViewer.vue`（通用分段流式预览，供阶段五批阅直接复用）**：
+   - 组件接收通用受控 `pdfUrl: string` prop（M1 传 `/api/experiments/${id}/pdf`，M3 批阅页传 `/api/submissions/${id}/report`），使用 `pdfjs-dist` 配置 `httpHeaders: { Authorization: 'Bearer ' + token }` 与 `disableAutoFetch: true` 请求流式分片（配合后端 `Range` 返回 `206`，大 PDF 首屏秒开）；支持翻页、跳页、缩放与适应宽度。
 3. **带鉴权的附件下载**：
    - 浏览器原生 `<a href>` 无法携带 `Authorization: Bearer`，前端点击下载附件时通过 Axios 发起 `GET /api/experiments/:id/attachment`（`responseType: 'blob'` + `onDownloadProgress` 显示下载进度），解析响应头 `Content-Disposition` 中的 `filename*` 还原中文文件名，触发临时 `URL.createObjectURL(blob)` 下载并在完成后立即调用 `URL.revokeObjectURL` 释放内存。
 4. **`UserProfileDrawer.vue`**：
