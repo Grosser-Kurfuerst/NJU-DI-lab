@@ -15,7 +15,7 @@ import (
 )
 
 // NewRouter 装配全部 M1 HTTP 路由。
-func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, adminUserSvc *service.AdminUserService) *gin.Engine {
+func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, adminUserSvc *service.AdminUserService, groupSvc *service.GroupService) *gin.Engine {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
 	r.Use(gin.CustomRecovery(func(c *gin.Context, _ any) {
@@ -30,8 +30,10 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 		response.Fail(c, response.New(response.CodeBadRequest, http.StatusMethodNotAllowed, "请求方法不支持"))
 	})
 
-	authH := &AuthHandler{svc: authSvc}
+	authH := &AuthHandler{svc: authSvc, groups: groupSvc}
 	adminH := &AdminUserHandler{svc: adminUserSvc}
+	groupH := &GroupHandler{svc: groupSvc}
+	adminGroupH := &AdminGroupHandler{svc: groupSvc}
 
 	api := r.Group("/api")
 	api.POST("/auth/register", authH.register)
@@ -45,6 +47,20 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	authed.GET("/user/me", authH.me)
 	authed.PUT("/user/profile", authH.updateProfile)
 	authed.PUT("/user/password", authH.changePassword)
+	authed.GET("/groups", groupH.list)
+	authed.GET("/groups/my", groupH.my)
+	authed.POST("/groups/create", middleware.RequireRoles(model.RoleStudent), groupH.create)
+	authed.POST("/groups/join", middleware.RequireRoles(model.RoleStudent), groupH.join)
+	authed.POST("/groups/leave", middleware.RequireRoles(model.RoleStudent), groupH.leave)
+
+	adminGroups := authed.Group("/admin/groups")
+	adminGroups.Use(middleware.RequireRoles(model.RoleTA, model.RoleAdmin))
+	adminGroups.GET("", adminGroupH.list)
+	adminGroups.POST("", adminGroupH.create)
+	adminGroups.POST("/move-member", adminGroupH.moveMember)
+	adminGroups.PUT("/:id/lock", adminGroupH.setLock)
+	adminGroups.DELETE("/:id", adminGroupH.delete)
+	adminGroups.POST("/watermarks/import", adminGroupH.importWatermarks)
 
 	admin := authed.Group("/admin")
 	admin.Use(middleware.RequireRoles(model.RoleAdmin))

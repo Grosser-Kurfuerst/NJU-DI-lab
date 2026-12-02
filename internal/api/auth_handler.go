@@ -12,7 +12,13 @@ import (
 
 // AuthHandler 暴露认证与个人资料接口。
 type AuthHandler struct {
-	svc *service.AuthService
+	svc    *service.AuthService
+	groups *service.GroupService
+}
+
+type meResponse struct {
+	service.UserSummaryDTO
+	Group *service.MyGroupDTO `json:"group"`
 }
 
 func (h *AuthHandler) register(c *gin.Context) {
@@ -65,7 +71,16 @@ func (h *AuthHandler) ssoDisabled(c *gin.Context) {
 
 func (h *AuthHandler) me(c *gin.Context) {
 	u := middleware.CurrentUser(c)
-	response.OK(c, service.ToUserSummary(u))
+	var group *service.MyGroupDTO
+	if h.groups != nil {
+		g, err := h.groups.GetMyGroupByUser(c.Request.Context(), u.ID)
+		if err != nil {
+			response.Fail(c, err)
+			return
+		}
+		group = g
+	}
+	response.OK(c, meResponse{UserSummaryDTO: service.ToUserSummary(u), Group: group})
 }
 
 func (h *AuthHandler) updateProfile(c *gin.Context) {

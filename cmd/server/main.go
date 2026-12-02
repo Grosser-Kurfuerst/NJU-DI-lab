@@ -60,7 +60,8 @@ func main() {
 	tokens := auth.NewManager(cfg.JWTSecret, cfg.JWTTTLHours)
 	authSvc := service.NewAuthService(db, tokens, auth.NewLocalAuthProvider(db))
 	adminUserSvc := service.NewAdminUserService(db)
-	router := api.NewRouter(db, tokens, authSvc, adminUserSvc)
+	groupSvc := service.NewGroupService(db, cfg.GroupMaxMembers, nil)
+	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

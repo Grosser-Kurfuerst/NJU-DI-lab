@@ -29,6 +29,7 @@ type testEnv struct {
 	tokens   *auth.Manager
 	authSvc  *service.AuthService
 	adminSvc *service.AdminUserService
+	groupSvc *service.GroupService
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -41,12 +42,14 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	tokens := auth.NewManager(strings.Repeat("k", 32), 1)
 	authSvc := service.NewAuthService(db, tokens, auth.NewLocalAuthProvider(db))
 	adminSvc := service.NewAdminUserService(db)
+	groupSvc := service.NewGroupService(db, 4, nil)
 	return &testEnv{
 		db:       db,
-		router:   api.NewRouter(db, tokens, authSvc, adminSvc),
+		router:   api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc),
 		tokens:   tokens,
 		authSvc:  authSvc,
 		adminSvc: adminSvc,
+		groupSvc: groupSvc,
 	}
 }
 
