@@ -148,11 +148,11 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
 
 M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机平台机制验证（M2-1 ~ M2-3）**。
 
-### 4.1 M2-0：实验室单台真实宿主机编码前置验证
-1. 确认 5 台宿主机真实 IP、学生入口 IP、外层 NAT 模式（A 或 B）及 `172.28.0.0/16` 与校内路由无冲突；
-2. 离线导入 `lab-base:ubuntu2204-v1` 与 `nginx:1.27-alpine`，配置 Docker daemon mTLS `:2376` 并校验服务端证书；
-3. 执行 `deploy/host-init/init_host.sh` 初始化 `lab_net`（`enable_icc=false`）、`current -> releases/v0` 软链与防火墙规则（重启后验证防火墙持久化）；
-4. 实测网关 `v0 → v1` 首次切换与真实 TCP 转发、从学生网络 SSH 长连接登录、DNS 与校内源 `mirrors.nju.edu.cn` 访问、容器内 Spark 读 1 张远程 Hive 表（`192.168.0.216:10000`）及消费 1 条远程 Kafka 记录（`192.168.0.216:9092`），留存记录供其余 4 台宿主机复用。
+### 4.1 M2-0：实验室单台真实宿主机参数确认与真机验证
+1. **已落定现场参数**：4 台学生宿主机 `ECS-DI-A~D`（内网 `192.168.0.211~214` / 校园网入口 `10.60.254.{43,39,38,41}`，BigCloud Euler 21.10、16C62G 1TB、Docker 24.0.6、`iptables-legacy`）+ 平台中心机 `10.60.254.44`（16C32G）；外层为 **NAT 模式 A**（安全组放行 `20020~21500` TCP）；容器隔离网段固定为 **`192.168.240.0/22`**（避开校园网 `172.x`、`10.x`）；校内镜像源通过 `ExtraHosts: mirrors.nju.edu.cn:210.28.130.3` 直连；
+2. 清理单台真机历史遗留容器后，离线导入 `lab-base:ubuntu2204-v1` 与 `nginx:1.27-alpine`，配置 Docker daemon mTLS `:2376` 并校验服务端证书；
+3. 执行 `deploy/host-init/init_host.sh` 初始化 `lab_net`（`192.168.240.0/22`，`enable_icc=false`）、`current -> releases/v0` 软链与 `iptables-legacy` + `lab-firewall.service` 规则（重启后验证防火墙持久化）；
+4. 实测网关 `v0 → v1` 首次切换与真实 TCP 转发、从学生网络 SSH 长连接登录、容器内通过 `mirrors.nju.edu.cn` 执行 `apt update`、Spark 读 1 张远程 Hive 表（`192.168.0.216:10000`）及启动后的远程 Kafka 消费（`192.168.0.216:9092`），留存记录供其余 3 台宿主机复用。
 
 ### 4.2 M2-1 ~ M2-3：测试机机制与故障恢复验证
 *(在 `njudilabTest` 上测试时，将 `lab_hosts` 配额临时调小为 `cpu_limit_cores=1, memory_limit_mb=512`，容器内用轻量 Python/BusyBox HTTP 服务监听 `0.0.0.0:8081` 模拟 Flink UI。)*
