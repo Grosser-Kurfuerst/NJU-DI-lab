@@ -36,12 +36,14 @@ services:
       MAX_ATTACHMENT_SIZE_MB: ${MAX_ATTACHMENT_SIZE_MB:-200}
       DOCKER_TLS_TIMEOUT_SEC: ${DOCKER_TLS_TIMEOUT_SEC:-10}
       MAX_MANAGED_GROUP_NO: ${MAX_MANAGED_GROUP_NO:-70}
+      DOCKER_CERT_ROOT: /data/docker-certs
       HIVE_ADDR: ${HIVE_ADDR:-192.168.0.216:10000}
       KAFKA_ADDR: ${KAFKA_ADDR:-192.168.0.216:9092}
       DATASOURCE_PROBE_INTERVAL_SEC: ${DATASOURCE_PROBE_INTERVAL_SEC:-30}
       NJU_SSO_ENABLED: ${NJU_SSO_ENABLED:-false}
     volumes:
       - files:/data/files
+      - ${DOCKER_CERT_DIR:-./docker-certs}:/data/docker-certs:ro
     depends_on:
       postgres:
         condition: service_healthy

@@ -14,6 +14,11 @@ const routes: RouteRecordRaw[] = [
       { path: 'experiments/:id', component: () => import('@/views/ExperimentDetail.vue') },
       { path: 'my-group', component: () => import('@/views/MyGroup.vue') },
       {
+        path: 'my-env',
+        component: () => import('@/views/MyEnv.vue'),
+        meta: { roles: ['STUDENT'] },
+      },
+      {
         path: 'admin/groups',
         component: () => import('@/views/admin/GroupManage.vue'),
         meta: { roles: ['TA', 'ADMIN'] },
@@ -21,6 +26,11 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'admin/users',
         component: () => import('@/views/admin/UserManage.vue'),
+        meta: { roles: ['ADMIN'] },
+      },
+      {
+        path: 'admin/hosts',
+        component: () => import('@/views/admin/HostManage.vue'),
         meta: { roles: ['ADMIN'] },
       },
       {

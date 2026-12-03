@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowDown, Collection, Management, Notebook, Setting, SwitchButton, User, UserFilled } from '@element-plus/icons-vue'
+import { ArrowDown, Collection, Cpu, Management, Monitor, Notebook, Setting, SwitchButton, User, UserFilled } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { useGroupStore } from '@/stores/group'
 import UserProfileDrawer from '@/components/UserProfileDrawer.vue'
@@ -24,10 +25,14 @@ const navItems = computed<NavItem[]>(() => {
     { path: '/experiments', label: '实验大厅', icon: Notebook, section: 'student' },
     { path: '/my-group', label: '我的小组', icon: UserFilled, section: 'student' },
   ]
+  if (!auth.isStaff) {
+    items.push({ path: '/my-env', label: '我的环境', icon: Monitor, section: 'student' })
+  }
   if (auth.isStaff) {
     items.push({ path: '/admin/groups', label: '小组管理', icon: Collection, section: 'admin' })
   }
   if (auth.isAdmin) {
+    items.push({ path: '/admin/hosts', label: '宿主机管理', icon: Cpu, section: 'admin' })
     items.push({ path: '/admin/users', label: '用户与名册', icon: Management, section: 'admin' })
     items.push({ path: '/admin/experiments', label: '实验管理', icon: Setting, section: 'admin' })
   }

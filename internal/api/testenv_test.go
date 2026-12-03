@@ -15,8 +15,10 @@ import (
 	"gorm.io/gorm"
 
 	"njudilab/internal/api"
+	"njudilab/internal/envprovider"
 	"njudilab/internal/model"
 	"njudilab/internal/pkg/auth"
+	"njudilab/internal/pkg/crypto"
 	"njudilab/internal/pkg/filestore"
 	"njudilab/internal/pkg/probe"
 	"njudilab/internal/service"
@@ -34,6 +36,11 @@ type testEnv struct {
 	groupSvc      *service.GroupService
 	store         *filestore.Store
 	experimentSvc *service.ExperimentService
+	envSvc        *service.EnvService
+	adminHostSvc  *service.AdminHostService
+	envRuntime    *fakeEnvRuntime
+	envTransport  *fakeEnvTransport
+	hostCertRoot  string
 	prober        *probe.Prober
 }
 
@@ -53,18 +60,35 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 		t.Fatalf("初始化测试文件存储失败: %v", err)
 	}
 	experimentSvc := service.NewExperimentService(db, store, nil, 1<<20, 2<<20)
+	cipher, err := crypto.NewCipher("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	if err != nil {
+		t.Fatalf("初始化测试加密器失败: %v", err)
+	}
+	envRuntime := newFakeEnvRuntime()
+	envTransport := newFakeEnvTransport()
+	gateway := envprovider.NewStreamGateway(db, envTransport, 5*time.Second)
+	managed := envprovider.NewDockerManagedProvider(db, cipher, envRuntime, gateway, 70, 5*time.Second, nil)
+	envSvc := service.NewEnvService(db, cipher, managed)
+	certRoot := t.TempDir()
+	adminHostSvc := service.NewAdminHostService(db, cipher, envRuntime, gateway, certRoot, 5*time.Second)
 	prober := probe.NewProber("127.0.0.1:1", "127.0.0.1:1", time.Hour)
 	prober.Start()
 	t.Cleanup(prober.Stop)
 	return &testEnv{
-		db:            db,
-		router:        api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc, store, prober),
+		db: db,
+		router: api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc,
+			envSvc, adminHostSvc, store, prober),
 		tokens:        tokens,
 		authSvc:       authSvc,
 		adminSvc:      adminSvc,
 		groupSvc:      groupSvc,
 		store:         store,
 		experimentSvc: experimentSvc,
+		envSvc:        envSvc,
+		adminHostSvc:  adminHostSvc,
+		envRuntime:    envRuntime,
+		envTransport:  envTransport,
+		hostCertRoot:  certRoot,
 		prober:        prober,
 	}
 }

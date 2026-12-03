@@ -108,3 +108,107 @@ export interface Page<T> {
   page: number
   page_size: number
 }
+
+export interface LockedPort {
+  host_port: number
+  container_port: number
+  remark: string
+}
+
+export interface PortMapping {
+  host_port: number
+  container_port: number
+  remark: string
+}
+
+export interface MyEnvView {
+  state: 'UNPROVISIONED' | 'MANAGED' | 'STATIC'
+  mode?: 'MANAGED' | 'STATIC'
+  status?: 'PROVISIONING' | 'RUNNING' | 'STOPPED' | 'RESETTING' | 'STATIC_ONLY' | 'ERROR'
+  group_id?: number
+  group_no?: number
+  group_name?: string
+  gateway_sync_warning: boolean
+  ssh_command?: string
+  ssh_user?: string
+  ssh_password?: string
+  port_config_version?: number
+  locked_ports?: LockedPort[]
+  custom_ports?: PortMapping[]
+  static_note?: string
+  port_range_hint?: string
+}
+
+export interface HostView {
+  id: number
+  name: string
+  ip: string
+  public_ip: string
+  docker_port: number
+  tls_cert_dir: string
+  gateway_container: string
+  gateway_conf_dir: string
+  base_image: string
+  managed: boolean
+  max_groups: number
+  occupied: number
+  allowed_group_range: string | null
+  cpu_limit_cores: number
+  memory_limit_mb: number
+  enabled: boolean
+  desired_config_version: number
+  applied_config_version: number
+  online: boolean
+}
+
+export interface HostPayload {
+  name: string
+  ip: string
+  public_ip: string
+  docker_port: number
+  tls_cert_dir: string
+  gateway_container?: string
+  gateway_conf_dir?: string
+  base_image: string
+  managed: boolean
+  max_groups: number
+  allowed_group_range: string | null
+  cpu_limit_cores: number
+  memory_limit_mb: number
+  enabled: boolean
+}
+
+export interface HostPingResult {
+  docker_ok: boolean
+  gateway_ok: boolean
+  gateway_version: string
+  error?: string
+}
+
+export interface AdminHostEnv {
+  id: number
+  group_id: number
+  group_no: number
+  group_name: string
+  container_id: string
+  container_ip: string
+  base_port: number
+  status: string
+  last_error: string
+  port_mappings: PortMapping[]
+  static_note?: string
+}
+
+export interface StaticEnvPayload {
+  host_id: number
+  base_port: number
+  ssh_host?: string
+  ssh_port?: number
+  ssh_user: string
+  ssh_password: string
+  ch_http_host: string
+  ch_http_port: number
+  ch_tcp_port: number
+  port_range_hint: string
+  note: string
+}

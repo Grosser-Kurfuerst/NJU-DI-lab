@@ -33,6 +33,7 @@ type Config struct {
 	CredentialEncKey    string
 	DockerTLSTimeoutSec int
 	MaxManagedGroupNo   int
+	DockerCertRoot      string
 	NjuSSOEnabled       bool
 }
 
@@ -88,6 +89,7 @@ func Load() (*Config, error) {
 		CredentialEncKey:    strings.TrimSpace(os.Getenv("CREDENTIAL_ENC_KEY")),
 		DockerTLSTimeoutSec: dockerTimeout,
 		MaxManagedGroupNo:   maxManagedGroupNo,
+		DockerCertRoot:      env("DOCKER_CERT_ROOT", "/data/docker-certs"),
 		NjuSSOEnabled:       sso,
 	}
 
@@ -117,6 +119,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.MaxManagedGroupNo < 1 || cfg.MaxManagedGroupNo > 250 {
 		return nil, fmt.Errorf("MAX_MANAGED_GROUP_NO 必须在 1~250 之间")
+	}
+	if !strings.HasPrefix(cfg.DockerCertRoot, "/") {
+		return nil, fmt.Errorf("DOCKER_CERT_ROOT 必须是绝对路径")
 	}
 	if cfg.NjuSSOEnabled {
 		return nil, fmt.Errorf("NJU SSO 暂未实现，请保持 NJU_SSO_ENABLED=false")

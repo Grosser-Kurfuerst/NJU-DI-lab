@@ -150,7 +150,7 @@ func (h *AdminGroupHandler) importWatermarks(c *gin.Context) {
 func parsePathID(c *gin.Context) (int64, bool) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
-		response.Fail(c, response.BadRequest("小组 ID 不合法"))
+		response.Fail(c, response.BadRequest("ID 参数不合法"))
 		return 0, false
 	}
 	return id, true

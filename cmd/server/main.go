@@ -20,7 +20,10 @@ import (
 
 	"njudilab/internal/api"
 	"njudilab/internal/config"
+	"njudilab/internal/envprovider"
+	"njudilab/internal/model"
 	"njudilab/internal/pkg/auth"
+	"njudilab/internal/pkg/crypto"
 	"njudilab/internal/pkg/filestore"
 	"njudilab/internal/pkg/probe"
 	"njudilab/internal/service"
@@ -73,10 +76,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	cipher, err := crypto.NewCipher(cfg.CredentialEncKey)
+	if err != nil {
+		slog.Error("初始化凭据加密失败", "error", err)
+		os.Exit(1)
+	}
+	dockerTimeout := time.Duration(cfg.DockerTLSTimeoutSec) * time.Second
+	runtime := envprovider.NewDockerRuntime()
+	transport := envprovider.NewDockerGatewayTransport(runtime)
+	gateway := envprovider.NewStreamGateway(db, transport, dockerTimeout)
+	managedProvider := envprovider.NewDockerManagedProvider(db, cipher, runtime, gateway,
+		cfg.MaxManagedGroupNo, dockerTimeout, service.LockGroupTx)
+
 	tokens := auth.NewManager(cfg.JWTSecret, cfg.JWTTTLHours)
 	authSvc := service.NewAuthService(db, tokens, auth.NewLocalAuthProvider(db))
 	adminUserSvc := service.NewAdminUserService(db)
-	groupSvc := service.NewGroupService(db, cfg.GroupMaxMembers, nil)
+	groupSvc := service.NewGroupService(db, cfg.GroupMaxMembers, service.NewEnvGroupProtector(db))
 	store, err := filestore.New(cfg.FileStorageDir)
 	if err != nil {
 		slog.Error("初始化文件存储失败", "error", err)
@@ -87,7 +102,10 @@ func main() {
 	defer prober.Stop()
 	experimentSvc := service.NewExperimentService(db, store, nil,
 		int64(cfg.MaxPDFSizeMB)<<20, int64(cfg.MaxAttachmentSizeMB)<<20)
-	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc, experimentSvc, store, prober)
+	envSvc := service.NewEnvService(db, cipher, managedProvider)
+	adminHostSvc := service.NewAdminHostService(db, cipher, runtime, gateway, cfg.DockerCertRoot, dockerTimeout)
+	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc, experimentSvc,
+		envSvc, adminHostSvc, store, prober)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -95,6 +113,22 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	go func() {
+		managedProvider.ReconcileIncompleteEnvironments(ctx)
+		var hosts []model.LabHost
+		if err := db.WithContext(ctx).Find(&hosts).Error; err != nil {
+			slog.Error("加载宿主机对账列表失败", "error", err)
+			return
+		}
+		for i := range hosts {
+			if !hosts[i].Managed {
+				continue
+			}
+			if err := gateway.ReconcileHost(ctx, &hosts[i]); err != nil {
+				slog.Error("宿主机启动对账失败", "host", hosts[i].Name, "error", err)
+			}
+		}
+	}()
 	go func() {
 		slog.Info("HTTP 服务启动", "addr", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

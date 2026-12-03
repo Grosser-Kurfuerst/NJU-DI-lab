@@ -19,6 +19,7 @@ import (
 // NewRouter 装配全部 M1 HTTP 路由。
 func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, adminUserSvc *service.AdminUserService,
 	groupSvc *service.GroupService, experimentSvc *service.ExperimentService,
+	envSvc *service.EnvService, adminHostSvc *service.AdminHostService,
 	store *filestore.Store, prober *probe.Prober) *gin.Engine {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
@@ -39,6 +40,8 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	groupH := &GroupHandler{svc: groupSvc}
 	adminGroupH := &AdminGroupHandler{svc: groupSvc}
 	expH := &ExperimentHandler{svc: experimentSvc, store: store, groups: groupSvc, prober: prober}
+	envH := &EnvHandler{svc: envSvc}
+	adminHostH := &AdminHostHandler{svc: adminHostSvc}
 	adminExpH := &AdminExperimentHandler{
 		svc:                experimentSvc,
 		maxPDFBytes:        experimentSvc.MaxPDFBytes(),
@@ -68,6 +71,15 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	authed.GET("/experiments/:id/attachment", expH.attachment)
 	authed.GET("/datasource/status", expH.status)
 
+	envRoutes := authed.Group("/env")
+	envRoutes.Use(middleware.RequireRoles(model.RoleStudent))
+	envRoutes.GET("/my", envH.my)
+	envRoutes.POST("/provision", envH.provision)
+	envRoutes.POST("/start", envH.start)
+	envRoutes.POST("/stop", envH.stop)
+	envRoutes.POST("/reset", envH.reset)
+	envRoutes.PUT("/ports", envH.updatePorts)
+
 	adminGroups := authed.Group("/admin/groups")
 	adminGroups.Use(middleware.RequireRoles(model.RoleTA, model.RoleAdmin))
 	adminGroups.GET("", adminGroupH.list)
@@ -76,6 +88,16 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	adminGroups.PUT("/:id/lock", adminGroupH.setLock)
 	adminGroups.DELETE("/:id", adminGroupH.delete)
 	adminGroups.POST("/watermarks/import", adminGroupH.importWatermarks)
+
+	adminHosts := authed.Group("/admin/hosts")
+	adminHosts.Use(middleware.RequireRoles(model.RoleAdmin))
+	adminHosts.GET("", adminHostH.list)
+	adminHosts.POST("", adminHostH.create)
+	adminHosts.PUT("/:id", adminHostH.update)
+	adminHosts.POST("/:id/ping", adminHostH.ping)
+	adminHosts.POST("/:id/reconcile-gateway", adminHostH.reconcile)
+	authed.GET("/admin/hosts/:id/environments", middleware.RequireRoles(model.RoleTA, model.RoleAdmin), adminHostH.environments)
+	authed.PUT("/admin/groups/:id/static-env", middleware.RequireRoles(model.RoleAdmin), adminHostH.setStaticEnv)
 
 	adminExperiments := authed.Group("/admin/experiments")
 	adminExperiments.Use(middleware.RequireRoles(model.RoleAdmin))
