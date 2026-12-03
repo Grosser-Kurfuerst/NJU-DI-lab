@@ -288,9 +288,9 @@ func (g *StreamGateway) buildSnapshot(ctx context.Context, hostID, version int64
 	query := g.db.WithContext(ctx).Table("group_environments AS e").
 		Select("e.id, e.group_id, g.group_no, e.container_ip, e.base_port, e.port_mappings AS ports_raw").
 		Joins("JOIN lab_groups AS g ON g.id = e.group_id").
-		Where("e.host_id = ? AND e.container_ip <> '' AND e.container_id <> ''", hostID)
+		Where("e.host_id = ? AND e.container_ip <> ''", hostID)
 	if includeEnvID != nil {
-		query = query.Where("(e.status IN ? OR (e.id = ? AND e.container_id <> ''))",
+		query = query.Where("(e.status IN ? OR e.id = ?)",
 			model.RenderEnvStatuses, *includeEnvID)
 	} else {
 		query = query.Where("e.status IN ?", model.RenderEnvStatuses)
@@ -315,8 +315,17 @@ func (g *StreamGateway) buildSnapshot(ctx context.Context, hostID, version int64
 	return snapshot, nil
 }
 
-// ReconcileHost 对单台宿主机做非阻塞启动对账。
+// ReconcileHost 由管理员手动触发对账；静态宿主机与不可达宿主机返回明确错误。
 func (g *StreamGateway) ReconcileHost(ctx context.Context, host *model.LabHost) error {
+	return g.reconcileHost(ctx, host, false)
+}
+
+// ReconcileHostOnStartup 用于启动对账：静态宿主机跳过，不可达仅记录日志。
+func (g *StreamGateway) ReconcileHostOnStartup(ctx context.Context, host *model.LabHost) error {
+	return g.reconcileHost(ctx, host, true)
+}
+
+func (g *StreamGateway) reconcileHost(ctx context.Context, host *model.LabHost, startup bool) error {
 	ctx, cancel := g.opCtx(ctx)
 	defer cancel()
 	unlock, err := g.LockHost(ctx, host.ID)
@@ -329,10 +338,20 @@ func (g *StreamGateway) ReconcileHost(ctx context.Context, host *model.LabHost) 
 		return err
 	}
 	host = &current
+	if !host.Managed {
+		if startup {
+			return nil
+		}
+		return response.New(response.CodeStaticReadOnly, http.StatusForbidden, "宿主机处于静态模式，无需对账")
+	}
 	remote, err := g.transport.Probe(ctx, host)
 	if err != nil {
-		slog.Warn("宿主机网关不可达，跳过启动对账", "host", host.Name, "error", err)
-		return nil
+		if startup {
+			slog.Warn("宿主机网关不可达，跳过启动对账", "host", host.Name, "error", err)
+			return nil
+		}
+		return response.New(response.CodeInternal, http.StatusBadGateway,
+			"宿主机网关不可达，请检查 Docker 与网关容器: "+err.Error())
 	}
 	remoteVersion := strings.TrimSpace(remote)
 	if remoteVersion == versionString(host.DesiredConfigVersion) {
@@ -375,7 +394,7 @@ func renderConfig(host *model.LabHost, snapshot model.HostSnapshot) StreamConfig
 		}
 	}
 	version := fmt.Sprintf(`server {
-    listen 18080;
+    listen 127.0.0.1:18080;
     location = /version {
         default_type text/plain;
         return 200 "v%d";

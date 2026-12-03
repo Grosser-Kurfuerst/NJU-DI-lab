@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"reflect"
 	"strings"
@@ -175,7 +176,7 @@ func TestStaticOverrideAndFallback(t *testing.T) {
 
 	rec, resp := e.do(t, http.MethodPut, "/api/admin/groups/"+itoa(group.ID)+"/static-env", adminToken,
 		map[string]any{
-			"host_id": host.ID, "base_port": 20020, "ssh_user": "root", "ssh_password": "static-pass",
+			"host_id": host.ID, "base_port": 20020, "ssh_user": "student", "ssh_password": "static-pass",
 			"ch_http_host": "10.60.254.43", "ch_http_port": 28123, "ch_tcp_port": 29000,
 			"port_range_hint": "20023-20039", "note": "旧集群静态入口",
 		})
@@ -211,13 +212,14 @@ func TestStaticOverrideAndFallback(t *testing.T) {
 		State       string `json:"state"`
 		Mode        string `json:"mode"`
 		SSHCommand  string `json:"ssh_command"`
+		SSHUser     string `json:"ssh_user"`
 		SSHPassword string `json:"ssh_password"`
 		StaticNote  string `json:"static_note"`
 	}
 	decodeData(t, resp, &staticView)
 	if staticView.State != "STATIC" || staticView.Mode != "STATIC" ||
 		staticView.SSHPassword != "static-pass" || staticView.StaticNote != "旧集群静态入口" ||
-		!strings.Contains(staticView.SSHCommand, "root@10.60.254.43") {
+		staticView.SSHUser != "student" || !strings.Contains(staticView.SSHCommand, "student@10.60.254.43") {
 		t.Fatalf("静态视图不正确: %+v", staticView)
 	}
 	for _, action := range []struct {
@@ -252,8 +254,27 @@ func TestStaticOverrideAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	if provisioned.ID != env.ID || provisioned.Status != model.EnvRunning ||
-		provisioned.StaticOverride == nil || provisioned.StaticOverride.SSHPasswordEnc == "" {
-		t.Fatalf("应复用静态环境记录并保留 static_override: %+v", provisioned)
+		provisioned.SSHUser != "root" ||
+		provisioned.StaticOverride == nil || provisioned.StaticOverride.SSHPasswordEnc == "" ||
+		provisioned.StaticOverride.SSHUser != "student" {
+		t.Fatalf("应复用静态环境记录、重置 root 并保留 static_override: %+v", provisioned)
+	}
+	_, resp = e.do(t, http.MethodGet, "/api/env/my", token, nil)
+	var managedView struct {
+		SSHUser    string `json:"ssh_user"`
+		SSHCommand string `json:"ssh_command"`
+	}
+	decodeData(t, resp, &managedView)
+	if managedView.SSHUser != "root" || !strings.HasPrefix(managedView.SSHCommand, "ssh -p 20020 root@") {
+		t.Fatalf("托管视图 SSH 用户应为 root: %+v", managedView)
+	}
+	if err := e.db.Model(&model.LabHost{}).Where("id = ?", host.ID).Update("managed", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, resp = e.do(t, http.MethodGet, "/api/env/my", token, nil)
+	decodeData(t, resp, &staticView)
+	if staticView.SSHUser != "student" || !strings.Contains(staticView.SSHCommand, "student@10.60.254.43") {
+		t.Fatalf("切回静态后应恢复静态账号: %+v", staticView)
 	}
 }
 
@@ -304,6 +325,12 @@ func TestAdminHostAPIAndRBAC(t *testing.T) {
 	rec, _ = e.do(t, http.MethodPost, "/api/admin/hosts", adminToken, body)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("托管宿主机缺证书目录应 400: %d", rec.Code)
+	}
+	body["tls_cert_dir"] = e.hostCertRoot + "/host-b"
+	body["gateway_conf_dir"] = "/etc/nginx/gateway'; rm -rf /"
+	rec, _ = e.do(t, http.MethodPost, "/api/admin/hosts", adminToken, body)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法 gateway_conf_dir 应 400: %d", rec.Code)
 	}
 
 	_, resp = e.do(t, http.MethodGet, "/api/admin/hosts", adminToken, nil)
@@ -614,5 +641,58 @@ func TestManagedTogglePublishFailureLeavesReconcilableState(t *testing.T) {
 	if reconciled.DesiredConfigVersion != reconciled.AppliedConfigVersion ||
 		len(reconciled.LastAppliedSnapshot.Groups) != 1 {
 		t.Fatalf("对账后应收敛且包含本组: %+v", reconciled)
+	}
+}
+
+func TestManualReconcileRejectsStaticAndUnreachableHost(t *testing.T) {
+	e := newTestEnv(t)
+	host := seedEnvHost(t, e, 2)
+	adminToken := e.login(t, seedAdminUser(t, e), "adminpass")
+	payload := map[string]any{
+		"name": host.Name, "ip": host.IP, "public_ip": host.PublicIP, "docker_port": host.DockerPort,
+		"tls_cert_dir": e.hostCertRoot + "/reconcile", "base_image": host.BaseImage,
+		"managed": false, "max_groups": host.MaxGroups, "allowed_group_range": nil,
+		"cpu_limit_cores": host.CPULimitCores, "memory_limit_mb": host.MemoryLimitMB, "enabled": true,
+	}
+	if rec, resp := e.do(t, http.MethodPut, "/api/admin/hosts/"+itoa(host.ID), adminToken, payload); rec.Code != http.StatusOK {
+		t.Fatalf("切换静态失败: %d %+v", rec.Code, resp)
+	}
+	rec, resp := e.do(t, http.MethodPost, "/api/admin/hosts/"+itoa(host.ID)+"/reconcile-gateway", adminToken, nil)
+	if rec.Code != http.StatusForbidden || resp.Code != 40302 {
+		t.Fatalf("静态宿主机手动对账应 40302: %d %+v", rec.Code, resp)
+	}
+	payload["managed"] = true
+	if rec, resp := e.do(t, http.MethodPut, "/api/admin/hosts/"+itoa(host.ID), adminToken, payload); rec.Code != http.StatusOK {
+		t.Fatalf("切回托管失败: %d %+v", rec.Code, resp)
+	}
+	e.envTransport.probeErr = errors.New("gateway offline")
+	rec, resp = e.do(t, http.MethodPost, "/api/admin/hosts/"+itoa(host.ID)+"/reconcile-gateway", adminToken, nil)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("不可达宿主机手动对账应返回错误: %+v", resp)
+	}
+}
+
+func TestProvisionFailureExposesLastError(t *testing.T) {
+	e := newTestEnv(t)
+	token, _ := seedStudentGroup(t, e, 1)
+	seedEnvHost(t, e, 2)
+	e.envTransport.failTest = true
+	rec, resp := e.do(t, http.MethodPost, "/api/env/provision", token, nil)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("发布失败不应成功: %+v", resp)
+	}
+	_, resp = e.do(t, http.MethodGet, "/api/env/my", token, nil)
+	var view struct {
+		Status    string `json:"status"`
+		LastError string `json:"last_error"`
+	}
+	decodeData(t, resp, &view)
+	if view.LastError == "" || view.Status != model.EnvProvisioning {
+		t.Fatalf("应下发 last_error 供重试: %+v", view)
+	}
+	e.envTransport.failTest = false
+	rec, resp = e.do(t, http.MethodPost, "/api/env/provision", token, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("重试开通应成功: %d %+v", rec.Code, resp)
 	}
 }

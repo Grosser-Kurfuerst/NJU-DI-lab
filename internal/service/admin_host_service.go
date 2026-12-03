@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,6 +19,8 @@ import (
 	"njudilab/internal/pkg/crypto"
 	"njudilab/internal/pkg/response"
 )
+
+var gatewayDirPattern = regexp.MustCompile(`^/[A-Za-z0-9/_.-]+$`)
 
 // AdminHostService 负责宿主机配置、连通探活、静态覆盖与网关对账。
 type AdminHostService struct {
@@ -434,6 +437,9 @@ func (s *AdminHostService) normalize(input HostInput) (model.LabHost, error) {
 	}
 	if host.GatewayConfDir == "" {
 		host.GatewayConfDir = "/etc/nginx/gateway"
+	}
+	if !gatewayDirPattern.MatchString(host.GatewayConfDir) || strings.Contains(host.GatewayConfDir, "..") {
+		return host, response.BadRequest("gateway_conf_dir 必须是合法绝对路径，仅允许字母、数字、/、_、.、-")
 	}
 	if input.AllowedGroupRange != nil {
 		if err := envprovider.ValidateAllowedGroupRange(*input.AllowedGroupRange); err != nil {

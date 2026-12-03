@@ -124,7 +124,7 @@ func main() {
 			if !hosts[i].Managed {
 				continue
 			}
-			if err := gateway.ReconcileHost(ctx, &hosts[i]); err != nil {
+			if err := gateway.ReconcileHostOnStartup(ctx, &hosts[i]); err != nil {
 				slog.Error("宿主机启动对账失败", "host", hosts[i].Name, "error", err)
 			}
 		}

@@ -129,6 +129,7 @@ type fakeEnvTransport struct {
 	current  map[int64]int64
 	configs  map[int64]map[int64]envprovider.StreamConfig
 	failTest bool
+	probeErr error
 }
 
 func newFakeEnvTransport() *fakeEnvTransport {
@@ -164,6 +165,9 @@ func (f *fakeEnvTransport) Activate(_ context.Context, host *model.LabHost, vers
 func (f *fakeEnvTransport) Probe(_ context.Context, host *model.LabHost) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.probeErr != nil {
+		return "", f.probeErr
+	}
 	return fmt.Sprintf("v%d", f.current[host.ID]), nil
 }
 

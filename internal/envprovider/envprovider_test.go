@@ -709,11 +709,23 @@ func TestReconcileHostSkipsHealthyAndRepairsVersion(t *testing.T) {
 
 	before := reload()
 	transport.probeOffline = true
-	if err := gateway.ReconcileHost(context.Background(), ptrHost(before)); err != nil {
-		t.Fatalf("宿主机不可达不应阻塞对账: %v", err)
+	if err := gateway.ReconcileHost(context.Background(), ptrHost(before)); err == nil {
+		t.Fatal("手动对账在宿主机不可达时应返回错误")
+	}
+	if err := gateway.ReconcileHostOnStartup(context.Background(), ptrHost(before)); err != nil {
+		t.Fatalf("启动对账在不可达时不应阻塞: %v", err)
 	}
 	if got := reload(); got.DesiredConfigVersion != before.DesiredConfigVersion {
 		t.Fatalf("不可达时不应改版本: before=%+v after=%+v", before, got)
+	}
+	if err := db.Model(&model.LabHost{}).Where("id = ?", host.ID).Update("managed", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.ReconcileHost(context.Background(), ptrHost(reload())); err == nil {
+		t.Fatal("静态宿主机手动对账应返回错误")
+	}
+	if err := gateway.ReconcileHostOnStartup(context.Background(), ptrHost(reload())); err != nil {
+		t.Fatalf("静态宿主机启动对账应跳过: %v", err)
 	}
 }
 
@@ -1035,5 +1047,177 @@ func TestStartupReconcileCompletesProvisioning(t *testing.T) {
 	}
 	if !locked.Locked {
 		t.Fatal("对账完成开通后应锁定小组")
+	}
+}
+
+func TestResetRecoveryKeepsInitializedNewContainer(t *testing.T) {
+	db := testutil.NewDB(t)
+	host := seedHost(t, db, 2)
+	group := seedGroup(t, db, 1)
+	cipher, err := crypto.NewCipher("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := cipher.Encrypt("initial-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := model.GroupEnvironment{
+		GroupID: group.ID, HostID: host.ID, ContainerID: "c1",
+		ContainerName: "lab-group-1-env-1", ContainerIP: "192.168.241.1",
+		BasePort: 20020, PortMappings: []model.PortMapping{}, PortConfigVersion: 1,
+		SSHUser: "root", SSHPasswordEnc: enc, Status: model.EnvResetting,
+	}
+	if err := db.Create(&env).Error; err != nil {
+		t.Fatal(err)
+	}
+	runtime := newFakeRuntime()
+	runtime.usedIDs["c1"] = true
+	// c2 已启动并完成 chpasswd，模拟“置 RUNNING 前重启”。
+	runtime.containers["c2"] = &fakeContainer{
+		info: ContainerInfo{ID: "c2", Running: true, Status: "running",
+			Labels: map[string]string{"lab_env_id": fmt.Sprintf("%d", env.ID)}},
+		initialized: true, password: "root:initial-pass",
+	}
+	runtime.usedIDs["c2"] = true
+	provider := NewDockerManagedProvider(db, cipher, runtime, NewStreamGateway(db, newFakeTransport(), 5*time.Second),
+		70, 5*time.Second, nil)
+	provider.ReconcileIncompleteEnvironments(context.Background())
+	var got model.GroupEnvironment
+	if err := db.First(&got, env.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.EnvRunning || got.ContainerID != "c2" {
+		t.Fatalf("应保留已初始化的新容器并置 RUNNING: %+v", got)
+	}
+	if runtime.created != 0 {
+		t.Fatalf("不得额外创建容器，实际 %d", runtime.created)
+	}
+}
+
+func TestStartupReconcileReleasesEmptyProvisioningReservation(t *testing.T) {
+	db := testutil.NewDB(t)
+	host := seedHost(t, db, 2)
+	group := seedGroup(t, db, 1)
+	env := model.GroupEnvironment{
+		GroupID: group.ID, HostID: host.ID, ContainerIP: "192.168.241.1",
+		BasePort: 20020, PortMappings: []model.PortMapping{}, PortConfigVersion: 1,
+		Status: model.EnvProvisioning,
+	}
+	if err := db.Create(&env).Error; err != nil {
+		t.Fatal(err)
+	}
+	provider, runtime, _ := newProvider(t, db)
+	provider.ReconcileIncompleteEnvironments(context.Background())
+	var count int64
+	if err := db.Model(&model.GroupEnvironment{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("空预占应被释放，实际仍剩 %d 条", count)
+	}
+	if runtime.created != 0 {
+		t.Fatalf("启动收敛不得创建容器，实际 %d", runtime.created)
+	}
+	var locked model.LabGroup
+	if err := db.First(&locked, group.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if locked.Locked {
+		t.Fatal("释放空预占不得锁定小组")
+	}
+	var hostCount int64
+	if err := db.Model(&model.GroupEnvironment{}).Where("host_id = ?", host.ID).Count(&hostCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if hostCount != 0 {
+		t.Fatal("宿主机容量未释放")
+	}
+}
+
+func TestStartupReconcileReleasesReservationWithStaticOverride(t *testing.T) {
+	db := testutil.NewDB(t)
+	host := seedHost(t, db, 2)
+	group := seedGroup(t, db, 1)
+	override := &model.StaticOverride{SSHHost: "10.0.0.1", SSHPort: 2022, SSHUser: "student"}
+	env := model.GroupEnvironment{
+		GroupID: group.ID, HostID: host.ID, ContainerIP: "192.168.241.1",
+		BasePort: 20020, PortMappings: []model.PortMapping{}, PortConfigVersion: 1,
+		Status: model.EnvProvisioning, StaticOverride: override,
+	}
+	if err := db.Create(&env).Error; err != nil {
+		t.Fatal(err)
+	}
+	provider, runtime, _ := newProvider(t, db)
+	provider.ReconcileIncompleteEnvironments(context.Background())
+	var got model.GroupEnvironment
+	if err := db.First(&got, env.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.EnvStaticOnly || got.StaticOverride == nil {
+		t.Fatalf("有静态覆盖时应退回 STATIC_ONLY: %+v", got)
+	}
+	if runtime.created != 0 {
+		t.Fatalf("不得创建容器，实际 %d", runtime.created)
+	}
+	var locked model.LabGroup
+	if err := db.First(&locked, group.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if locked.Locked {
+		t.Fatal("退回静态不得锁定小组")
+	}
+}
+
+func TestRenderConfigBindsVersionToLoopback(t *testing.T) {
+	host := &model.LabHost{GatewayConfDir: "/etc/nginx/gateway"}
+	cfg := renderConfig(host, model.HostSnapshot{Version: 7})
+	if !strings.Contains(cfg.Version, "listen 127.0.0.1:18080;") {
+		t.Fatalf("version.conf 必须只绑定回环: %s", cfg.Version)
+	}
+	if strings.Contains(cfg.Version, "listen 18080;") {
+		t.Fatalf("version.conf 不得绑定所有地址: %s", cfg.Version)
+	}
+}
+
+func TestResetFailureKeepsOldContainerFingerprint(t *testing.T) {
+	db := testutil.NewDB(t)
+	seedHost(t, db, 2)
+	group := seedGroup(t, db, 1)
+	provider, runtime, transport := newProvider(t, db)
+	env, err := provider.Provision(context.Background(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID := env.ContainerID
+	if oldID == "" {
+		t.Fatal("开通后应持久化 container_id")
+	}
+	transport.failTest = 1
+	if err := provider.Reset(context.Background(), group.ID, group.Name); err == nil {
+		t.Fatal("首次重置发布应失败")
+	}
+	afterFail, err := provider.loadEnv(context.Background(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterFail.ContainerID != oldID || afterFail.Status != model.EnvError {
+		t.Fatalf("发布失败前不得把新容器 ID 写回，应保留旧指纹: old=%s now=%+v", oldID, afterFail)
+	}
+	if runtime.created != 2 {
+		t.Fatalf("应创建新容器且仅一次，实际 %d", runtime.created)
+	}
+	if err := provider.Reset(context.Background(), group.ID, group.Name); err != nil {
+		t.Fatalf("重试重置应复用已建新容器: %v", err)
+	}
+	final, err := provider.loadEnv(context.Background(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Status != model.EnvRunning || final.ContainerID == oldID {
+		t.Fatalf("重试后应 RUNNING 且使用新容器: %+v", final)
+	}
+	if runtime.created != 2 {
+		t.Fatalf("重试不得再创建容器，实际 %d", runtime.created)
 	}
 }

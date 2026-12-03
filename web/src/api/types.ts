@@ -125,6 +125,7 @@ export interface MyEnvView {
   state: 'UNPROVISIONED' | 'MANAGED' | 'STATIC'
   mode?: 'MANAGED' | 'STATIC'
   status?: 'PROVISIONING' | 'RUNNING' | 'STOPPED' | 'RESETTING' | 'STATIC_ONLY' | 'ERROR'
+  last_error?: string
   group_id?: number
   group_no?: number
   group_name?: string

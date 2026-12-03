@@ -110,7 +110,7 @@ func (p *DockerManagedProvider) Provision(ctx context.Context, groupID int64) (*
 		case model.EnvRunning, model.EnvStopped:
 			return nil, response.Conflict(response.CodeOwnershipConflict, "实验环境已开通")
 		case model.EnvProvisioning, model.EnvError:
-			return p.recoverProvisioningLocked(ctx, group, env.ID)
+			return p.recoverProvisioningLocked(ctx, group, env.ID, true)
 		case model.EnvStaticOnly:
 			// 纯静态组允许复用同一条记录转为托管。
 		default:
@@ -271,6 +271,7 @@ func (p *DockerManagedProvider) reserveOne(ctx context.Context, group *model.Lab
 			"host_id": host.ID, "container_ip": fmt.Sprintf("192.168.241.%d", group.GroupNo),
 			"base_port":        20000 + group.GroupNo*20,
 			"container_name":   fmt.Sprintf("lab-group-%d-env-%d", group.GroupNo, env.ID),
+			"ssh_user":         "root",
 			"ssh_password_enc": enc, "status": model.EnvProvisioning, "last_error": "",
 		}).Error
 	})
@@ -371,7 +372,7 @@ func (p *DockerManagedProvider) ensureStarted(ctx context.Context, host *model.L
 }
 
 func (p *DockerManagedProvider) recoverProvisioningLocked(ctx context.Context, group *model.LabGroup,
-	envID int64) (*model.GroupEnvironment, error) {
+	envID int64, allowCreate bool) (*model.GroupEnvironment, error) {
 	var env model.GroupEnvironment
 	if err := p.db.WithContext(ctx).First(&env, envID).Error; err != nil {
 		return nil, err
@@ -387,7 +388,26 @@ func (p *DockerManagedProvider) recoverProvisioningLocked(ctx context.Context, g
 		p.setStatus(env.ID, model.EnvError, "宿主机已切换为静态模式")
 		return nil, response.New(response.CodeStaticReadOnly, http.StatusForbidden, "宿主机已切换为静态模式")
 	}
-	info, err := p.ensureContainer(ctx, &host, &env, group.GroupNo)
+	var info ContainerInfo
+	var err error
+	if allowCreate {
+		info, err = p.ensureContainer(ctx, &host, &env, group.GroupNo)
+	} else {
+		infos, listErr := p.runtime.FindByEnvID(ctx, &host, env.ID)
+		if listErr != nil {
+			p.setStatus(env.ID, model.EnvError, listErr.Error())
+			return nil, response.New(response.CodeInternal, http.StatusInternalServerError,
+				"宿主机不可达，环境保留待重试")
+		}
+		if len(infos) == 0 {
+			p.releaseReservation(ctx, &env)
+			return nil, nil
+		}
+		info, err = p.ensureStarted(ctx, &host, infos[0])
+		if err == nil {
+			env.ContainerID = info.ID
+		}
+	}
 	if err != nil {
 		infos, listErr := p.runtime.FindByEnvID(ctx, &host, env.ID)
 		if listErr == nil && len(infos) == 0 {
@@ -563,9 +583,6 @@ func (p *DockerManagedProvider) rebuildResetting(ctx context.Context, group *mod
 		p.setStatus(env.ID, model.EnvError, fmt.Sprintf("密码初始化失败: %v %s", err, out))
 		return response.New(response.CodeInternal, http.StatusInternalServerError, "初始化容器密码失败")
 	}
-	if err := p.persistContainer(ctx, env.ID, newInfo.ID, enc); err != nil {
-		return err
-	}
 	unlock, err := p.gateway.LockHost(ctx, host.ID)
 	if err != nil {
 		return response.Conflict(response.CodeOwnershipConflict, "宿主机网关繁忙，请稍后重试")
@@ -651,7 +668,7 @@ func (p *DockerManagedProvider) recoverOne(ctx context.Context, envID int64) err
 	}
 	switch env.Status {
 	case model.EnvProvisioning:
-		_, err = p.recoverProvisioningLocked(ctx, group, env.ID)
+		_, err = p.recoverProvisioningLocked(ctx, group, env.ID, false)
 		return err
 	case model.EnvResetting:
 		return p.recoverResettingLocked(ctx, group, &env, &host)
@@ -709,9 +726,6 @@ func (p *DockerManagedProvider) recoverResettingLocked(ctx context.Context, grou
 		[]byte("root:"+plain+"\n")); err != nil || code != 0 {
 		p.setStatus(env.ID, model.EnvError, fmt.Sprintf("密码初始化失败: %v %s", err, out))
 		return response.New(response.CodeInternal, http.StatusInternalServerError, "初始化容器密码失败")
-	}
-	if err := p.persistContainer(ctx, env.ID, newInfo.ID, enc); err != nil {
-		return err
 	}
 	unlock, err := p.gateway.LockHost(ctx, host.ID)
 	if err != nil {

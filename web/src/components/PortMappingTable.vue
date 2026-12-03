@@ -164,7 +164,7 @@ async function save() {
 }
 .section-head p {
   margin: 4px 0 0;
-  color: var(--text-muted);
+  color: var(--ink-muted);
   font-size: 12px;
 }
 .actions {

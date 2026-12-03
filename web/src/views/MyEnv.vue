@@ -28,6 +28,12 @@ const staticMode = computed(() => view.value?.state === 'STATIC')
 const busyState = computed(
   () => managed.value && (view.value?.status === 'PROVISIONING' || view.value?.status === 'RESETTING'),
 )
+const canRetry = computed(
+  () =>
+    managed.value &&
+    (view.value?.status === 'ERROR' ||
+      (view.value?.status === 'PROVISIONING' && Boolean(view.value?.last_error))),
+)
 
 const statusMap: Record<string, { label: string; type: 'success' | 'info' | 'warning' | 'danger' }> = {
   RUNNING: { label: '运行中', type: 'success' },
@@ -42,6 +48,8 @@ const statusInfo = computed(() => statusMap[view.value?.status ?? ''] ?? { label
 function schedulePoll() {
   window.clearTimeout(pollTimer)
   const status = view.value?.status
+  const failed = status === 'ERROR' || (status === 'PROVISIONING' && Boolean(view.value?.last_error))
+  if (failed) return
   if (managed.value && (status === 'PROVISIONING' || status === 'RESETTING')) {
     pollTimer = window.setTimeout(load, 2000)
   }
@@ -66,6 +74,7 @@ async function provision() {
     schedulePoll()
   } catch (error) {
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+    await load()
   } finally {
     working.value = false
   }
@@ -105,6 +114,7 @@ async function reset() {
     schedulePoll()
   } catch (error) {
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+    await load()
   } finally {
     working.value = false
   }
@@ -150,6 +160,14 @@ onUnmounted(() => window.clearTimeout(pollTimer))
 
       <template v-else-if="view">
         <el-alert
+          v-if="managed && view.last_error"
+          class="sync-warning"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="`环境操作失败：${view.last_error}`"
+        />
+        <el-alert
           v-if="view.gateway_sync_warning"
           class="sync-warning"
           type="error"
@@ -175,6 +193,15 @@ onUnmounted(() => window.clearTimeout(pollTimer))
               </p>
             </div>
             <div v-if="managed" class="env-actions">
+              <el-button
+                v-if="canRetry"
+                type="primary"
+                :icon="RefreshLeft"
+                :loading="working"
+                @click="provision"
+              >
+                重试开通
+              </el-button>
               <el-button
                 v-if="view.status === 'STOPPED'"
                 type="success"
@@ -207,14 +234,19 @@ onUnmounted(() => window.clearTimeout(pollTimer))
           </div>
 
           <el-descriptions :column="2" border class="env-desc">
-            <el-descriptions-item v-if="managed" label="SSH 命令">
+            <el-descriptions-item label="SSH 命令">
               <div class="copy-row">
                 <code>{{ view.ssh_command || '-' }}</code>
                 <el-button link :icon="CopyDocument" @click="copy(view.ssh_command, 'SSH 命令')" />
               </div>
             </el-descriptions-item>
-            <el-descriptions-item v-if="managed" label="SSH 用户">{{ view.ssh_user || '-' }}</el-descriptions-item>
-            <el-descriptions-item v-if="managed" label="初始密码">
+            <el-descriptions-item label="SSH 用户">
+              <div class="copy-row">
+                <code>{{ view.ssh_user || '-' }}</code>
+                <el-button link :icon="CopyDocument" @click="copy(view.ssh_user, '用户名')" />
+              </div>
+            </el-descriptions-item>
+            <el-descriptions-item label="初始密码">
               <div class="copy-row">
                 <code>{{ showPassword ? view.ssh_password || '-' : view.ssh_password ? '••••••••' : '-' }}</code>
                 <el-button link :icon="showPassword ? Hide : View" @click="showPassword = !showPassword" />
@@ -226,9 +258,8 @@ onUnmounted(() => window.clearTimeout(pollTimer))
                 view.locked_ports?.[2]?.host_port
               }}（含 SSH / ClickHouse HTTP / TCP 固定入口）
             </el-descriptions-item>
-            <el-descriptions-item v-if="staticMode" label="静态入口">
-              <code v-if="view.ssh_command">{{ view.ssh_command }}</code>
-              <span v-else class="muted">静态连接信息尚未配置，请联系管理员</span>
+            <el-descriptions-item v-if="staticMode && !view.ssh_command" label="静态入口">
+              <span class="muted">静态连接信息尚未配置，请联系管理员</span>
             </el-descriptions-item>
             <el-descriptions-item v-if="staticMode" label="端口段提示">
               {{ view.port_range_hint || '-' }}
@@ -248,7 +279,10 @@ onUnmounted(() => window.clearTimeout(pollTimer))
           />
         </section>
 
-        <section v-if="managed && ['RUNNING', 'STOPPED'].includes(view.status ?? '')" class="surface-card">
+        <section
+          v-if="managed && ['RUNNING', 'STOPPED'].includes(view.status ?? '')"
+          class="surface-card mapping-card"
+        >
           <PortMappingTable :view="view" @saved="(updated) => (view = updated)" />
         </section>
       </template>
@@ -277,11 +311,15 @@ onUnmounted(() => window.clearTimeout(pollTimer))
 }
 .empty-card p {
   margin: 0;
-  color: var(--text-muted);
+  color: var(--ink-muted);
   max-width: 640px;
   line-height: 1.7;
 }
 .env-card {
+  padding: 22px 24px;
+}
+.mapping-card {
+  margin-top: 18px;
   padding: 22px 24px;
 }
 .env-head {
@@ -300,7 +338,7 @@ onUnmounted(() => window.clearTimeout(pollTimer))
 }
 .env-sub {
   margin: 6px 0 0;
-  color: var(--text-muted);
+  color: var(--ink-muted);
   font-size: 13px;
 }
 .env-actions {

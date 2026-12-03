@@ -53,6 +53,7 @@ type MyEnvDTO struct {
 	State              string              `json:"state"`
 	Mode               string              `json:"mode,omitempty"`
 	Status             string              `json:"status,omitempty"`
+	LastError          string              `json:"last_error,omitempty"`
 	GroupID            int64               `json:"group_id,omitempty"`
 	GroupNo            int                 `json:"group_no,omitempty"`
 	GroupName          string              `json:"group_name,omitempty"`
@@ -207,6 +208,7 @@ func (s *EnvService) myEnvForGroup(ctx context.Context, group *model.LabGroup) (
 	dto.State = "MANAGED"
 	dto.Mode = "MANAGED"
 	dto.Status = env.Status
+	dto.LastError = env.LastError
 	dto.SSHUser = env.SSHUser
 	dto.GatewaySyncWarning = host.DesiredConfigVersion > host.AppliedConfigVersion
 	dto.PortConfigVersion = env.PortConfigVersion

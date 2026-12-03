@@ -37,7 +37,7 @@ chmod 700 /data/lab_groups
 : > /data/gateway/releases/v0/stream.conf
 cat > /data/gateway/releases/v0/version.conf <<'CONF'
 server {
-    listen 18080;
+    listen 127.0.0.1:18080;
     location = /version {
         default_type text/plain;
         return 200 "v0";
@@ -77,25 +77,28 @@ CENTER_IP="${CENTER_IP:?}"
 DATA_SOURCE_IP="${DATA_SOURCE_IP:-192.168.0.216}"
 MIRROR_IP="${MIRROR_IP:-210.28.130.3}"
 NET="192.168.240.0/22"
+IPT="$(command -v iptables-legacy || command -v iptables || true)"
+: "${IPT:?iptables 未安装}"
 
-iptables-legacy -F LAB-FIREWALL 2>/dev/null || iptables-legacy -N LAB-FIREWALL
-iptables-legacy -A LAB-FIREWALL -i lo -j ACCEPT
-iptables-legacy -A LAB-FIREWALL -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables-legacy -A LAB-FIREWALL -p tcp --dport 2376 -s "${CENTER_IP}" -j ACCEPT
-iptables-legacy -A LAB-FIREWALL -p tcp --dport 2376 -j DROP
-iptables-legacy -A LAB-FIREWALL -s "${NET}" -p tcp --dport 22 -j DROP
-iptables-legacy -A LAB-FIREWALL -s "${NET}" -p tcp --dport 20020:25019 -j DROP
-iptables-legacy -A LAB-FIREWALL -j RETURN
-iptables-legacy -C INPUT -j LAB-FIREWALL 2>/dev/null || iptables-legacy -I INPUT 1 -j LAB-FIREWALL
+"${IPT}" -F LAB-FIREWALL 2>/dev/null || "${IPT}" -N LAB-FIREWALL
+"${IPT}" -A LAB-FIREWALL -i lo -j ACCEPT
+"${IPT}" -A LAB-FIREWALL -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+"${IPT}" -A LAB-FIREWALL -p tcp --dport 2376 -s "${CENTER_IP}" -j ACCEPT
+"${IPT}" -A LAB-FIREWALL -p tcp --dport 2376 -j DROP
+"${IPT}" -A LAB-FIREWALL -s "${NET}" -p tcp --dport 22 -j DROP
+"${IPT}" -A LAB-FIREWALL -s "${NET}" -p tcp --dport 20020:25019 -j DROP
+"${IPT}" -A LAB-FIREWALL -j RETURN
+"${IPT}" -C INPUT -j LAB-FIREWALL 2>/dev/null || "${IPT}" -I INPUT 1 -j LAB-FIREWALL
 
-iptables-legacy -F DOCKER-USER 2>/dev/null || true
-iptables-legacy -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-iptables-legacy -A DOCKER-USER -s "${NET}" -d "${DATA_SOURCE_IP}" -j RETURN
-iptables-legacy -A DOCKER-USER -s "${NET}" -d "${MIRROR_IP}" -j RETURN
-iptables-legacy -A DOCKER-USER -s "${NET}" -p tcp --dport 22 -j DROP
-iptables-legacy -A DOCKER-USER -s "${NET}" -p tcp --dport 2376 -j DROP
-iptables-legacy -A DOCKER-USER -s "${NET}" -p tcp --dport 20020:25019 -j DROP
-iptables-legacy -A DOCKER-USER -j RETURN
+"${IPT}" -F LAB-DOCKER-USER 2>/dev/null || "${IPT}" -N LAB-DOCKER-USER
+"${IPT}" -A LAB-DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+"${IPT}" -A LAB-DOCKER-USER -s "${NET}" -d "${DATA_SOURCE_IP}" -j RETURN
+"${IPT}" -A LAB-DOCKER-USER -s "${NET}" -d "${MIRROR_IP}" -j RETURN
+"${IPT}" -A LAB-DOCKER-USER -s "${NET}" -p tcp --dport 22 -j DROP
+"${IPT}" -A LAB-DOCKER-USER -s "${NET}" -p tcp --dport 2376 -j DROP
+"${IPT}" -A LAB-DOCKER-USER -s "${NET}" -p tcp --dport 20020:25019 -j DROP
+"${IPT}" -A LAB-DOCKER-USER -j RETURN
+"${IPT}" -C DOCKER-USER -j LAB-DOCKER-USER 2>/dev/null || "${IPT}" -I DOCKER-USER 1 -j LAB-DOCKER-USER
 FIREWALL
 chmod 0755 /usr/local/sbin/lab-firewall-apply.sh
 

@@ -454,13 +454,13 @@ onMounted(load)
   display: inline-block;
 }
 .online-dot.off {
-  background: var(--text-muted, #94a3b8);
+  background: var(--ink-muted);
 }
 .mono {
   font-family: var(--font-mono, monospace);
 }
 .muted {
-  color: var(--text-muted);
+  color: var(--ink-muted);
   font-size: 12px;
 }
 .switches {
@@ -476,7 +476,7 @@ onMounted(load)
   margin-left: 16px;
 }
 .form-hint {
-  color: var(--text-muted);
+  color: var(--ink-muted);
   font-size: 12px;
   line-height: 1.5;
 }
