@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowDown, Collection, Management, Notebook, Setting, SwitchButton, User, UserFilled } from '@element-plus/icons-vue'
 import { ArrowDown, Collection, Cpu, Management, Monitor, Notebook, Setting, SwitchButton, User, UserFilled } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { useGroupStore } from '@/stores/group'
