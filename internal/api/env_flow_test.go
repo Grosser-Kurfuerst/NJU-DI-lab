@@ -674,7 +674,7 @@ func TestManualReconcileRejectsStaticAndUnreachableHost(t *testing.T) {
 
 func TestProvisionFailureExposesLastError(t *testing.T) {
 	e := newTestEnv(t)
-	token, _ := seedStudentGroup(t, e, 1)
+	token, group := seedStudentGroup(t, e, 1)
 	seedEnvHost(t, e, 2)
 	e.envTransport.failTest = true
 	rec, resp := e.do(t, http.MethodPost, "/api/env/provision", token, nil)
@@ -690,9 +690,76 @@ func TestProvisionFailureExposesLastError(t *testing.T) {
 	if view.LastError == "" || view.Status != model.EnvProvisioning {
 		t.Fatalf("应下发 last_error 供重试: %+v", view)
 	}
+	var failedGroup model.LabGroup
+	if err := e.db.First(&failedGroup, group.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if failedGroup.Locked {
+		t.Fatal("开通失败不得锁定小组")
+	}
+	rec, resp = e.do(t, http.MethodPost, "/api/env/reset", token, map[string]string{"confirm_group_name": group.Name})
+	if rec.Code != http.StatusConflict || resp.Code != 40903 {
+		t.Fatalf("开通失败态不得通过重置恢复: %d %+v", rec.Code, resp)
+	}
 	e.envTransport.failTest = false
 	rec, resp = e.do(t, http.MethodPost, "/api/env/provision", token, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("重试开通应成功: %d %+v", rec.Code, resp)
+	}
+	var locked model.LabGroup
+	if err := e.db.First(&locked, group.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !locked.Locked {
+		t.Fatal("重试开通成功后应锁定小组")
+	}
+}
+
+func TestResetDeleteFailureUsesResetRetryPath(t *testing.T) {
+	e := newTestEnv(t)
+	token, group := seedStudentGroup(t, e, 1)
+	seedEnvHost(t, e, 2)
+	if rec, resp := e.do(t, http.MethodPost, "/api/env/provision", token, nil); rec.Code != http.StatusOK {
+		t.Fatalf("开通失败: %d %+v", rec.Code, resp)
+	}
+	var before model.GroupEnvironment
+	if err := e.db.Where("group_id = ?", group.ID).First(&before).Error; err != nil {
+		t.Fatal(err)
+	}
+	e.envRuntime.failRemove = 1
+	rec, resp := e.do(t, http.MethodPost, "/api/env/reset", token, map[string]string{"confirm_group_name": group.Name})
+	if rec.Code == http.StatusOK {
+		t.Fatalf("删除旧容器失败时重置应失败: %+v", resp)
+	}
+	_, resp = e.do(t, http.MethodGet, "/api/env/my", token, nil)
+	var failedView struct {
+		Status    string `json:"status"`
+		LastError string `json:"last_error"`
+	}
+	decodeData(t, resp, &failedView)
+	if failedView.Status != model.EnvResetting || failedView.LastError == "" {
+		t.Fatalf("重置失败应保留 RESETTING + last_error: %+v", failedView)
+	}
+	rec, resp = e.do(t, http.MethodPost, "/api/env/provision", token, nil)
+	if rec.Code != http.StatusConflict || resp.Code != 40903 {
+		t.Fatalf("重置失败态不得通过开通恢复: %d %+v", rec.Code, resp)
+	}
+	var still model.GroupEnvironment
+	if err := e.db.First(&still, before.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if still.Status != model.EnvResetting || still.ContainerID != before.ContainerID {
+		t.Fatalf("开通不得把旧容器标回 RUNNING: %+v", still)
+	}
+	rec, resp = e.do(t, http.MethodPost, "/api/env/reset", token, map[string]string{"confirm_group_name": group.Name})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("重试重置应成功: %d %+v", rec.Code, resp)
+	}
+	var final model.GroupEnvironment
+	if err := e.db.First(&final, before.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if final.Status != model.EnvRunning || final.ContainerID == before.ContainerID {
+		t.Fatalf("重试重置后应使用新容器并 RUNNING: %+v", final)
 	}
 }

@@ -34,6 +34,7 @@ type fakeRuntime struct {
 	created     int
 	failCreate  bool
 	failStart   int
+	failRemove  int
 	createDelay time.Duration
 }
 
@@ -108,6 +109,10 @@ func (f *fakeRuntime) Stop(_ context.Context, _ *model.LabHost, id string) error
 func (f *fakeRuntime) Remove(_ context.Context, _ *model.LabHost, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failRemove > 0 {
+		f.failRemove--
+		return errors.New("remove failed")
+	}
 	delete(f.containers, id)
 	return nil
 }
@@ -906,8 +911,8 @@ func TestResetRetryAfterStartFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if afterFail.Status != model.EnvError || afterFail.ContainerID != oldID {
-		t.Fatalf("失败后应标记 ERROR 并保留旧 id 以便重试: %+v", afterFail)
+	if afterFail.Status != model.EnvResetting || afterFail.ContainerID != oldID || afterFail.LastError == "" {
+		t.Fatalf("失败后应保留 RESETTING、last_error 与旧 id 以便重试: %+v", afterFail)
 	}
 	if err := provider.Reset(context.Background(), group.ID, group.Name); err != nil {
 		t.Fatalf("再次重置应复用已建新容器并成功: %v", err)
@@ -967,11 +972,11 @@ func TestResetPublishesGatewayForPreviouslyFailedEnv(t *testing.T) {
 	transport.configs = map[int64]map[int64]StreamConfig{}
 	transport.mu.Unlock()
 	if err := db.Model(&model.GroupEnvironment{}).Where("id = ?", env.ID).
-		Update("status", model.EnvError).Error; err != nil {
+		Update("status", model.EnvResetting).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := provider.Reset(context.Background(), group.ID, group.Name); err != nil {
-		t.Fatalf("ERROR 状态重置失败: %v", err)
+		t.Fatalf("RESETTING 状态重置失败: %v", err)
 	}
 	if stream := transport.currentStream(host.ID); !strings.Contains(stream, env.ContainerIP) {
 		t.Fatalf("重置后必须发布本组网关路由 %s:\n%s", env.ContainerIP, stream)
@@ -996,7 +1001,7 @@ func TestResetWithoutExistingContainerPublishesAndRuns(t *testing.T) {
 	}
 	runtime.Remove(context.Background(), &host, env.ContainerID)
 	if err := db.Model(&model.GroupEnvironment{}).Where("id = ?", env.ID).Updates(map[string]any{
-		"status": model.EnvError, "container_id": "",
+		"status": model.EnvResetting, "container_id": "",
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -1201,8 +1206,8 @@ func TestResetFailureKeepsOldContainerFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if afterFail.ContainerID != oldID || afterFail.Status != model.EnvError {
-		t.Fatalf("发布失败前不得把新容器 ID 写回，应保留旧指纹: old=%s now=%+v", oldID, afterFail)
+	if afterFail.ContainerID != oldID || afterFail.Status != model.EnvResetting || afterFail.LastError == "" {
+		t.Fatalf("发布失败前不得把新容器 ID 写回，应保留旧指纹与 RESETTING: old=%s now=%+v", oldID, afterFail)
 	}
 	if runtime.created != 2 {
 		t.Fatalf("应创建新容器且仅一次，实际 %d", runtime.created)
@@ -1219,5 +1224,96 @@ func TestResetFailureKeepsOldContainerFingerprint(t *testing.T) {
 	}
 	if runtime.created != 2 {
 		t.Fatalf("重试不得再创建容器，实际 %d", runtime.created)
+	}
+}
+
+func TestResetDeleteFailureBlocksProvisionAndRetrySucceeds(t *testing.T) {
+	db := testutil.NewDB(t)
+	seedHost(t, db, 2)
+	group := seedGroup(t, db, 1)
+	provider, runtime, transport := newProvider(t, db)
+	env, err := provider.Provision(context.Background(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID := env.ContainerID
+	runtime.failRemove = 1
+	if err := provider.Reset(context.Background(), group.ID, group.Name); err == nil {
+		t.Fatal("删除旧容器失败时 Reset 应失败")
+	}
+	failed, err := provider.loadEnv(context.Background(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Status != model.EnvResetting || failed.ContainerID != oldID || failed.LastError == "" {
+		t.Fatalf("失败后应保留 RESETTING/last_error/旧容器: %+v", failed)
+	}
+	if _, err := provider.Provision(context.Background(), group.ID); appErrorCode(err) != response.CodeOwnershipConflict {
+		t.Fatalf("重置失败态不得通过 Provision 恢复: %v", err)
+	}
+	still, err := provider.loadEnv(context.Background(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if still.Status == model.EnvRunning || still.ContainerID != oldID {
+		t.Fatalf("Provision 不得把旧容器标回 RUNNING: %+v", still)
+	}
+	if err := provider.Reset(context.Background(), group.ID, group.Name); err != nil {
+		t.Fatalf("重试重置应成功: %v", err)
+	}
+	final, err := provider.loadEnv(context.Background(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Status != model.EnvRunning || final.ContainerID == oldID {
+		t.Fatalf("重试后应使用新容器并 RUNNING: %+v", final)
+	}
+	if runtime.created != 2 {
+		t.Fatalf("应只创建 2 个容器，实际 %d", runtime.created)
+	}
+	container := runtime.containers[final.ContainerID]
+	if container == nil || container.spec.WorkspaceHost != fmt.Sprintf("/data/lab_groups/env_%d", env.ID) {
+		t.Fatalf("重置后 /workspace 挂载应保持不变: %+v", container)
+	}
+	if stream := transport.currentStream(1); !strings.Contains(stream, env.ContainerIP) {
+		t.Fatalf("重置后网关路由应生效: %s", stream)
+	}
+}
+
+func TestProvisioningFailureRejectsReset(t *testing.T) {
+	db := testutil.NewDB(t)
+	seedHost(t, db, 2)
+	group := seedGroup(t, db, 1)
+	provider, _, transport := newProvider(t, db)
+	transport.failTest = 1
+	if _, err := provider.Provision(context.Background(), group.ID); err == nil {
+		t.Fatal("首次开通应失败")
+	}
+	failed, err := provider.loadEnv(context.Background(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.Status != model.EnvProvisioning || failed.LastError == "" {
+		t.Fatalf("开通失败应保留 PROVISIONING + last_error: %+v", failed)
+	}
+	var locked model.LabGroup
+	if err := db.First(&locked, group.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if locked.Locked {
+		t.Fatal("开通失败不得锁定小组")
+	}
+	if err := provider.Reset(context.Background(), group.ID, group.Name); appErrorCode(err) != response.CodeOwnershipConflict {
+		t.Fatalf("开通失败态不得通过 Reset: %v", err)
+	}
+	if _, err := provider.Provision(context.Background(), group.ID); err != nil {
+		t.Fatalf("重试开通应成功: %v", err)
+	}
+	var final model.LabGroup
+	if err := db.First(&final, group.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !final.Locked {
+		t.Fatal("重试开通成功后应锁定小组")
 	}
 }

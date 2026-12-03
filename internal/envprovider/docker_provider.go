@@ -109,8 +109,10 @@ func (p *DockerManagedProvider) Provision(ctx context.Context, groupID int64) (*
 		switch env.Status {
 		case model.EnvRunning, model.EnvStopped:
 			return nil, response.Conflict(response.CodeOwnershipConflict, "实验环境已开通")
-		case model.EnvProvisioning, model.EnvError:
+		case model.EnvProvisioning:
 			return p.recoverProvisioningLocked(ctx, group, env.ID, true)
+		case model.EnvResetting:
+			return nil, response.Conflict(response.CodeOwnershipConflict, "环境上次重置未完成，请重试重置")
 		case model.EnvStaticOnly:
 			// 纯静态组允许复用同一条记录转为托管。
 		default:
@@ -219,7 +221,7 @@ func (p *DockerManagedProvider) reserveOne(ctx context.Context, group *model.Lab
 			if env.Status == model.EnvRunning || env.Status == model.EnvStopped {
 				return response.Conflict(response.CodeOwnershipConflict, "实验环境已开通")
 			}
-			if env.Status == model.EnvProvisioning || env.Status == model.EnvError {
+			if env.Status == model.EnvProvisioning {
 				return errAlreadyProvisioning
 			}
 			if env.Status != model.EnvStaticOnly {
@@ -301,10 +303,12 @@ func (p *DockerManagedProvider) provisionOnHost(ctx context.Context, group *mode
 		return nil, response.New(response.CodeInternal, http.StatusInternalServerError, "初始化容器密码失败")
 	}
 	if err := p.persistContainer(ctx, env.ID, info.ID, enc); err != nil {
+		p.markLastError(env.ID, err)
 		return nil, err
 	}
 	unlock, err := p.gateway.LockHost(ctx, host.ID)
 	if err != nil {
+		p.markLastError(env.ID, err)
 		return nil, response.Conflict(response.CodeOwnershipConflict, "宿主机网关繁忙，请稍后重试")
 	}
 	defer unlock()
@@ -320,6 +324,7 @@ func (p *DockerManagedProvider) provisionOnHost(ctx context.Context, group *mode
 		}
 		return p.lockGroup(tx, group.ID)
 	}); err != nil {
+		p.markLastError(env.ID, err)
 		return nil, err
 	}
 	return p.loadEnv(ctx, group.ID)
@@ -377,7 +382,7 @@ func (p *DockerManagedProvider) recoverProvisioningLocked(ctx context.Context, g
 	if err := p.db.WithContext(ctx).First(&env, envID).Error; err != nil {
 		return nil, err
 	}
-	if env.Status != model.EnvProvisioning && env.Status != model.EnvError {
+	if env.Status != model.EnvProvisioning {
 		return &env, nil
 	}
 	var host model.LabHost
@@ -385,8 +390,12 @@ func (p *DockerManagedProvider) recoverProvisioningLocked(ctx context.Context, g
 		return nil, err
 	}
 	if !host.Managed {
-		p.setStatus(env.ID, model.EnvError, "宿主机已切换为静态模式")
+		p.markLastError(env.ID, errors.New("宿主机已切换为静态模式"))
 		return nil, response.New(response.CodeStaticReadOnly, http.StatusForbidden, "宿主机已切换为静态模式")
+	}
+	if env.LastError != "" {
+		_ = p.db.WithContext(ctx).Model(&model.GroupEnvironment{}).Where("id = ?", env.ID).
+			Update("last_error", "").Error
 	}
 	var info ContainerInfo
 	var err error
@@ -395,7 +404,7 @@ func (p *DockerManagedProvider) recoverProvisioningLocked(ctx context.Context, g
 	} else {
 		infos, listErr := p.runtime.FindByEnvID(ctx, &host, env.ID)
 		if listErr != nil {
-			p.setStatus(env.ID, model.EnvError, listErr.Error())
+			p.markLastError(env.ID, listErr)
 			return nil, response.New(response.CodeInternal, http.StatusInternalServerError,
 				"宿主机不可达，环境保留待重试")
 		}
@@ -414,25 +423,27 @@ func (p *DockerManagedProvider) recoverProvisioningLocked(ctx context.Context, g
 			p.releaseReservation(ctx, &env)
 			return nil, response.Conflict(response.CodeEnvNotReady, "容器已不存在，预占已释放，请重新开通")
 		}
-		p.setStatus(env.ID, model.EnvError, err.Error())
+		p.markLastError(env.ID, err)
 		return nil, response.New(response.CodeInternal, http.StatusInternalServerError,
 			"宿主机不可达，环境保留待重试")
 	}
 	enc, plain, err := p.ensurePassword(&env)
 	if err != nil {
-		p.setStatus(env.ID, model.EnvError, err.Error())
+		p.markLastError(env.ID, err)
 		return nil, response.New(response.CodeInternal, http.StatusInternalServerError, "初始化凭据失败")
 	}
 	if code, out, err := p.runtime.Exec(ctx, &host, info.ID, []string{"sh", "-c", initPasswordScript},
 		[]byte("root:"+plain+"\n")); err != nil || code != 0 {
-		p.setStatus(env.ID, model.EnvError, fmt.Sprintf("密码初始化失败: %v %s", err, out))
+		p.markLastError(env.ID, fmt.Errorf("密码初始化失败: %v %s", err, out))
 		return nil, response.New(response.CodeInternal, http.StatusInternalServerError, "初始化容器密码失败")
 	}
 	if err := p.persistContainer(ctx, env.ID, info.ID, enc); err != nil {
+		p.markLastError(env.ID, err)
 		return nil, err
 	}
 	unlock, err := p.gateway.LockHost(ctx, host.ID)
 	if err != nil {
+		p.markLastError(env.ID, err)
 		return nil, response.Conflict(response.CodeOwnershipConflict, "宿主机网关繁忙，请稍后重试")
 	}
 	defer unlock()
@@ -448,6 +459,7 @@ func (p *DockerManagedProvider) recoverProvisioningLocked(ctx context.Context, g
 		}
 		return p.lockGroup(tx, group.ID)
 	}); err != nil {
+		p.markLastError(env.ID, err)
 		return nil, err
 	}
 	return p.loadEnv(ctx, group.ID)
@@ -521,7 +533,7 @@ func (p *DockerManagedProvider) Reset(ctx context.Context, groupID int64, confir
 	if confirmGroupName != group.Name {
 		return response.BadRequest("请输入正确的小组名称以确认重置")
 	}
-	if env.Status != model.EnvRunning && env.Status != model.EnvStopped && env.Status != model.EnvError && env.Status != model.EnvResetting {
+	if env.Status != model.EnvRunning && env.Status != model.EnvStopped && env.Status != model.EnvResetting {
 		return response.Conflict(response.CodeOwnershipConflict, "当前状态无法重置")
 	}
 	oldID := env.ContainerID
@@ -541,7 +553,7 @@ func (p *DockerManagedProvider) rebuildResetting(ctx context.Context, group *mod
 	defer cancel()
 	infos, err := p.runtime.FindByEnvID(ctx, host, env.ID)
 	if err != nil {
-		p.setStatus(env.ID, model.EnvError, err.Error())
+		p.markLastError(env.ID, err)
 		return response.New(response.CodeInternal, http.StatusInternalServerError, "查询宿主机容器失败")
 	}
 	oldExists := false
@@ -555,44 +567,49 @@ func (p *DockerManagedProvider) rebuildResetting(ctx context.Context, group *mod
 	}
 	if oldExists {
 		if err := p.runtime.Remove(ctx, host, oldID); err != nil {
-			p.setStatus(env.ID, model.EnvError, err.Error())
+			p.markLastError(env.ID, err)
 			return response.New(response.CodeInternal, http.StatusInternalServerError, "删除旧容器失败")
 		}
 	}
 	if newInfo == nil {
 		id, err := p.runtime.Create(ctx, host, p.containerSpec(host, env, group.GroupNo))
 		if err != nil {
-			p.setStatus(env.ID, model.EnvError, err.Error())
+			p.markLastError(env.ID, err)
 			return response.New(response.CodeInternal, http.StatusInternalServerError, "重建容器失败")
 		}
 		newInfo = &ContainerInfo{ID: id}
 	}
 	if !newInfo.Running {
 		if err := p.runtime.Start(ctx, host, newInfo.ID); err != nil {
-			p.setStatus(env.ID, model.EnvError, err.Error())
+			p.markLastError(env.ID, err)
 			return response.New(response.CodeInternal, http.StatusInternalServerError, "启动新容器失败")
 		}
 	}
 	enc, plain, err := p.ensurePassword(env)
 	if err != nil {
-		p.setStatus(env.ID, model.EnvError, err.Error())
+		p.markLastError(env.ID, err)
 		return response.New(response.CodeInternal, http.StatusInternalServerError, "初始化凭据失败")
 	}
 	if code, out, err := p.runtime.Exec(ctx, host, newInfo.ID, []string{"sh", "-c", initPasswordScript},
 		[]byte("root:"+plain+"\n")); err != nil || code != 0 {
-		p.setStatus(env.ID, model.EnvError, fmt.Sprintf("密码初始化失败: %v %s", err, out))
+		p.markLastError(env.ID, fmt.Errorf("密码初始化失败: %v %s", err, out))
 		return response.New(response.CodeInternal, http.StatusInternalServerError, "初始化容器密码失败")
 	}
 	unlock, err := p.gateway.LockHost(ctx, host.ID)
 	if err != nil {
+		p.markLastError(env.ID, err)
 		return response.Conflict(response.CodeOwnershipConflict, "宿主机网关繁忙，请稍后重试")
 	}
 	defer unlock()
 	if err := p.gateway.PublishLocked(ctx, host, &env.ID); err != nil {
-		p.setStatus(env.ID, model.EnvError, err.Error())
+		p.markLastError(env.ID, err)
 		return err
 	}
-	return p.finishReset(ctx, env.ID, newInfo.ID, enc)
+	if err := p.finishReset(ctx, env.ID, newInfo.ID, enc); err != nil {
+		p.markLastError(env.ID, err)
+		return err
+	}
+	return nil
 }
 
 func (p *DockerManagedProvider) finishReset(ctx context.Context, envID int64, containerID, enc string) error {
@@ -659,11 +676,11 @@ func (p *DockerManagedProvider) recoverOne(ctx context.Context, envID int64) err
 	}
 	var host model.LabHost
 	if err := p.db.WithContext(ctx).First(&host, env.HostID).Error; err != nil {
-		p.setStatus(env.ID, model.EnvError, err.Error())
+		p.markLastError(env.ID, err)
 		return err
 	}
 	if !host.Managed {
-		p.setStatus(env.ID, model.EnvError, "宿主机已切换为静态模式")
+		p.markLastError(env.ID, errors.New("宿主机已切换为静态模式"))
 		return nil
 	}
 	switch env.Status {
@@ -685,7 +702,7 @@ func (p *DockerManagedProvider) recoverResettingLocked(ctx context.Context, grou
 	}
 	infos, err := p.runtime.FindByEnvID(ctx, host, env.ID)
 	if err != nil {
-		p.setStatus(env.ID, model.EnvError, err.Error())
+		p.markLastError(env.ID, err)
 		return response.New(response.CodeInternal, http.StatusInternalServerError, "宿主机不可达，环境保留待重试")
 	}
 	oldID := env.ContainerID
@@ -699,32 +716,32 @@ func (p *DockerManagedProvider) recoverResettingLocked(ctx context.Context, grou
 	}
 	if oldInfo != nil {
 		if err := p.runtime.Remove(ctx, host, oldInfo.ID); err != nil {
-			p.setStatus(env.ID, model.EnvError, err.Error())
+			p.markLastError(env.ID, err)
 			return response.New(response.CodeInternal, http.StatusInternalServerError, "删除旧容器失败")
 		}
 	}
 	if newInfo == nil {
 		id, err := p.runtime.Create(ctx, host, p.containerSpec(host, env, group.GroupNo))
 		if err != nil {
-			p.setStatus(env.ID, model.EnvError, err.Error())
+			p.markLastError(env.ID, err)
 			return response.New(response.CodeInternal, http.StatusInternalServerError, "重建容器失败")
 		}
 		newInfo = &ContainerInfo{ID: id, Running: false}
 	}
 	if !newInfo.Running {
 		if err := p.runtime.Start(ctx, host, newInfo.ID); err != nil {
-			p.setStatus(env.ID, model.EnvError, err.Error())
+			p.markLastError(env.ID, err)
 			return response.New(response.CodeInternal, http.StatusInternalServerError, "启动容器失败")
 		}
 	}
 	enc, plain, err := p.ensurePassword(env)
 	if err != nil {
-		p.setStatus(env.ID, model.EnvError, err.Error())
+		p.markLastError(env.ID, err)
 		return response.New(response.CodeInternal, http.StatusInternalServerError, "初始化凭据失败")
 	}
 	if code, out, err := p.runtime.Exec(ctx, host, newInfo.ID, []string{"sh", "-c", initPasswordScript},
 		[]byte("root:"+plain+"\n")); err != nil || code != 0 {
-		p.setStatus(env.ID, model.EnvError, fmt.Sprintf("密码初始化失败: %v %s", err, out))
+		p.markLastError(env.ID, fmt.Errorf("密码初始化失败: %v %s", err, out))
 		return response.New(response.CodeInternal, http.StatusInternalServerError, "初始化容器密码失败")
 	}
 	unlock, err := p.gateway.LockHost(ctx, host.ID)
@@ -737,7 +754,11 @@ func (p *DockerManagedProvider) recoverResettingLocked(ctx context.Context, grou
 		p.markLastError(env.ID, err)
 		return err
 	}
-	return p.finishReset(ctx, env.ID, newInfo.ID, enc)
+	if err := p.finishReset(ctx, env.ID, newInfo.ID, enc); err != nil {
+		p.markLastError(env.ID, err)
+		return err
+	}
+	return nil
 }
 
 func (p *DockerManagedProvider) loadManagedEnv(ctx context.Context, groupID int64) (*model.GroupEnvironment, *model.LabHost, error) {
@@ -791,12 +812,6 @@ func (p *DockerManagedProvider) persistContainer(ctx context.Context, envID int6
 
 func (p *DockerManagedProvider) markLastError(envID int64, err error) {
 	_ = p.db.Model(&model.GroupEnvironment{}).Where("id = ?", envID).Update("last_error", err.Error()).Error
-}
-
-func (p *DockerManagedProvider) setStatus(envID int64, status, message string) {
-	_ = p.db.Model(&model.GroupEnvironment{}).Where("id = ?", envID).Updates(map[string]any{
-		"status": status, "last_error": message,
-	}).Error
 }
 
 func randomPassword() (string, error) {

@@ -25,6 +25,7 @@ type fakeEnvRuntime struct {
 	containers map[string]*fakeEnvContainer
 	used       map[string]bool
 	nextID     int
+	failRemove int
 	pingErr    error
 }
 
@@ -79,6 +80,10 @@ func (f *fakeEnvRuntime) Stop(_ context.Context, _ *model.LabHost, id string) er
 func (f *fakeEnvRuntime) Remove(_ context.Context, _ *model.LabHost, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failRemove > 0 {
+		f.failRemove--
+		return errors.New("remove failed")
+	}
 	delete(f.containers, id)
 	return nil
 }

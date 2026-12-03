@@ -25,14 +25,23 @@ let pollTimer: number | undefined
 const state = computed(() => view.value?.state)
 const managed = computed(() => view.value?.state === 'MANAGED')
 const staticMode = computed(() => view.value?.state === 'STATIC')
-const busyState = computed(
-  () => managed.value && (view.value?.status === 'PROVISIONING' || view.value?.status === 'RESETTING'),
-)
-const canRetry = computed(
+const failedProvision = computed(
   () =>
     managed.value &&
-    (view.value?.status === 'ERROR' ||
-      (view.value?.status === 'PROVISIONING' && Boolean(view.value?.last_error))),
+    view.value?.status === 'PROVISIONING' &&
+    Boolean(view.value?.last_error),
+)
+const failedReset = computed(
+  () =>
+    managed.value &&
+    view.value?.status === 'RESETTING' &&
+    Boolean(view.value?.last_error),
+)
+const busyState = computed(
+  () =>
+    managed.value &&
+    (view.value?.status === 'PROVISIONING' || view.value?.status === 'RESETTING') &&
+    !view.value?.last_error,
 )
 
 const statusMap: Record<string, { label: string; type: 'success' | 'info' | 'warning' | 'danger' }> = {
@@ -43,14 +52,15 @@ const statusMap: Record<string, { label: string; type: 'success' | 'info' | 'war
   ERROR: { label: '异常', type: 'danger' },
   STATIC_ONLY: { label: '待开通', type: 'info' },
 }
-const statusInfo = computed(() => statusMap[view.value?.status ?? ''] ?? { label: view.value?.status ?? '-', type: 'info' })
+const statusInfo = computed(() => {
+  if (failedProvision.value) return { label: '开通失败', type: 'danger' as const }
+  if (failedReset.value) return { label: '重置失败', type: 'danger' as const }
+  return statusMap[view.value?.status ?? ''] ?? { label: view.value?.status ?? '-', type: 'info' as const }
+})
 
 function schedulePoll() {
   window.clearTimeout(pollTimer)
-  const status = view.value?.status
-  const failed = status === 'ERROR' || (status === 'PROVISIONING' && Boolean(view.value?.last_error))
-  if (failed) return
-  if (managed.value && (status === 'PROVISIONING' || status === 'RESETTING')) {
+  if (busyState.value) {
     pollTimer = window.setTimeout(load, 2000)
   }
 }
@@ -194,13 +204,22 @@ onUnmounted(() => window.clearTimeout(pollTimer))
             </div>
             <div v-if="managed" class="env-actions">
               <el-button
-                v-if="canRetry"
+                v-if="failedProvision"
                 type="primary"
                 :icon="RefreshLeft"
                 :loading="working"
                 @click="provision"
               >
                 重试开通
+              </el-button>
+              <el-button
+                v-if="failedReset"
+                type="warning"
+                :icon="RefreshLeft"
+                :loading="working"
+                @click="reset"
+              >
+                重试重置
               </el-button>
               <el-button
                 v-if="view.status === 'STOPPED'"
@@ -212,7 +231,7 @@ onUnmounted(() => window.clearTimeout(pollTimer))
                 启动
               </el-button>
               <el-button
-                v-else
+                v-else-if="!failedProvision && !failedReset"
                 :icon="VideoPause"
                 :disabled="view.status !== 'RUNNING'"
                 :loading="working"
@@ -221,10 +240,11 @@ onUnmounted(() => window.clearTimeout(pollTimer))
                 停止
               </el-button>
               <el-button
+                v-if="!failedReset && !failedProvision"
                 type="danger"
                 plain
                 :icon="WarningFilled"
-                :disabled="busyState || !['RUNNING', 'STOPPED', 'ERROR'].includes(view.status ?? '')"
+                :disabled="busyState || !['RUNNING', 'STOPPED'].includes(view.status ?? '')"
                 :loading="working"
                 @click="reset"
               >
