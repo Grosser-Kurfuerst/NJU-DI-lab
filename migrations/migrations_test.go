@@ -88,6 +88,58 @@ func TestUpgradeFrom0001PreservesData(t *testing.T) {
 	if experiments == nil || *experiments == "" {
 		t.Fatal("0002 未创建 experiments 表")
 	}
+	for _, table := range []string{"lab_hosts", "group_environments"} {
+		var reg *string
+		if err := db.QueryRowContext(ctx, `SELECT to_regclass($1)::text`, table).Scan(&reg); err != nil {
+			t.Fatal(err)
+		}
+		if reg == nil || *reg == "" {
+			t.Fatalf("0003 未创建 %s 表", table)
+		}
+	}
+	var hostID int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO lab_hosts (name, ip, public_ip)
+		VALUES ('h1', '192.168.0.211', '10.60.254.43') RETURNING id`).Scan(&hostID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO lab_hosts (name, ip, public_ip)
+		VALUES ('h1-dup', '192.168.0.211', '10.60.254.43')`); err == nil {
+		t.Fatal("(ip, docker_port) 唯一约束未生效")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO lab_groups (group_no, name) VALUES (2, 'g2'), (3, 'g3'), (4, 'g4')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO group_environments
+		(group_id, host_id, container_ip, base_port, port_config_version, status)
+		VALUES (2, $1, '192.168.241.2', 20040, 1, 'RUNNING')`, hostID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO group_environments
+		(group_id, host_id, container_ip, base_port, port_config_version, status)
+		VALUES (3, $1, '192.168.241.2', 20060, 1, 'RUNNING')`, hostID); err == nil {
+		t.Fatal("同宿主机 container_ip 部分唯一索引未生效")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO group_environments
+		(group_id, host_id, base_port, port_config_version, status)
+		VALUES (3, $1, 20060, 1, 'BROKEN')`, hostID); err == nil {
+		t.Fatal("status CHECK 约束未生效")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO group_environments
+		(group_id, host_id, container_ip, base_port, port_config_version, status)
+		VALUES (2, $1, '192.168.241.9', 20080, 1, 'STATIC_ONLY')`, hostID); err == nil {
+		t.Fatal("group_id 唯一约束未生效")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO group_environments
+		(group_id, host_id, container_ip, base_port, port_config_version, status)
+		VALUES (4, $1, '192.168.241.2', 20100, 1, 'STATIC_ONLY')`, hostID); err != nil {
+		t.Fatalf("STATIC_ONLY 应豁免 container_ip 部分唯一索引: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM lab_groups WHERE id = 2`); err == nil {
+		t.Fatal("group_environments 外键应阻止删除仍有环境的小组")
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM lab_hosts WHERE id = $1`, hostID); err == nil {
+		t.Fatal("lab_hosts 外键应阻止删除仍有环境的宿主机")
+	}
 	if err := Run(ctx, db); err != nil {
 		t.Fatalf("重复执行迁移应幂等: %v", err)
 	}

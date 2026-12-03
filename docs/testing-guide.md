@@ -83,6 +83,7 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
    ```bash
    export DB_DSN="postgres://njudilab:test_pass_change_me@postgres:5432/njudilab_test?sslmode=disable"
    export JWT_SECRET="$(openssl rand -hex 32)"
+   export CREDENTIAL_ENC_KEY="$(openssl rand -base64 32)"
    docker compose -f deploy/docker-compose.yml up -d postgres
    docker compose -f deploy/docker-compose.yml ps   # 确认状态为 healthy
    ```
@@ -114,6 +115,10 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
 
 1. **同步代码至测试机，串行构建并拉起全部 3 个独立容器**：
    ```bash
+   export DB_DSN="postgres://njudilab:test_pass_change_me@postgres:5432/njudilab_test?sslmode=disable"
+   export JWT_SECRET="$(openssl rand -hex 32)"
+   export CREDENTIAL_ENC_KEY="$(openssl rand -base64 32)"
+   export DOCKER_TLS_TIMEOUT_SEC=10 MAX_MANAGED_GROUP_NO=70   # 按现场放行端口段调整
    docker compose -f deploy/docker-compose.yml build backend
    docker compose -f deploy/docker-compose.yml build nginx
    docker compose -f deploy/docker-compose.yml up -d

@@ -2,6 +2,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"strconv"
@@ -29,7 +30,10 @@ type Config struct {
 	KafkaAddr        string
 	ProbeIntervalSec int
 
-	NjuSSOEnabled bool
+	CredentialEncKey    string
+	DockerTLSTimeoutSec int
+	MaxManagedGroupNo   int
+	NjuSSOEnabled       bool
 }
 
 // Load 从环境变量构建配置并做启动期校验。
@@ -58,7 +62,14 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-
+	dockerTimeout, err := envInt("DOCKER_TLS_TIMEOUT_SEC", 10)
+	if err != nil {
+		return nil, err
+	}
+	maxManagedGroupNo, err := envInt("MAX_MANAGED_GROUP_NO", 70)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &Config{
 		HTTPAddr:            env("HTTP_ADDR", ":8080"),
 		DBDSN:               strings.TrimSpace(os.Getenv("DB_DSN")),
@@ -74,6 +85,9 @@ func Load() (*Config, error) {
 		HiveAddr:            env("HIVE_ADDR", "192.168.0.216:10000"),
 		KafkaAddr:           env("KAFKA_ADDR", "192.168.0.216:9092"),
 		ProbeIntervalSec:    probeInterval,
+		CredentialEncKey:    strings.TrimSpace(os.Getenv("CREDENTIAL_ENC_KEY")),
+		DockerTLSTimeoutSec: dockerTimeout,
+		MaxManagedGroupNo:   maxManagedGroupNo,
 		NjuSSOEnabled:       sso,
 	}
 
@@ -94,6 +108,15 @@ func Load() (*Config, error) {
 	}
 	if cfg.ProbeIntervalSec <= 0 {
 		return nil, fmt.Errorf("DATASOURCE_PROBE_INTERVAL_SEC 必须为正整数")
+	}
+	if key, err := base64.StdEncoding.DecodeString(cfg.CredentialEncKey); err != nil || len(key) != 32 {
+		return nil, fmt.Errorf("环境变量 CREDENTIAL_ENC_KEY 必须是 Base64 编码的 32 字节密钥")
+	}
+	if cfg.DockerTLSTimeoutSec <= 0 {
+		return nil, fmt.Errorf("DOCKER_TLS_TIMEOUT_SEC 必须为正整数")
+	}
+	if cfg.MaxManagedGroupNo < 1 || cfg.MaxManagedGroupNo > 250 {
+		return nil, fmt.Errorf("MAX_MANAGED_GROUP_NO 必须在 1~250 之间")
 	}
 	if cfg.NjuSSOEnabled {
 		return nil, fmt.Errorf("NJU SSO 暂未实现，请保持 NJU_SSO_ENABLED=false")
