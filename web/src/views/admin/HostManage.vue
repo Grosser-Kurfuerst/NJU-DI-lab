@@ -302,14 +302,14 @@ onMounted(load)
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="容量" width="100">
+        <el-table-column label="容量" width="85">
           <template #default="{ row }">
             <span :class="{ 'text-danger': row.occupied >= row.max_groups }">
               {{ row.occupied }} / {{ row.max_groups }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="网关版本" width="150">
+        <el-table-column label="网关版本" width="185">
           <template #default="{ row }">
             <el-tag
               size="small"
@@ -325,13 +325,15 @@ onMounted(load)
             <div class="muted">组号范围 {{ row.allowed_group_range || '不限' }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="300" fixed="right">
+        <el-table-column label="操作" width="320" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" :icon="Connection" @click="ping(row)">探活</el-button>
-            <el-button link :icon="RefreshLeft" @click="reconcile(row)">对账</el-button>
-            <el-button link :icon="Tickets" @click="openEnvs(row)">容器</el-button>
-            <el-button link :icon="Edit" @click="openEdit(row)">编辑</el-button>
-            <el-button link @click="openStatic(row)">静态覆盖</el-button>
+            <div class="row-actions">
+              <el-button link type="primary" :icon="Connection" @click="ping(row)">探活</el-button>
+              <el-button link :icon="RefreshLeft" @click="reconcile(row)">对账</el-button>
+              <el-button link :icon="Tickets" @click="openEnvs(row)">容器</el-button>
+              <el-button link :icon="Edit" @click="openEdit(row)">编辑</el-button>
+              <el-button link @click="openStatic(row)">静态覆盖</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -467,6 +469,15 @@ onMounted(load)
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.row-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 .text-danger {
   color: var(--danger, #dc2626);
