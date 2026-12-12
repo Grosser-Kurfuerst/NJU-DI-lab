@@ -380,6 +380,25 @@ func TestDualModeConsistency(t *testing.T) {
 		})
 	}
 
+	t.Run("无序多重集双模一致", func(t *testing.T) {
+		a := Assertion{Op: OpSetEquals, Columns: []string{"table_name", "row_count"}, ExpectedRows: [][]any{
+			{"dm_v_tr_etc_mx", float64(10)},
+			{"pri_cust_contact_info", float64(3)},
+		}}
+		// 在线侧按 table 聚合后顺序不定且 64 位计数为字符串，离线侧为整数且顺序相反。
+		online := EvaluateAssertion(a, []Row{
+			{"table_name": "dm_v_tr_etc_mx", "row_count": "10"},
+			{"table_name": "pri_cust_contact_info", "row_count": "3"},
+		})
+		offline := EvaluateAssertion(a, []Row{
+			{"table_name": "pri_cust_contact_info", "row_count": int64(3)},
+			{"table_name": "dm_v_tr_etc_mx", "row_count": int64(10)},
+		})
+		if !online.Passed || !offline.Passed {
+			t.Fatalf("无序多重集双模应同时通过: online=%s offline=%s", online.Message, offline.Message)
+		}
+	})
+
 	t.Run("非空核验双模一致", func(t *testing.T) {
 		a := Assertion{Op: OpNotEmpty, MinRows: intPtr(1)}
 		online := EvaluateAssertion(a, []Row{{"table": "t1"}, {"table": "t2"}})
