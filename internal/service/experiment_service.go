@@ -107,28 +107,50 @@ func (s *ExperimentService) Create(ctx context.Context, in ExperimentInput) (*Ex
 }
 
 // Update 全量替换实验字段；显式传 null 会清除 deadline/score_cap 并解除归档。
+// 事务按 test_units（id ASC）→ experiments 全局锁序先锁定规则单元，再复核满分与模式兼容性。
 func (s *ExperimentService) Update(ctx context.Context, id int64, in ExperimentInput) (*ExperimentDetailDTO, error) {
 	if err := validateExperimentInput(&in); err != nil {
 		return nil, err
 	}
-	res := s.db.WithContext(ctx).Model(&model.Experiment{}).Where("id = ?", id).Updates(map[string]any{
-		"category":         in.Category,
-		"title":            in.Title,
-		"description":      in.Description,
-		"markdown_content": in.MarkdownContent,
-		"eval_mode":        in.EvalMode,
-		"auto_max_score":   in.AutoMaxScore,
-		"manual_max_score": in.ManualMaxScore,
-		"score_cap":        in.ScoreCap,
-		"deadline":         in.Deadline,
-		"archived":         in.Archived,
-		"updated_at":       time.Now(),
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		units, err := lockAllTestUnitsTx(tx)
+		if err != nil {
+			return err
+		}
+		var exp model.Experiment
+		err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&exp, id).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return response.NotFound("实验不存在")
+		}
+		if err != nil {
+			return err
+		}
+		if exp.TestUnitID != nil {
+			unit, ok := units[*exp.TestUnitID]
+			if !ok {
+				return response.BadRequest("实验绑定的评测规则不存在，请重新绑定规则")
+			}
+			payload := payloadFromTestUnit(&unit)
+			if issue := compatibilityIssue(&payload, exp.ID, in.EvalMode, in.AutoMaxScore); issue != "" {
+				return response.BadRequest(issue)
+			}
+		}
+		return tx.Model(&model.Experiment{}).Where("id = ?", id).Updates(map[string]any{
+			"category":         in.Category,
+			"title":            in.Title,
+			"description":      in.Description,
+			"markdown_content": in.MarkdownContent,
+			"eval_mode":        in.EvalMode,
+			"auto_max_score":   in.AutoMaxScore,
+			"manual_max_score": in.ManualMaxScore,
+			"score_cap":        in.ScoreCap,
+			"deadline":         in.Deadline,
+			"archived":         in.Archived,
+			"updated_at":       time.Now(),
+		}).Error
 	})
-	if res.Error != nil {
-		return nil, res.Error
-	}
-	if res.RowsAffected == 0 {
-		return nil, response.NotFound("实验不存在")
+	if err != nil {
+		return nil, err
 	}
 	return s.Get(ctx, id, true)
 }

@@ -17,6 +17,7 @@ type ExperimentSummaryDTO struct {
 	ManualMaxScore     float64    `json:"manual_max_score"`
 	ScoreCap           *float64   `json:"score_cap"`
 	Deadline           *time.Time `json:"deadline"`
+	TestUnitID         *int64     `json:"test_unit_id"`
 	Archived           bool       `json:"archived"`
 	HasPDF             bool       `json:"has_pdf"`
 	PDFFilename        string     `json:"pdf_filename"`
@@ -51,7 +52,7 @@ func toExperimentSummary(e *model.Experiment) ExperimentSummaryDTO {
 	return ExperimentSummaryDTO{
 		ID: e.ID, Category: e.Category, Title: e.Title, Description: e.Description,
 		EvalMode: e.EvalMode, AutoMaxScore: e.AutoMaxScore, ManualMaxScore: e.ManualMaxScore,
-		ScoreCap: e.ScoreCap, Deadline: e.Deadline, Archived: e.Archived,
+		ScoreCap: e.ScoreCap, Deadline: e.Deadline, TestUnitID: e.TestUnitID, Archived: e.Archived,
 		HasPDF: e.PDFPath != "", PDFFilename: e.PDFFilename,
 		HasAttachment: e.AttachmentPath != "", AttachmentFilename: e.AttachmentFilename,
 		CreatedAt: e.CreatedAt, UpdatedAt: e.UpdatedAt,

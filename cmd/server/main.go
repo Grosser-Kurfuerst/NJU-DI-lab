@@ -104,8 +104,9 @@ func main() {
 		int64(cfg.MaxPDFSizeMB)<<20, int64(cfg.MaxAttachmentSizeMB)<<20)
 	envSvc := service.NewEnvService(db, cipher, managedProvider)
 	adminHostSvc := service.NewAdminHostService(db, cipher, runtime, gateway, cfg.DockerCertRoot, dockerTimeout)
+	testUnitSvc := service.NewTestUnitService(db)
 	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc, experimentSvc,
-		envSvc, adminHostSvc, store, prober)
+		envSvc, adminHostSvc, testUnitSvc, store, prober)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

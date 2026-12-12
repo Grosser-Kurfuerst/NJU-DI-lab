@@ -20,6 +20,7 @@ import (
 func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, adminUserSvc *service.AdminUserService,
 	groupSvc *service.GroupService, experimentSvc *service.ExperimentService,
 	envSvc *service.EnvService, adminHostSvc *service.AdminHostService,
+	testUnitSvc *service.TestUnitService,
 	store *filestore.Store, prober *probe.Prober) *gin.Engine {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
@@ -42,6 +43,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	expH := &ExperimentHandler{svc: experimentSvc, store: store, groups: groupSvc, prober: prober}
 	envH := &EnvHandler{svc: envSvc}
 	adminHostH := &AdminHostHandler{svc: adminHostSvc}
+	testUnitH := &AdminTestUnitHandler{svc: testUnitSvc}
 	adminExpH := &AdminExperimentHandler{
 		svc:                experimentSvc,
 		maxPDFBytes:        experimentSvc.MaxPDFBytes(),
@@ -108,6 +110,13 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	adminExperiments.DELETE("/:id/pdf", adminExpH.deletePDF)
 	adminExperiments.POST("/:id/attachment", adminExpH.uploadAttachment)
 	adminExperiments.DELETE("/:id/attachment", adminExpH.deleteAttachment)
+	adminExperiments.PUT("/:id/test-unit", testUnitH.bindExperiment)
+
+	adminTestUnits := authed.Group("/admin/test-units")
+	adminTestUnits.Use(middleware.RequireRoles(model.RoleAdmin))
+	adminTestUnits.GET("", testUnitH.list)
+	adminTestUnits.POST("", testUnitH.create)
+	adminTestUnits.PUT("/:id", testUnitH.update)
 
 	admin := authed.Group("/admin")
 	admin.Use(middleware.RequireRoles(model.RoleAdmin))

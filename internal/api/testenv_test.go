@@ -38,6 +38,7 @@ type testEnv struct {
 	experimentSvc *service.ExperimentService
 	envSvc        *service.EnvService
 	adminHostSvc  *service.AdminHostService
+	testUnitSvc   *service.TestUnitService
 	envRuntime    *fakeEnvRuntime
 	envTransport  *fakeEnvTransport
 	hostCertRoot  string
@@ -71,13 +72,14 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	envSvc := service.NewEnvService(db, cipher, managed)
 	certRoot := t.TempDir()
 	adminHostSvc := service.NewAdminHostService(db, cipher, envRuntime, gateway, certRoot, 5*time.Second)
+	testUnitSvc := service.NewTestUnitService(db)
 	prober := probe.NewProber("127.0.0.1:1", "127.0.0.1:1", time.Hour)
 	prober.Start()
 	t.Cleanup(prober.Stop)
 	return &testEnv{
 		db: db,
 		router: api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc,
-			envSvc, adminHostSvc, store, prober),
+			envSvc, adminHostSvc, testUnitSvc, store, prober),
 		tokens:        tokens,
 		authSvc:       authSvc,
 		adminSvc:      adminSvc,
@@ -86,6 +88,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 		experimentSvc: experimentSvc,
 		envSvc:        envSvc,
 		adminHostSvc:  adminHostSvc,
+		testUnitSvc:   testUnitSvc,
 		envRuntime:    envRuntime,
 		envTransport:  envTransport,
 		hostCertRoot:  certRoot,

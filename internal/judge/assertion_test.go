@@ -261,7 +261,7 @@ func TestSetEqualsMultisetSemantics(t *testing.T) {
 			a: Assertion{Op: OpSetEquals, Columns: []string{"code"}, ExpectedRows: [][]any{
 				{"001"},
 			}},
-			rows: []Row{{"code": "1"}},
+			rows:     []Row{{"code": "1"}},
 			want:     false,
 			contains: "找不到期望行",
 		},
@@ -270,7 +270,7 @@ func TestSetEqualsMultisetSemantics(t *testing.T) {
 			a: Assertion{Op: OpSetEquals, Columns: []string{"code"}, ExpectedRows: [][]any{
 				{nil},
 			}},
-			rows: []Row{{"code": ""}},
+			rows:     []Row{{"code": ""}},
 			want:     false,
 			contains: "找不到期望行",
 		},
