@@ -1,0 +1,600 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"gorm.io/gorm"
+
+	"njudilab/internal/model"
+	"njudilab/internal/pkg/crypto"
+	"njudilab/internal/pkg/filestore"
+	"njudilab/internal/pkg/response"
+	"njudilab/internal/testutil"
+)
+
+// submissionEnv 组装提交、规则与实验服务，共用真实 PostgreSQL 16 schema。
+type submissionEnv struct {
+	db      *gorm.DB
+	subs    *SubmissionService
+	units   *TestUnitService
+	exps    *ExperimentService
+	store   *filestore.Store
+	ctx     context.Context
+	groupID int64
+	userID  int64
+}
+
+func newSubmissionEnv(t *testing.T) *submissionEnv {
+	t.Helper()
+	db := testutil.NewDB(t)
+	store, err := filestore.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("初始化文件存储失败: %v", err)
+	}
+	cipher, err := crypto.NewCipher("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	if err != nil {
+		t.Fatalf("初始化加密器失败: %v", err)
+	}
+	now := time.Now()
+	user := model.User{
+		StudentID: "1001", RealName: "张三", Username: "小张", PasswordHash: strPtr("hash"),
+		AuthSource: model.AuthSourceLocal, Role: model.RoleStudent, AuthVersion: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("创建用户失败: %v", err)
+	}
+	group := model.LabGroup{GroupNo: 1, Name: "第一组", ExpectedWatermarks: []string{"wm-a"}}
+	if err := db.Create(&group).Error; err != nil {
+		t.Fatalf("创建小组失败: %v", err)
+	}
+	if err := db.Create(&model.LabGroupMember{GroupID: group.ID, UserID: user.ID}).Error; err != nil {
+		t.Fatalf("加入小组失败: %v", err)
+	}
+	envs := NewEnvService(db, cipher, nil)
+	subs := NewSubmissionService(db, store, cipher, envs)
+	return &submissionEnv{
+		db: db, subs: subs, units: NewTestUnitService(db),
+		exps:  NewExperimentService(db, store, subs, 1<<20, 2<<20),
+		store: store, ctx: context.Background(),
+		groupID: group.ID, userID: user.ID,
+	}
+}
+
+func strPtr(v string) *string { return &v }
+
+// seedStaticClickHouseEnv 为本组写入静态 ClickHouse 端点，供在线提交复核使用。
+func (e *submissionEnv) seedStaticClickHouseEnv(t *testing.T) {
+	t.Helper()
+	host := model.LabHost{
+		Name: "static-host", IP: "127.0.0.1", PublicIP: "127.0.0.1", DockerPort: 2376,
+		Managed: false, MaxGroups: 10, CPULimitCores: 4, MemoryLimitMB: 4096, Enabled: true,
+	}
+	if err := e.db.Create(&host).Error; err != nil {
+		t.Fatalf("创建静态宿主机失败: %v", err)
+	}
+	env := model.GroupEnvironment{
+		GroupID: e.groupID, HostID: host.ID, BasePort: 20020, PortConfigVersion: 1,
+		SSHUser: "student", PortMappings: []model.PortMapping{}, Status: model.EnvStaticOnly,
+		StaticOverride: &model.StaticOverride{
+			SSHHost: "127.0.0.1", SSHPort: 20022, SSHUser: "student",
+			CHHTTPHost: "127.0.0.1", CHHTTPPort: 28123, CHTCPPort: 29000,
+		},
+	}
+	if err := e.db.Create(&env).Error; err != nil {
+		t.Fatalf("创建静态环境失败: %v", err)
+	}
+}
+
+// upload 构造一份离线双模提交（水印 + 一个 CSV 槽位）。
+func (e *submissionEnv) upload(t *testing.T) *SubmissionUpload {
+	t.Helper()
+	save := func(content, ext string) *filestore.Saved {
+		saved, err := e.store.SaveTemp(strings.NewReader(content), 1<<20, ext, nil)
+		if err != nil {
+			t.Fatalf("写入临时文件失败: %v", err)
+		}
+		return saved
+	}
+	return &SubmissionUpload{
+		UsedEvalMode: model.EvalModeOffline,
+		Report:       save("%PDF-1.4\nreport", ".pdf"),
+		ReportName:   "报告.pdf",
+		Code:         save("PK\x03\x04code", ".zip"),
+		CodeName:     "code.zip",
+		Watermark:    save("wm-a\n", ".txt"),
+		OfflineCSV: map[string]*filestore.Saved{
+			"tables_summary": save("table_name,row_count\npri_cust_contact_info,5\n", ".csv"),
+		},
+		OfflineCSVName: map[string]string{"tables_summary": "tables_summary.csv"},
+	}
+}
+
+func (e *submissionEnv) offlineExperiment(t *testing.T) *ExperimentDetailDTO {
+	t.Helper()
+	unit := e.units
+	dto, err := unit.Create(e.ctx, TestUnitInput{Payload: rulePayload(20), Description: "典型作业"})
+	if err != nil {
+		t.Fatalf("创建规则失败: %v", err)
+	}
+	exp, err := e.exps.Create(e.ctx, ExperimentInput{
+		Category: "阶段四", Title: "作业三", EvalMode: model.EvalModeBoth,
+		AutoMaxScore: 30, ManualMaxScore: 40,
+	})
+	if err != nil {
+		t.Fatalf("创建实验失败: %v", err)
+	}
+	if err := e.units.BindExperiment(e.ctx, exp.ID, &dto.ID); err != nil {
+		t.Fatalf("绑定规则失败: %v", err)
+	}
+	detail, err := e.exps.Get(e.ctx, exp.ID, true)
+	if err != nil {
+		t.Fatalf("读取实验失败: %v", err)
+	}
+	return detail
+}
+
+func TestSubmitOfflineCreatesFinalSubmission(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+
+	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	if dto.TestStatus != model.TestStatusNotTested || dto.RunSeq != 0 {
+		t.Fatalf("新提交应为未评测状态: %+v", dto)
+	}
+	if !dto.IsFinal {
+		t.Fatal("首次提交应成为正式版")
+	}
+	if dto.UsedEvalMode != model.EvalModeOffline {
+		t.Fatalf("评测模式应记录为 OFFLINE，实际 %s", dto.UsedEvalMode)
+	}
+	if dto.ReportFilename != "报告.pdf" || dto.CodeFilename != "code.zip" || !dto.HasWatermark {
+		t.Fatalf("文件元数据不正确: %+v", dto)
+	}
+	if dto.OfflineFiles["tables_summary"].Path == "" {
+		t.Fatalf("离线 CSV 未落盘: %+v", dto.OfflineFiles)
+	}
+
+	// 文件确实落在 submissions/{exp}/{group}/{sub}/ 下且不可覆盖。
+	for _, name := range []string{"report.pdf", "code.zip", "watermark.txt", "csv_tables_summary.csv"} {
+		rel := "submissions/" + strconv.FormatInt(exp.ID, 10) + "/" + strconv.FormatInt(e.groupID, 10) +
+			"/" + strconv.FormatInt(dto.ID, 10) + "/" + name
+		f, _, err := e.store.Open(rel)
+		if err != nil {
+			t.Fatalf("提交文件 %s 缺失: %v", rel, err)
+		}
+		f.Close()
+	}
+	// 小组被自动锁定。
+	var group model.LabGroup
+	if err := e.db.First(&group, e.groupID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !group.Locked {
+		t.Fatal("提交后应自动锁组")
+	}
+	// 凭据密文为空（离线模式）。
+	var stored model.Submission
+	if err := e.db.First(&stored, dto.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.CHAuthParamsEnc != "" || stored.TestUnitID != nil || stored.WatermarkSnapshot != nil {
+		t.Fatalf("离线提交不应带凭据或规则快照: %+v", stored)
+	}
+}
+
+func TestSubmitOnlineEncryptsCredentials(t *testing.T) {
+	e := newSubmissionEnv(t)
+	e.seedStaticClickHouseEnv(t)
+	exp := e.offlineExperiment(t)
+	up := e.upload(t)
+	up.UsedEvalMode = model.EvalModeOnline
+	up.CHDatabase = "di_lab"
+	up.CHUsername = "default"
+	up.CHPassword = "secret"
+	up.OfflineCSV = map[string]*filestore.Saved{}
+	up.OfflineCSVName = map[string]string{}
+
+	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, up)
+	if err != nil {
+		t.Fatalf("在线提交失败: %v", err)
+	}
+	var stored model.Submission
+	if err := e.db.First(&stored, dto.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(stored.CHAuthParamsEnc, "v1:") {
+		t.Fatalf("凭据必须 AES-GCM 加密存储，实际 %q", stored.CHAuthParamsEnc)
+	}
+	if strings.Contains(stored.CHAuthParamsEnc, "secret") {
+		t.Fatal("凭据密文中不得出现明文")
+	}
+}
+
+func TestSubmitOnlineRequiresClickHouseEndpoint(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	up := e.upload(t)
+	up.UsedEvalMode = model.EvalModeOnline
+	up.CHDatabase = "di_lab"
+	up.CHUsername = "default"
+	up.OfflineCSV = map[string]*filestore.Saved{}
+	up.OfflineCSVName = map[string]string{}
+
+	_, err := e.subs.Submit(e.ctx, e.userID, exp.ID, up)
+	if appErr := asAppError(t, err, response.CodeEnvNotReady); !strings.Contains(appErr.Message, "尚未开通") {
+		t.Fatalf("无 ClickHouse 端点时应拒绝在线提交，实际 %q", appErr.Message)
+	}
+}
+
+func TestSubmitPureManualExperimentNeedsOnlyReportAndCode(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp, err := e.exps.Create(e.ctx, ExperimentInput{
+		Category: "阶段四", Title: "纯人工", EvalMode: model.EvalModeBoth,
+		AutoMaxScore: 0, ManualMaxScore: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := e.upload(t)
+	up.UsedEvalMode = ""
+	up.Watermark = nil
+	up.OfflineCSV = map[string]*filestore.Saved{}
+	up.OfflineCSVName = map[string]string{}
+	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, up)
+	if err != nil {
+		t.Fatalf("纯人工实验提交失败: %v", err)
+	}
+	if dto.UsedEvalMode != model.EvalModeOffline {
+		t.Fatalf("纯人工提交应记为 OFFLINE，实际 %s", dto.UsedEvalMode)
+	}
+	if dto.HasWatermark {
+		t.Fatal("纯人工提交不应有水印")
+	}
+}
+
+func TestSubmitRejections(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+
+	// 模式不允许。
+	up := e.upload(t)
+	up.UsedEvalMode = model.EvalModeOnline
+	up.CHDatabase = "di_lab"
+	up.CHUsername = "default"
+	if err := e.db.Model(&model.Experiment{}).Where("id = ?", exp.ID).Update("eval_mode", model.EvalModeOffline).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.subs.Submit(e.ctx, e.userID, exp.ID, up)
+	if appErr := asAppError(t, err, response.CodeBadRequest); !strings.Contains(appErr.Message, "仅支持离线") {
+		t.Fatalf("应提示模式不允许，实际 %q", appErr.Message)
+	}
+
+	// 超期提交返回 40303。
+	past := time.Now().Add(-time.Minute)
+	if err := e.db.Model(&model.Experiment{}).Where("id = ?", exp.ID).
+		Updates(map[string]any{"eval_mode": model.EvalModeBoth, "deadline": past}).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if appErr := asAppError(t, err, response.CodeDeadlineExceeded); !strings.Contains(appErr.Message, "截止") {
+		t.Fatalf("超期应返回 40303，实际 %q", appErr.Message)
+	}
+
+	// 未绑定规则但有自动满分时拒绝提交。
+	if err := e.db.Model(&model.Experiment{}).Where("id = ?", exp.ID).
+		Updates(map[string]any{"deadline": nil, "test_unit_id": nil}).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if appErr := asAppError(t, err, response.CodeBadRequest); !strings.Contains(appErr.Message, "尚未配置自动评测规则") {
+		t.Fatalf("应拒绝草稿实验提交，实际 %q", appErr.Message)
+	}
+}
+
+func TestSubmitRollbackCleansPublishedFiles(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+
+	// 注入故障：锁组写入阶段失败，此时文件已发布、事务应回滚并清理目录。
+	called := false
+	err := e.db.Callback().Update().Before("gorm:update").Register("test:fail_group_lock", func(tx *gorm.DB) {
+		if tx.Statement.Table == "lab_groups" {
+			called = true
+			_ = tx.AddError(errors.New("注入的锁组失败"))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = e.db.Callback().Update().Remove("test:fail_group_lock")
+	}()
+
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if err == nil {
+		t.Fatal("注入故障后提交应失败")
+	}
+	if !called {
+		t.Fatal("故障未注入成功，测试无效")
+	}
+	var count int64
+	if err := e.db.Model(&model.Submission{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("事务失败后不应残留提交记录，实际 %d 条", count)
+	}
+	groupDir := filepath.Join(e.store.Root(), "submissions", strconv.FormatInt(exp.ID, 10),
+		strconv.FormatInt(e.groupID, 10))
+	if entries, err := os.ReadDir(groupDir); err == nil && len(entries) > 0 {
+		t.Fatalf("事务失败后提交目录应被清理，实际残留 %d 个提交目录", len(entries))
+	}
+}
+
+func TestRecomputeFinalSubmissionPrefersHighestValidScore(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if err != nil {
+		t.Fatalf("首次提交失败: %v", err)
+	}
+	second, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if err != nil {
+		t.Fatalf("第二次提交失败: %v", err)
+	}
+
+	// 两次都未评测：应选最新提交。
+	finalID := func() int64 {
+		t.Helper()
+		var current model.Submission
+		if err := e.db.Where("experiment_id = ? AND group_id = ? AND is_final = TRUE",
+			exp.ID, e.groupID).First(&current).Error; err != nil {
+			t.Fatalf("读取正式版失败: %v", err)
+		}
+		return current.ID
+	}
+	if got := finalID(); got != second.ID {
+		t.Fatalf("全未测时应选最新提交 %d，实际 %d", second.ID, got)
+	}
+
+	// 给首版写入有效高分后重算：高分优先，即使它是旧版本。
+	valid := 1
+	if err := e.db.Model(&model.Submission{}).Where("id = ?", first.ID).Updates(map[string]any{
+		"valid_run_seq": valid, "auto_score": 85.5, "valid_judged_at": time.Now(),
+		"test_status": model.TestStatusPartialPassed,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Transaction(func(tx *gorm.DB) error {
+		return RecomputeFinalSubmissionTx(tx, exp.ID, e.groupID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := finalID(); got != first.ID {
+		t.Fatalf("有效高分应胜出，期望 %d 实际 %d", first.ID, got)
+	}
+
+	// 助教手动指定后，重算不得覆盖。
+	if err := e.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Submission{}).
+			Where("experiment_id = ? AND group_id = ? AND is_final = TRUE", exp.ID, e.groupID).
+			Update("is_final", false).Error; err != nil {
+			return err
+		}
+		return tx.Model(&model.Submission{}).Where("id = ?", second.ID).
+			Updates(map[string]any{"is_final": true, "final_manual_selected": true}).Error
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Transaction(func(tx *gorm.DB) error {
+		return RecomputeFinalSubmissionTx(tx, exp.ID, e.groupID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := finalID(); got != second.ID {
+		t.Fatalf("手动指定版不应被覆盖，期望 %d 实际 %d", second.ID, got)
+	}
+}
+
+func TestSubmissionFileAuthorization(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 本组成员可读报告与源码。
+	if rel, name, err := e.subs.SubmissionFile(e.ctx, e.userID, false, dto.ID, "report"); err != nil || name != "报告.pdf" || rel == "" {
+		t.Fatalf("本组成员应可读取报告: %v %q", err, name)
+	}
+	// 其他学生 403。
+	other := model.User{
+		StudentID: "1002", RealName: "李四", Username: "小李", PasswordHash: strPtr("hash"),
+		AuthSource: model.AuthSourceLocal, Role: model.RoleStudent, AuthVersion: 1,
+		CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}
+	if err := e.db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = e.subs.SubmissionFile(e.ctx, other.ID, false, dto.ID, "report")
+	asAppError(t, err, response.CodeForbidden)
+	// 助教可读。
+	if _, _, err := e.subs.SubmissionFile(e.ctx, other.ID, true, dto.ID, "code"); err != nil {
+		t.Fatalf("助教应可读取源码包: %v", err)
+	}
+	// 不存在的提交 404。
+	asAppError(t, func() error {
+		_, _, err := e.subs.SubmissionFile(e.ctx, e.userID, false, 999999, "report")
+		return err
+	}(), response.CodeNotFound)
+}
+
+func TestGroupSubmissionsReturnsHistory(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t)); err != nil {
+		t.Fatal(err)
+	}
+	items, err := e.subs.GroupSubmissions(e.ctx, e.userID, &exp.ID)
+	if err != nil {
+		t.Fatalf("读取提交历史失败: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("应有 2 条提交，实际 %d", len(items))
+	}
+	if items[0].SubmitterName != "张三" || items[0].ID == first.ID {
+		t.Fatalf("历史应按 id 倒序且带提交人信息: %+v", items[0])
+	}
+	if items[0].MyFinalScore != nil {
+		t.Fatal("未批阅提交的个人最终成绩应为 null")
+	}
+	// 未分组学生返回空历史而非报错。
+	lonely := model.User{
+		StudentID: "1003", RealName: "王五", Username: "小王", PasswordHash: strPtr("hash"),
+		AuthSource: model.AuthSourceLocal, Role: model.RoleStudent, AuthVersion: 1,
+		CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}
+	if err := e.db.Create(&lonely).Error; err != nil {
+		t.Fatal(err)
+	}
+	empty, err := e.subs.GroupSubmissions(e.ctx, lonely.ID, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("未分组学生应返回空历史: %v %+v", err, empty)
+	}
+}
+
+// TestGroupSubmissionsUsesReviewedFinalScore 验证个人最终成绩取自该实验当前正式已批阅版本。
+func TestGroupSubmissionsUsesReviewedFinalScore(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 把首版设为已批阅正式版并固化成员快照（模拟 M3-3 批阅结果）。
+	graded := 24.0
+	manual := 10.0
+	reviewedAt := time.Now()
+	if err := e.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Submission{}).
+			Where("experiment_id = ? AND group_id = ? AND is_final = TRUE", exp.ID, e.groupID).
+			Update("is_final", false).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Submission{}).Where("id = ?", first.ID).Updates(map[string]any{
+			"is_final": true, "final_manual_selected": true, "reviewed_at": reviewedAt,
+			"graded_auto_score": graded, "manual_score": manual, "bonus_score": 5.0,
+		}).Error; err != nil {
+			return err
+		}
+		snapshot, err := json.Marshal([]model.MemberSnapshot{{UserID: e.userID, Weight: 1, Offset: 0}})
+		if err != nil {
+			return err
+		}
+		return tx.Exec("UPDATE submissions SET member_snapshot = ?::jsonb WHERE id = ?",
+			string(snapshot), first.ID).Error
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := e.subs.GroupSubmissions(e.ctx, e.userID, &exp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("应有 2 条历史，实际 %d", len(items))
+	}
+	for _, item := range items {
+		if item.MyFinalScore == nil {
+			t.Fatalf("提交 %d 应带个人最终成绩", item.ID)
+		}
+		if *item.MyFinalScore != 39 {
+			t.Fatalf("个人最终成绩应为 24+10+5=39，实际 %v", *item.MyFinalScore)
+		}
+	}
+}
+
+func TestFinalScoreForStudentFormula(t *testing.T) {
+	reviewed := time.Now()
+	graded := 60.0
+	manual := 30.0
+	sub := &model.Submission{
+		AutoScore: 0, GradedAutoScore: &graded, ManualScore: &manual, BonusScore: 5,
+		ReviewedAt: &reviewed,
+		MemberSnapshot: []model.MemberSnapshot{
+			{UserID: 1, Weight: 1, Offset: 0},
+			{UserID: 2, Weight: 0.8, Offset: -2},
+		},
+	}
+	cap := 90.0
+	if got := finalScoreForStudent(sub, 1, &cap); got == nil || *got != 90 {
+		t.Fatalf("封顶后应得 90，实际 %v", got)
+	}
+	if got := finalScoreForStudent(sub, 2, &cap); got == nil || *got != 70 {
+		t.Fatalf("个人系数折算应得 70，实际 %v", got)
+	}
+	if got := finalScoreForStudent(sub, 3, nil); got != nil {
+		t.Fatalf("不在快照中的成员应为 null，实际 %v", *got)
+	}
+	unreviewed := &model.Submission{}
+	if got := finalScoreForStudent(unreviewed, 1, nil); got != nil {
+		t.Fatalf("未批阅应为 null，实际 %v", *got)
+	}
+}
+
+// TestConcurrentSubmissionsKeepSingleFinal 并发提交必须始终保持唯一正式版且不互相阻塞失败。
+func TestConcurrentSubmissionsKeepSingleFinal(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+
+	const workers = 4
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.upload(t))
+			errCh <- err
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("并发提交失败: %v", err)
+		}
+	}
+
+	var total, finals int64
+	if err := e.db.Model(&model.Submission{}).Where("experiment_id = ?", exp.ID).Count(&total).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Model(&model.Submission{}).
+		Where("experiment_id = ? AND group_id = ? AND is_final = TRUE", exp.ID, e.groupID).
+		Count(&finals).Error; err != nil {
+		t.Fatal(err)
+	}
+	if total != workers {
+		t.Fatalf("应写入 %d 条提交，实际 %d", workers, total)
+	}
+	if finals != 1 {
+		t.Fatalf("同一小组同一实验必须只有 1 条正式版，实际 %d", finals)
+	}
+}

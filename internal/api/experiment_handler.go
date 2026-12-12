@@ -1,9 +1,6 @@
 package api
 
 import (
-	"errors"
-	"log/slog"
-	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -99,21 +96,7 @@ func (h *ExperimentHandler) status(c *gin.Context) {
 }
 
 func (h *ExperimentHandler) serveFile(c *gin.Context, rel, name string, inline bool, contentType string) {
-	f, info, err := h.store.Open(rel)
-	if err != nil {
-		if errors.Is(err, filestore.ErrFileNotFound) || errors.Is(err, filestore.ErrUnsafePath) {
-			response.Fail(c, response.NotFound("文件不存在"))
-			return
-		}
-		slog.Error("读取实验文件失败", "path", rel, "error", err)
-		response.Fail(c, err)
-		return
-	}
-	defer f.Close()
-	c.Header("Content-Type", contentType)
-	c.Header("Content-Disposition", filestore.ContentDisposition(name, inline))
-	c.Header("X-Content-Type-Options", "nosniff")
-	http.ServeContent(c.Writer, c.Request, "", info.ModTime(), f)
+	serveStoredFile(c, h.store, rel, name, inline, contentType)
 }
 
 func isStaff(c *gin.Context) bool {

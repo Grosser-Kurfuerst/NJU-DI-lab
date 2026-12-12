@@ -28,6 +28,7 @@ const (
 	CodePortVersionConflict = 40908
 	CodeFileTooLarge        = 41301
 	CodeStaticReadOnly      = 40302
+	CodeDeadlineExceeded    = 40303
 	CodeEnvNotReady         = 40402
 	CodeGatewayRolledBack   = 50002
 	CodeGatewayUnconfirmed  = 50003

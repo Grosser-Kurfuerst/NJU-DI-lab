@@ -1,18 +1,26 @@
 package api
 
 import (
+	"errors"
+	"io"
+	"mime/multipart"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"njudilab/internal/api/middleware"
+	"njudilab/internal/pkg/filestore"
 	"njudilab/internal/pkg/response"
 	"njudilab/internal/service"
 )
 
-// JudgeHandler 暴露 ClickHouse 同步预检接口。
+// JudgeHandler 暴露 ClickHouse 预检、双模提交、提交历史与受控下载接口。
 type JudgeHandler struct {
-	svc *service.JudgeService
+	svc   *service.JudgeService
+	subs  *service.SubmissionService
+	store *filestore.Store
 }
 
 func (h *JudgeHandler) pingClickHouse(c *gin.Context) {
@@ -29,4 +37,224 @@ func (h *JudgeHandler) pingClickHouse(c *gin.Context) {
 		return
 	}
 	response.OK(c, result)
+}
+
+// submit 接收双模提交：逐文件流式落盘后交给服务层做事务写入。
+func (h *JudgeHandler) submit(c *gin.Context) {
+	user := middleware.CurrentUser(c)
+	experimentID, ok := parseExperimentID(c)
+	if !ok {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, service.MaxSubmissionBodyBytes)
+	// 提前校验实验可见性（归档/不存在直接 404），详细规则校验在服务层事务内完成。
+	if _, err := h.subs.SubmissionSpec(c.Request.Context(), experimentID); err != nil {
+		response.Fail(c, err)
+		return
+	}
+	reader, err := c.Request.MultipartReader()
+	if err != nil {
+		response.Fail(c, response.BadRequest("请求必须是 multipart/form-data"))
+		return
+	}
+	up := &service.SubmissionUpload{
+		OfflineCSV:     make(map[string]*filestore.Saved),
+		OfflineCSVName: make(map[string]string),
+	}
+	offlineTotal := int64(0)
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			up.CleanupTemps(h.store)
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				response.Fail(c, response.New(response.CodeFileTooLarge,
+					http.StatusRequestEntityTooLarge, "上传内容超过 210MB 上限"))
+				return
+			}
+			response.Fail(c, response.BadRequest("解析上传内容失败"))
+			return
+		}
+		if err := h.consumeSubmissionPart(part, up, &offlineTotal); err != nil {
+			up.CleanupTemps(h.store)
+			response.Fail(c, err)
+			return
+		}
+	}
+	dto, err := h.subs.Submit(c.Request.Context(), user.ID, experimentID, up)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.Created(c, dto)
+}
+
+// consumeSubmissionPart 处理单个 multipart part（字段或文件）。
+func (h *JudgeHandler) consumeSubmissionPart(part *multipart.Part, up *service.SubmissionUpload, offlineTotal *int64) error {
+	field := part.FormName()
+	switch field {
+	case "used_eval_mode":
+		value, err := readPartText(part, 16)
+		if err != nil {
+			return err
+		}
+		up.UsedEvalMode = value
+	case "ch_database":
+		value, err := readPartText(part, 256)
+		if err != nil {
+			return err
+		}
+		up.CHDatabase = value
+	case "ch_username":
+		value, err := readPartText(part, 256)
+		if err != nil {
+			return err
+		}
+		up.CHUsername = value
+	case "ch_password":
+		value, err := readPartText(part, 512)
+		if err != nil {
+			return err
+		}
+		up.CHPassword = value
+	case "report":
+		if up.Report != nil {
+			return response.BadRequest("实验报告重复上传")
+		}
+		saved, err := h.store.SaveTemp(part, service.MaxSubmissionReportBytes, ".pdf", [][]byte{[]byte("%PDF-")})
+		if err != nil {
+			return mapUploadError(err, "实验报告 PDF")
+		}
+		up.Report = saved
+		up.ReportName = part.FileName()
+	case "code":
+		if up.Code != nil {
+			return response.BadRequest("源码包重复上传")
+		}
+		ext, magics, ok := service.SubmissionCodeFormat(part.FileName())
+		if !ok {
+			return response.New(response.CodeFileFormat, http.StatusBadRequest, "源码包仅支持 .zip/.tar.gz/.tgz")
+		}
+		saved, err := h.store.SaveTemp(part, service.MaxSubmissionCodeBytes, ext, magics)
+		if err != nil {
+			return mapUploadError(err, "源码包")
+		}
+		up.Code = saved
+		up.CodeName = part.FileName()
+	case "watermark":
+		if up.Watermark != nil {
+			return response.BadRequest("水印文件重复上传")
+		}
+		saved, err := h.store.SaveTemp(part, service.MaxSubmissionWatermarkBytes, ".txt", nil)
+		if err != nil {
+			return mapUploadError(err, "水印文件")
+		}
+		up.Watermark = saved
+	default:
+		if !strings.HasPrefix(field, "csv_") {
+			return nil
+		}
+		slotKey := strings.TrimPrefix(field, "csv_")
+		if slotKey == "" {
+			return response.BadRequest("离线 CSV 槽位键不能为空")
+		}
+		if _, dup := up.OfflineCSV[slotKey]; dup {
+			return response.BadRequest("离线槽位 " + slotKey + " 重复上传")
+		}
+		saved, err := h.store.SaveTemp(part, service.MaxOfflineCSVTotalBytes, ".csv", nil)
+		if err != nil {
+			return mapUploadError(err, "离线 CSV")
+		}
+		*offlineTotal += saved.Size
+		if *offlineTotal > service.MaxOfflineCSVTotalBytes {
+			h.store.RemoveTemp(saved.TempPath)
+			return response.New(response.CodeFileTooLarge, http.StatusRequestEntityTooLarge,
+				"离线 CSV 合计超过 20MB 上限")
+		}
+		up.OfflineCSV[slotKey] = saved
+		up.OfflineCSVName[slotKey] = part.FileName()
+	}
+	return nil
+}
+
+// readPartText 读取短文本字段并限制长度。
+func readPartText(part *multipart.Part, maxBytes int64) (string, error) {
+	body, err := io.ReadAll(io.LimitReader(part, maxBytes+1))
+	if err != nil {
+		return "", response.BadRequest("读取上传字段失败")
+	}
+	if int64(len(body)) > maxBytes {
+		return "", response.BadRequest("上传字段 " + part.FormName() + " 过长")
+	}
+	return strings.TrimSpace(string(body)), nil
+}
+
+// mapUploadError 把文件存储错误映射为统一业务错误。
+func mapUploadError(err error, label string) error {
+	var maxErr *http.MaxBytesError
+	switch {
+	case errors.As(err, &maxErr):
+		return response.New(response.CodeFileTooLarge, http.StatusRequestEntityTooLarge, "上传内容超过 210MB 上限")
+	case errors.Is(err, filestore.ErrTooLarge):
+		return response.New(response.CodeFileTooLarge, http.StatusRequestEntityTooLarge, label+"超过大小上限")
+	case errors.Is(err, filestore.ErrUnsupportedFormat):
+		return response.New(response.CodeFileFormat, http.StatusBadRequest, label+"格式或魔数不合法")
+	default:
+		return err
+	}
+}
+
+// groupSubmissions 返回本组提交历史。
+func (h *JudgeHandler) groupSubmissions(c *gin.Context) {
+	user := middleware.CurrentUser(c)
+	var experimentID *int64
+	if raw := strings.TrimSpace(c.Query("experiment_id")); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			response.Fail(c, response.BadRequest("experiment_id 不合法"))
+			return
+		}
+		experimentID = &id
+	}
+	items, err := h.subs.GroupSubmissions(c.Request.Context(), user.ID, experimentID)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, items)
+}
+
+func (h *JudgeHandler) submissionReport(c *gin.Context) {
+	h.serveSubmissionFile(c, "report", true, "application/pdf")
+}
+
+func (h *JudgeHandler) submissionCode(c *gin.Context) {
+	h.serveSubmissionFile(c, "code", false, "application/octet-stream")
+}
+
+// serveSubmissionFile 输出受控提交文件：本组成员或 TA/ADMIN 可读。
+func (h *JudgeHandler) serveSubmissionFile(c *gin.Context, kind string, inline bool, contentType string) {
+	submissionID, ok := parseSubmissionID(c)
+	if !ok {
+		return
+	}
+	user := middleware.CurrentUser(c)
+	rel, name, err := h.subs.SubmissionFile(c.Request.Context(), user.ID, isStaff(c), submissionID, kind)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	serveStoredFile(c, h.store, rel, name, inline, contentType)
+}
+
+func parseSubmissionID(c *gin.Context) (int64, bool) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.Fail(c, response.BadRequest("提交 ID 不合法"))
+		return 0, false
+	}
+	return id, true
 }

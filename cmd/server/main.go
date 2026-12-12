@@ -101,14 +101,18 @@ func main() {
 	prober := probe.NewProber(cfg.HiveAddr, cfg.KafkaAddr, time.Duration(cfg.ProbeIntervalSec)*time.Second)
 	prober.Start()
 	defer prober.Stop()
-	experimentSvc := service.NewExperimentService(db, store, nil,
-		int64(cfg.MaxPDFSizeMB)<<20, int64(cfg.MaxAttachmentSizeMB)<<20)
 	envSvc := service.NewEnvService(db, cipher, managedProvider)
+	submissionSvc := service.NewSubmissionService(db, store, cipher, envSvc)
+	experimentSvc := service.NewExperimentService(db, store, submissionSvc,
+		int64(cfg.MaxPDFSizeMB)<<20, int64(cfg.MaxAttachmentSizeMB)<<20)
 	adminHostSvc := service.NewAdminHostService(db, cipher, runtime, gateway, cfg.DockerCertRoot, dockerTimeout)
 	testUnitSvc := service.NewTestUnitService(db)
 	judgeSvc := service.NewJudgeService(db, envSvc, judge.NewPinger(judge.NewClickHouseClient(), 3*time.Second))
+	if err := submissionSvc.SweepOrphans(context.Background()); err != nil {
+		slog.Error("清理提交残留文件失败", "error", err)
+	}
 	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc, experimentSvc,
-		envSvc, adminHostSvc, testUnitSvc, judgeSvc, store, prober)
+		envSvc, adminHostSvc, testUnitSvc, judgeSvc, submissionSvc, store, prober)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

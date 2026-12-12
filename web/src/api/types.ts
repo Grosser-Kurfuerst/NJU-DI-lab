@@ -80,7 +80,7 @@ export interface ExperimentSummary {
 
 export interface ExperimentDetail extends ExperimentSummary {
   markdown_content: string
-  submission_spec: unknown | null
+  submission_spec: SubmissionSpec | null
 }
 
 export interface ProbeItem {
@@ -299,4 +299,59 @@ export interface ClickHousePingResult {
   missing_tables?: string[]
   message?: string
   hint?: string
+}
+
+export interface SubmissionSlotSpec {
+  slot_key: string
+  filename: string
+  required: boolean
+  max_rows: number
+  columns: { name: string; type: 'TEXT' | 'INTEGER' | 'REAL'; required: boolean }[]
+}
+
+export interface SubmissionSpec {
+  pure_manual?: boolean
+  eval_mode?: 'ONLINE' | 'OFFLINE' | 'BOTH'
+  requires_watermark?: boolean
+  report_max_mb: number
+  code_max_mb: number
+  watermark_max_mb?: number
+  offline_csv_total_max_mb?: number
+  export_script_hint?: string
+  offline_slots?: SubmissionSlotSpec[]
+}
+
+export interface SubmissionOfflineFile {
+  path: string
+  filename: string
+  size: number
+}
+
+export interface SubmissionRecord {
+  id: number
+  experiment_id: number
+  group_id: number
+  submitter_id: number
+  submitter_name: string
+  used_eval_mode: 'ONLINE' | 'OFFLINE'
+  is_final: boolean
+  final_manual_selected: boolean
+  report_filename: string
+  code_filename: string
+  has_watermark: boolean
+  offline_files: Record<string, SubmissionOfflineFile>
+  test_status: 'NOT_TESTED' | 'QUEUED' | 'TESTING' | 'PASSED' | 'PARTIAL_PASSED' | 'FAILED' | 'SYSTEM_ERROR'
+  run_seq: number
+  valid_run_seq: number | null
+  last_error: string
+  auto_score: number
+  graded_auto_score: number | null
+  graded_run_seq: number | null
+  validation_results: unknown[]
+  manual_score: number | null
+  bonus_score: number
+  review_comment: string
+  reviewed_at: string | null
+  my_final_score: number | null
+  created_at: string
 }

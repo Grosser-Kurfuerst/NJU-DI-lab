@@ -2,19 +2,23 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, Clock, Document, Download, FolderOpened, Reading } from '@element-plus/icons-vue'
+import { ArrowLeft, Clock, Document, Download, FolderOpened, Reading, UploadFilled } from '@element-plus/icons-vue'
 import DataSourceCard from '@/components/DataSourceCard.vue'
+import SubmitDialog from '@/components/SubmitDialog.vue'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import PdfViewer from '@/components/PdfViewer.vue'
 import { datasourceStatus, downloadAttachment, getExperiment } from '@/api/experiment'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
+import { useAuthStore } from '@/stores/auth'
 import type { DataSourceStatus, ExperimentDetail } from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
 const id = Number(route.params.id)
 const detail = ref<ExperimentDetail | null>(null)
+const auth = useAuthStore()
 const loading = ref(true)
+const submitVisible = ref(false)
 const status = ref<DataSourceStatus | null>(null)
 const tab = ref<'markdown' | 'pdf'>('markdown')
 const downloading = ref(false)
@@ -104,6 +108,24 @@ onBeforeUnmount(() => {
         <h1 class="detail-title">{{ detail.title }}</h1>
         <p v-if="detail.description" class="detail-desc">{{ detail.description }}</p>
 
+        <div class="hero-actions">
+          <el-button
+            v-if="!auth.isStaff && detail.submission_spec && !detail.archived"
+            type="primary"
+            :icon="UploadFilled"
+            @click="submitVisible = true"
+          >
+            提交作业
+          </el-button>
+          <el-button
+            v-if="!auth.isStaff && !detail.archived"
+            plain
+            @click="router.push({ path: '/submissions', query: { experiment_id: String(detail.id) } })"
+          >
+            查看本组提交
+          </el-button>
+        </div>
+
         <div class="score-bar tabular">
           <div class="score-item">
             <span class="score-k">自动评测满分</span>
@@ -119,6 +141,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </header>
+
+      <SubmitDialog
+        v-if="detail.submission_spec"
+        v-model="submitVisible"
+        :experiment="detail"
+        @submitted="submitVisible = false"
+      />
 
       <DataSourceCard :status="status" />
 
@@ -227,6 +256,13 @@ onBeforeUnmount(() => {
   margin: 0 0 18px;
   font-size: 14.5px;
   color: var(--ink-secondary);
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0 8px;
 }
 
 .score-bar {

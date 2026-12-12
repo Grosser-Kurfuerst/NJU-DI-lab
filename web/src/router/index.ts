@@ -19,6 +19,11 @@ const routes: RouteRecordRaw[] = [
         meta: { roles: ['STUDENT'] },
       },
       {
+        path: 'submissions',
+        component: () => import('@/views/SubmissionList.vue'),
+        meta: { roles: ['STUDENT'] },
+      },
+      {
         path: 'admin/groups',
         component: () => import('@/views/admin/GroupManage.vue'),
         meta: { roles: ['TA', 'ADMIN'] },

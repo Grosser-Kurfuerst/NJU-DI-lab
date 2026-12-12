@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOpenRejectsUnsafePaths(t *testing.T) {
@@ -112,5 +113,98 @@ func TestSaveTempValidatesMagicAndSize(t *testing.T) {
 	}
 	if _, err := store.SaveTemp(bytes.NewReader([]byte("%PDF-")), 3, ".pdf", [][]byte{[]byte("%PDF-")}); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("超限应返回 ErrTooLarge，得到 %v", err)
+	}
+}
+
+func saveTemp(t *testing.T, store *Store, content string) *Saved {
+	t.Helper()
+	saved, err := store.SaveTemp(strings.NewReader(content), 1<<20, ".txt", nil)
+	if err != nil {
+		t.Fatalf("写入临时文件失败: %v", err)
+	}
+	return saved
+}
+
+func TestPublishSubmissionFileNeverOverwrites(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := SubmissionDir{ExpID: 1, GroupID: 2, SubID: 3}
+	rel, err := store.PublishSubmissionFile(dir, saveTemp(t, store, "report"), "report.pdf")
+	if err != nil {
+		t.Fatalf("发布提交文件失败: %v", err)
+	}
+	if rel != filepath.Join("submissions", "1", "2", "3", "report.pdf") {
+		t.Fatalf("提交文件路径不正确: %q", rel)
+	}
+	f, _, err := store.Open(rel)
+	if err != nil {
+		t.Fatalf("读取已发布提交文件失败: %v", err)
+	}
+	f.Close()
+
+	if _, err := store.PublishSubmissionFile(dir, saveTemp(t, store, "again"), "report.pdf"); err == nil {
+		t.Fatal("同一提交目录内不得覆盖既有文件")
+	}
+
+	// 删除整个提交目录。
+	if err := store.CleanupSubmission(dir); err != nil {
+		t.Fatalf("清理提交目录失败: %v", err)
+	}
+	if _, _, err := store.Open(rel); !errors.Is(err, ErrFileNotFound) {
+		t.Fatalf("提交目录应被删除，实际 err=%v", err)
+	}
+	if err := store.CleanupSubmission(SubmissionDir{}); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("非法提交目录应拒绝，实际 %v", err)
+	}
+}
+
+func TestSweepOrphanTempAndSubmissions(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := saveTemp(t, store, "stale")
+	fresh := saveTemp(t, store, "fresh")
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(stale.TempPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := store.SweepOrphanTemp(time.Hour)
+	if err != nil {
+		t.Fatalf("清理临时文件失败: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("应清理 1 个滞留临时文件，实际 %d", removed)
+	}
+	if _, err := os.Stat(stale.TempPath); !os.IsNotExist(err) {
+		t.Fatal("滞留临时文件应被删除")
+	}
+	if _, err := os.Stat(fresh.TempPath); err != nil {
+		t.Fatal("新临时文件不应被误删")
+	}
+
+	keep := SubmissionDir{ExpID: 1, GroupID: 2, SubID: 3}
+	orphan := SubmissionDir{ExpID: 1, GroupID: 2, SubID: 4}
+	for _, dir := range []SubmissionDir{keep, orphan} {
+		if _, err := store.PublishSubmissionFile(dir, saveTemp(t, store, "x"), "report.pdf"); err != nil {
+			t.Fatalf("发布提交文件失败: %v", err)
+		}
+	}
+	removed, err = store.SweepOrphanSubmissions(func(dir SubmissionDir) (bool, error) {
+		return dir == keep, nil
+	})
+	if err != nil {
+		t.Fatalf("清理孤立提交目录失败: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("应清理 1 个孤立提交目录，实际 %d", removed)
+	}
+	if _, err := os.Stat(filepath.Join(store.Root(), "submissions", "1", "2", "3")); err != nil {
+		t.Fatal("有 DB 引用的提交目录不应被删除")
+	}
+	if _, err := os.Stat(filepath.Join(store.Root(), "submissions", "1", "2", "4")); !os.IsNotExist(err) {
+		t.Fatal("无 DB 引用的提交目录应被删除")
 	}
 }

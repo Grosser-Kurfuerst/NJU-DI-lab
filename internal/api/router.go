@@ -21,6 +21,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	groupSvc *service.GroupService, experimentSvc *service.ExperimentService,
 	envSvc *service.EnvService, adminHostSvc *service.AdminHostService,
 	testUnitSvc *service.TestUnitService, judgeSvc *service.JudgeService,
+	submissionSvc *service.SubmissionService,
 	store *filestore.Store, prober *probe.Prober) *gin.Engine {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
@@ -44,7 +45,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	envH := &EnvHandler{svc: envSvc}
 	adminHostH := &AdminHostHandler{svc: adminHostSvc}
 	testUnitH := &AdminTestUnitHandler{svc: testUnitSvc}
-	judgeH := &JudgeHandler{svc: judgeSvc}
+	judgeH := &JudgeHandler{svc: judgeSvc, subs: submissionSvc, store: store}
 	adminExpH := &AdminExperimentHandler{
 		svc:                experimentSvc,
 		maxPDFBytes:        experimentSvc.MaxPDFBytes(),
@@ -86,6 +87,11 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	judgeRoutes := authed.Group("/judge")
 	judgeRoutes.Use(middleware.RequireRoles(model.RoleStudent))
 	judgeRoutes.POST("/ping-clickhouse", judgeH.pingClickHouse)
+
+	authed.POST("/experiments/:id/submit", middleware.RequireRoles(model.RoleStudent), judgeH.submit)
+	authed.GET("/submissions/group", middleware.RequireRoles(model.RoleStudent), judgeH.groupSubmissions)
+	authed.GET("/submissions/:id/report", judgeH.submissionReport)
+	authed.GET("/submissions/:id/code", judgeH.submissionCode)
 
 	adminGroups := authed.Group("/admin/groups")
 	adminGroups.Use(middleware.RequireRoles(model.RoleTA, model.RoleAdmin))

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // 文件存储相关哨兵错误。
@@ -218,4 +219,135 @@ func readHead(path string, n int) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:read], nil
+}
+
+// SubmissionDir 是一次提交的存储目录标识。
+type SubmissionDir struct {
+	ExpID   int64
+	GroupID int64
+	SubID   int64
+}
+
+// PublishSubmissionFile 把临时文件原子移入 submissions/{exp}/{group}/{sub}/{name}。
+// 提交目录按自增 sub_id 独立，永不复用或覆盖既有提交目录。
+func (s *Store) PublishSubmissionFile(dir SubmissionDir, saved *Saved, name string) (string, error) {
+	if dir.ExpID <= 0 || dir.GroupID <= 0 || dir.SubID <= 0 || name == "" {
+		return "", ErrUnsafePath
+	}
+	rel := filepath.Join("submissions", strconv.FormatInt(dir.ExpID, 10),
+		strconv.FormatInt(dir.GroupID, 10), strconv.FormatInt(dir.SubID, 10), name)
+	abs, err := s.absPath(rel)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(abs); err == nil {
+		return "", fmt.Errorf("提交文件已存在，禁止覆盖: %s", rel)
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.Rename(saved.TempPath, abs); err != nil {
+		return "", err
+	}
+	return rel, nil
+}
+
+// CleanupSubmission 删除某次提交的整个存储目录。
+func (s *Store) CleanupSubmission(dir SubmissionDir) error {
+	if dir.ExpID <= 0 || dir.GroupID <= 0 || dir.SubID <= 0 {
+		return ErrUnsafePath
+	}
+	return os.RemoveAll(filepath.Join(s.root, "submissions", strconv.FormatInt(dir.ExpID, 10),
+		strconv.FormatInt(dir.GroupID, 10), strconv.FormatInt(dir.SubID, 10)))
+}
+
+// SweepOrphanTemp 清理临时目录中滞留超过 maxAge 的残留上传文件。
+func (s *Store) SweepOrphanTemp(maxAge time.Duration) (int, error) {
+	entries, err := os.ReadDir(s.tmp)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	deadline := time.Now().Add(-maxAge)
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().After(deadline) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.tmp, entry.Name())); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// SweepOrphanSubmissions 删除 isReferenced 判定为无 DB 引用的孤立提交目录。
+func (s *Store) SweepOrphanSubmissions(isReferenced func(dir SubmissionDir) (bool, error)) (int, error) {
+	root := filepath.Join(s.root, "submissions")
+	experiments, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	removed := 0
+	for _, expEntry := range experiments {
+		if !expEntry.IsDir() {
+			continue
+		}
+		expID, err := strconv.ParseInt(expEntry.Name(), 10, 64)
+		if err != nil {
+			continue
+		}
+		groups, err := os.ReadDir(filepath.Join(root, expEntry.Name()))
+		if err != nil {
+			continue
+		}
+		for _, groupEntry := range groups {
+			if !groupEntry.IsDir() {
+				continue
+			}
+			groupID, err := strconv.ParseInt(groupEntry.Name(), 10, 64)
+			if err != nil {
+				continue
+			}
+			subs, err := os.ReadDir(filepath.Join(root, expEntry.Name(), groupEntry.Name()))
+			if err != nil {
+				continue
+			}
+			for _, subEntry := range subs {
+				if !subEntry.IsDir() {
+					continue
+				}
+				subID, err := strconv.ParseInt(subEntry.Name(), 10, 64)
+				if err != nil {
+					continue
+				}
+				dir := SubmissionDir{ExpID: expID, GroupID: groupID, SubID: subID}
+				referenced, err := isReferenced(dir)
+				if err != nil {
+					return removed, err
+				}
+				if referenced {
+					continue
+				}
+				if err := s.CleanupSubmission(dir); err == nil {
+					removed++
+				}
+			}
+		}
+	}
+	return removed, nil
 }

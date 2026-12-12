@@ -27,11 +27,11 @@ type ExperimentSummaryDTO struct {
 	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
-// ExperimentDetailDTO 是实验详情，M1 的 submission_spec 恒为 null。
+// ExperimentDetailDTO 是实验详情；绑定的规则会附带脱敏 submission_spec。
 type ExperimentDetailDTO struct {
 	ExperimentSummaryDTO
-	MarkdownContent string `json:"markdown_content"`
-	SubmissionSpec  any    `json:"submission_spec"`
+	MarkdownContent string             `json:"markdown_content"`
+	SubmissionSpec  *SubmissionSpecDTO `json:"submission_spec"`
 }
 
 // ExperimentInput 是创建/全量更新实验的请求体。

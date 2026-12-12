@@ -41,6 +41,7 @@ type testEnv struct {
 	adminHostSvc  *service.AdminHostService
 	testUnitSvc   *service.TestUnitService
 	judgeSvc      *service.JudgeService
+	submissionSvc *service.SubmissionService
 	envRuntime    *fakeEnvRuntime
 	envTransport  *fakeEnvTransport
 	hostCertRoot  string
@@ -62,16 +63,18 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	if err != nil {
 		t.Fatalf("初始化测试文件存储失败: %v", err)
 	}
-	experimentSvc := service.NewExperimentService(db, store, nil, 1<<20, 2<<20)
 	cipher, err := crypto.NewCipher("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	if err != nil {
 		t.Fatalf("初始化测试加密器失败: %v", err)
 	}
+	experimentSvc := service.NewExperimentService(db, store, nil, 1<<20, 2<<20)
 	envRuntime := newFakeEnvRuntime()
 	envTransport := newFakeEnvTransport()
 	gateway := envprovider.NewStreamGateway(db, envTransport, 5*time.Second)
 	managed := envprovider.NewDockerManagedProvider(db, cipher, envRuntime, gateway, 70, 5*time.Second, nil)
 	envSvc := service.NewEnvService(db, cipher, managed)
+	submissionSvc := service.NewSubmissionService(db, store, cipher, envSvc)
+	experimentSvc = service.NewExperimentService(db, store, submissionSvc, 1<<20, 2<<20)
 	certRoot := t.TempDir()
 	adminHostSvc := service.NewAdminHostService(db, cipher, envRuntime, gateway, certRoot, 5*time.Second)
 	testUnitSvc := service.NewTestUnitService(db)
@@ -82,7 +85,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	return &testEnv{
 		db: db,
 		router: api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc,
-			envSvc, adminHostSvc, testUnitSvc, judgeSvc, store, prober),
+			envSvc, adminHostSvc, testUnitSvc, judgeSvc, submissionSvc, store, prober),
 		tokens:        tokens,
 		authSvc:       authSvc,
 		adminSvc:      adminSvc,
@@ -93,6 +96,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 		adminHostSvc:  adminHostSvc,
 		testUnitSvc:   testUnitSvc,
 		judgeSvc:      judgeSvc,
+		submissionSvc: submissionSvc,
 		envRuntime:    envRuntime,
 		envTransport:  envTransport,
 		hostCertRoot:  certRoot,

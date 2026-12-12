@@ -84,7 +84,25 @@ func (s *ExperimentService) Get(ctx context.Context, id int64, staff bool) (*Exp
 	if e.Archived && !staff {
 		return nil, response.NotFound("实验不存在")
 	}
-	return toExperimentDetail(&e), nil
+	return s.detailWithSpec(ctx, &e)
+}
+
+// detailWithSpec 按实验绑定的规则生成脱敏提交规格。
+func (s *ExperimentService) detailWithSpec(ctx context.Context, e *model.Experiment) (*ExperimentDetailDTO, error) {
+	dto := toExperimentDetail(e)
+	var unit *model.TestUnit
+	if e.TestUnitID != nil {
+		var loaded model.TestUnit
+		err := s.db.WithContext(ctx).First(&loaded, *e.TestUnitID).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
+		if err == nil {
+			unit = &loaded
+		}
+	}
+	dto.SubmissionSpec = buildSubmissionSpec(e, unit)
+	return dto, nil
 }
 
 // Create 创建实验；M1 忽略外部 test_unit_id 并强制未归档。
