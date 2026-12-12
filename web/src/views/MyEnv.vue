@@ -14,6 +14,7 @@ import { myEnv, provisionEnv, resetEnv, startEnv, stopEnv } from '@/api/env'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import { copyText } from '@/utils/clipboard'
 import PortMappingTable from '@/components/PortMappingTable.vue'
+import ChPingButton from '@/components/ChPingButton.vue'
 import type { MyEnvView } from '@/api/types'
 
 const view = ref<MyEnvView | null>(null)
@@ -36,6 +37,12 @@ const failedReset = computed(
     managed.value &&
     view.value?.status === 'RESETTING' &&
     Boolean(view.value?.last_error),
+)
+// 托管容器运行中或静态模式下可做 ClickHouse 连通性预检（不关联具体实验）。
+const canPingClickHouse = computed(
+  () =>
+    (managed.value && view.value?.status === 'RUNNING') ||
+    staticMode.value,
 )
 const busyState = computed(
   () =>
@@ -299,6 +306,18 @@ onUnmounted(() => window.clearTimeout(pollTimer))
           />
         </section>
 
+        <section v-if="canPingClickHouse" class="surface-card ping-card">
+          <div class="ping-head">
+            <div>
+              <h3 class="ping-title">ClickHouse 连通性预检</h3>
+              <p class="ping-sub">
+                使用容器内 ClickHouse 的只读凭据做一次零写入探活，确认端口、账号与库名可用后再提交作业
+              </p>
+            </div>
+          </div>
+          <ChPingButton />
+        </section>
+
         <section
           v-if="managed && ['RUNNING', 'STOPPED'].includes(view.status ?? '')"
           class="surface-card mapping-card"
@@ -318,6 +337,32 @@ onUnmounted(() => window.clearTimeout(pollTimer))
   gap: 16px;
   margin-bottom: 18px;
 }
+.ping-card {
+  margin-top: 18px;
+  padding: 20px 22px;
+}
+
+.ping-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.ping-title {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.ping-sub {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
 .empty-card {
   padding: 44px 32px;
   display: flex;

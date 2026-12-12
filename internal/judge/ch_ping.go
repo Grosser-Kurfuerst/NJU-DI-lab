@@ -1,0 +1,142 @@
+package judge
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 预检诊断提示。
+const (
+	hintConnect  = "请排查容器内 ClickHouse 是否已启动且配置 listen_host 0.0.0.0"
+	hintReadonly = "若使用自建只读账号，请将 users.xml 中 readonly 设为 2 或改用 default 账号"
+	hintDeadline = "预检超过 3 秒预算，请确认 ClickHouse 负载与网络后重试"
+)
+
+// PingRequest 是一次同步预检的输入。
+type PingRequest struct {
+	Endpoint Endpoint
+	Auth     Auth
+	// ExpectedTables 为 nil 时只做连通与认证预检（容器控制台入口）；
+	// 非 nil 时进一步比对 system.tables 中的表名。
+	ExpectedTables []string
+}
+
+// PingResult 是同步预检的三阶段诊断结果。
+type PingResult struct {
+	OK            bool     `json:"ok"`
+	Stage         string   `json:"stage"`
+	Version       string   `json:"version,omitempty"`
+	MatchedCount  int      `json:"matched_count"`
+	TotalExpected int      `json:"total_expected"`
+	MissingTables []string `json:"missing_tables,omitempty"`
+	Message       string   `json:"message,omitempty"`
+	Hint          string   `json:"hint,omitempty"`
+}
+
+// Pinger 提供同组冷却与三阶段同步预检，零数据库写入。
+type Pinger struct {
+	client   *ClickHouseClient
+	cooldown time.Duration
+
+	mu       sync.Mutex
+	lastPing map[int64]time.Time
+}
+
+// NewPinger 构造预检器；cooldown 是同一小组的最小请求间隔。
+func NewPinger(client *ClickHouseClient, cooldown time.Duration) *Pinger {
+	return &Pinger{client: client, cooldown: cooldown, lastPing: make(map[int64]time.Time)}
+}
+
+// Allow 判定该组是否已过冷却期；命中冷却时直接拒绝且不刷新计时。
+func (p *Pinger) Allow(groupID int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if last, ok := p.lastPing[groupID]; ok && now.Sub(last) < p.cooldown {
+		return false
+	}
+	p.lastPing[groupID] = now
+	return true
+}
+
+// Ping 执行版本探活与可选的表名比对；调用方负责整次请求的 ctx 预算。
+func (p *Pinger) Ping(ctx context.Context, req PingRequest) PingResult {
+	rows, err := p.client.Query(ctx, req.Endpoint, req.Auth, "SELECT version() AS ver", nil)
+	if err != nil {
+		return failureResult(err, StageAuth, "")
+	}
+	result := PingResult{OK: true, Stage: StageAuth, Version: firstCellString(rows, "ver")}
+	if req.ExpectedTables == nil {
+		return result
+	}
+	tableRows, err := p.client.Query(ctx, req.Endpoint, req.Auth,
+		"SELECT name FROM system.tables WHERE database = {db:String}", map[string]string{"db": req.Auth.Database})
+	if err != nil {
+		failure := failureResult(err, StageTables, result.Version)
+		return failure
+	}
+	result.Stage = StageTables
+	result.TotalExpected = len(req.ExpectedTables)
+	result.MatchedCount, result.MissingTables = compareTableNames(req.ExpectedTables, tableRows)
+	return result
+}
+
+// failureResult 把查询错误映射为对应阶段的诊断，并给出可操作提示。
+func failureResult(err error, defaultStage, version string) PingResult {
+	stage := defaultStage
+	hint := ""
+	message := err.Error()
+	chErr := asClickHouseError(err)
+	// 预算耗尽时连接本身未必有问题，不再提示排查 listen_host。
+	if errors.Is(err, context.DeadlineExceeded) || (chErr != nil && strings.Contains(chErr.Message, context.DeadlineExceeded.Error())) {
+		if defaultStage == StageAuth {
+			stage = StageConnect
+		}
+		return PingResult{OK: false, Stage: stage, Version: version, Message: message, Hint: hintDeadline}
+	}
+	if chErr != nil {
+		if chErr.Stage == StageConnect {
+			stage = StageConnect
+			hint = hintConnect
+		} else if isReadonlySettingFailure(chErr.Message) {
+			stage = StageAuth
+			hint = hintReadonly
+		}
+	}
+	return PingResult{OK: false, Stage: stage, Version: version, Message: message, Hint: hint}
+}
+
+// compareTableNames 返回期望表的命中数量与缺失表名。
+func compareTableNames(expected []string, rows []Row) (int, []string) {
+	existing := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		if name, ok := row["name"].(string); ok {
+			existing[strings.TrimSpace(name)] = struct{}{}
+		}
+	}
+	matched := 0
+	missing := make([]string, 0, len(expected))
+	for _, table := range expected {
+		if _, ok := existing[table]; ok {
+			matched++
+			continue
+		}
+		missing = append(missing, table)
+	}
+	return matched, missing
+}
+
+// firstCellString 取首行指定列的字符串形态。
+func firstCellString(rows []Row, column string) string {
+	if len(rows) == 0 {
+		return ""
+	}
+	value, ok := rows[0][column].(string)
+	if !ok {
+		return ""
+	}
+	return value
+}

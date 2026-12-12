@@ -282,3 +282,21 @@ export interface TestUnit {
   created_at: string
   updated_at: string
 }
+
+export interface ClickHousePingRequest {
+  database: string
+  username: string
+  password: string
+  experiment_id?: number
+}
+
+export interface ClickHousePingResult {
+  ok: boolean
+  stage: 'CONNECT' | 'AUTH' | 'TABLES'
+  version?: string
+  matched_count: number
+  total_expected: number
+  missing_tables?: string[]
+  message?: string
+  hint?: string
+}

@@ -31,6 +31,7 @@ const (
 	CodeEnvNotReady         = 40402
 	CodeGatewayRolledBack   = 50002
 	CodeGatewayUnconfirmed  = 50003
+	CodeRateLimited         = 42901
 	CodeNotImplemented      = 50101
 	CodeInternal            = 50000
 )

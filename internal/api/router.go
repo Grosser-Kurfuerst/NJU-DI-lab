@@ -20,7 +20,7 @@ import (
 func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, adminUserSvc *service.AdminUserService,
 	groupSvc *service.GroupService, experimentSvc *service.ExperimentService,
 	envSvc *service.EnvService, adminHostSvc *service.AdminHostService,
-	testUnitSvc *service.TestUnitService,
+	testUnitSvc *service.TestUnitService, judgeSvc *service.JudgeService,
 	store *filestore.Store, prober *probe.Prober) *gin.Engine {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
@@ -44,6 +44,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	envH := &EnvHandler{svc: envSvc}
 	adminHostH := &AdminHostHandler{svc: adminHostSvc}
 	testUnitH := &AdminTestUnitHandler{svc: testUnitSvc}
+	judgeH := &JudgeHandler{svc: judgeSvc}
 	adminExpH := &AdminExperimentHandler{
 		svc:                experimentSvc,
 		maxPDFBytes:        experimentSvc.MaxPDFBytes(),
@@ -81,6 +82,10 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	envRoutes.POST("/stop", envH.stop)
 	envRoutes.POST("/reset", envH.reset)
 	envRoutes.PUT("/ports", envH.updatePorts)
+
+	judgeRoutes := authed.Group("/judge")
+	judgeRoutes.Use(middleware.RequireRoles(model.RoleStudent))
+	judgeRoutes.POST("/ping-clickhouse", judgeH.pingClickHouse)
 
 	adminGroups := authed.Group("/admin/groups")
 	adminGroups.Use(middleware.RequireRoles(model.RoleTA, model.RoleAdmin))

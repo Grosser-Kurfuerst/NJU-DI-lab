@@ -16,6 +16,7 @@ import (
 
 	"njudilab/internal/api"
 	"njudilab/internal/envprovider"
+	"njudilab/internal/judge"
 	"njudilab/internal/model"
 	"njudilab/internal/pkg/auth"
 	"njudilab/internal/pkg/crypto"
@@ -39,6 +40,7 @@ type testEnv struct {
 	envSvc        *service.EnvService
 	adminHostSvc  *service.AdminHostService
 	testUnitSvc   *service.TestUnitService
+	judgeSvc      *service.JudgeService
 	envRuntime    *fakeEnvRuntime
 	envTransport  *fakeEnvTransport
 	hostCertRoot  string
@@ -73,13 +75,14 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	certRoot := t.TempDir()
 	adminHostSvc := service.NewAdminHostService(db, cipher, envRuntime, gateway, certRoot, 5*time.Second)
 	testUnitSvc := service.NewTestUnitService(db)
+	judgeSvc := service.NewJudgeService(db, envSvc, judge.NewPinger(judge.NewClickHouseClient(), 3*time.Second))
 	prober := probe.NewProber("127.0.0.1:1", "127.0.0.1:1", time.Hour)
 	prober.Start()
 	t.Cleanup(prober.Stop)
 	return &testEnv{
 		db: db,
 		router: api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc,
-			envSvc, adminHostSvc, testUnitSvc, store, prober),
+			envSvc, adminHostSvc, testUnitSvc, judgeSvc, store, prober),
 		tokens:        tokens,
 		authSvc:       authSvc,
 		adminSvc:      adminSvc,
@@ -89,6 +92,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 		envSvc:        envSvc,
 		adminHostSvc:  adminHostSvc,
 		testUnitSvc:   testUnitSvc,
+		judgeSvc:      judgeSvc,
 		envRuntime:    envRuntime,
 		envTransport:  envTransport,
 		hostCertRoot:  certRoot,

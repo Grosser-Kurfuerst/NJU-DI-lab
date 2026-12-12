@@ -21,6 +21,7 @@ import (
 	"njudilab/internal/api"
 	"njudilab/internal/config"
 	"njudilab/internal/envprovider"
+	"njudilab/internal/judge"
 	"njudilab/internal/model"
 	"njudilab/internal/pkg/auth"
 	"njudilab/internal/pkg/crypto"
@@ -105,8 +106,9 @@ func main() {
 	envSvc := service.NewEnvService(db, cipher, managedProvider)
 	adminHostSvc := service.NewAdminHostService(db, cipher, runtime, gateway, cfg.DockerCertRoot, dockerTimeout)
 	testUnitSvc := service.NewTestUnitService(db)
+	judgeSvc := service.NewJudgeService(db, envSvc, judge.NewPinger(judge.NewClickHouseClient(), 3*time.Second))
 	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc, experimentSvc,
-		envSvc, adminHostSvc, testUnitSvc, store, prober)
+		envSvc, adminHostSvc, testUnitSvc, judgeSvc, store, prober)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
