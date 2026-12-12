@@ -144,3 +144,155 @@ func TestUpgradeFrom0001PreservesData(t *testing.T) {
 		t.Fatalf("重复执行迁移应幂等: %v", err)
 	}
 }
+
+// TestUpgradeFrom0003AddsJudgeSchema 验证带数据的 0003 库升级到 0004 后，
+// 规则快照、实验外键与提交约束全部就位且历史数据不丢失。
+func TestUpgradeFrom0003AddsJudgeSchema(t *testing.T) {
+	dsn := os.Getenv("DB_DSN")
+	if dsn == "" {
+		t.Fatal("DB_DSN 未设置：迁移升级测试需要真实 PostgreSQL 16")
+	}
+	ctx := context.Background()
+	baseCfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := fmt.Sprintf("test_mig4_%d", time.Now().UnixNano())
+	adminDB := stdlib.OpenDB(*baseCfg)
+	if _, err := adminDB.ExecContext(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminDB.ExecContext(context.Background(),
+			"DROP SCHEMA IF EXISTS "+pgx.Identifier{schema}.Sanitize()+" CASCADE")
+		adminDB.Close()
+	})
+
+	cfg := baseCfg.Copy()
+	cfg.RuntimeParams["search_path"] = schema
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	db := stdlib.OpenDB(*cfg)
+	defer db.Close()
+
+	before := []string{
+		"0001_phase1_auth_and_groups.sql",
+		"0002_phase2_experiments.sql",
+		"0003_phase3_environments.sql",
+	}
+	for _, name := range before {
+		body, err := files.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, string(body)); err != nil {
+			t.Fatalf("执行 %s 失败: %v", name, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		version VARCHAR(64) PRIMARY KEY,
+		applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range before {
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, stmt := range []string{
+		`INSERT INTO course_roster (student_id, real_name) VALUES ('1001', '张三')`,
+		`INSERT INTO users (student_id, real_name, username, password_hash) VALUES ('1001', '张三', '小张', 'hash')`,
+		`INSERT INTO lab_groups (group_no, name, leader_id) VALUES (1, '第一组', 1)`,
+		`INSERT INTO lab_group_members (group_id, user_id) VALUES (1, 1)`,
+		`INSERT INTO experiments (category, title, eval_mode, auto_max_score, manual_max_score)
+			VALUES ('阶段二', '作业三', 'BOTH', 60, 40)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("灌入 0003 数据失败: %v (%s)", err, stmt)
+		}
+	}
+
+	if err := Run(ctx, db); err != nil {
+		t.Fatalf("升级到 0004 失败: %v", err)
+	}
+
+	var experimentID int64
+	var testUnitID *int64
+	if err := db.QueryRowContext(ctx, `SELECT id, test_unit_id FROM experiments`).Scan(&experimentID, &testUnitID); err != nil {
+		t.Fatalf("读取升级前实验失败: %v", err)
+	}
+	if experimentID != 1 || testUnitID != nil {
+		t.Fatalf("升级后 experiments 数据异常: id=%d test_unit_id=%v", experimentID, testUnitID)
+	}
+
+	for _, table := range []string{"test_units", "test_unit_snapshots", "submissions"} {
+		var reg *string
+		if err := db.QueryRowContext(ctx, `SELECT to_regclass($1)::text`, table).Scan(&reg); err != nil {
+			t.Fatal(err)
+		}
+		if reg == nil || *reg == "" {
+			t.Fatalf("0004 未创建 %s 表", table)
+		}
+	}
+
+	var unitID int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO test_units (description) VALUES ('典型作业') RETURNING id`).Scan(&unitID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO test_unit_snapshots (test_unit_id, version, payload)
+		VALUES ($1, 1, '{"version":1}'::jsonb)`, unitID); err != nil {
+		t.Fatalf("写入规则快照失败: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO test_unit_snapshots (test_unit_id, version, payload)
+		VALUES ($1, 1, '{"version":1}'::jsonb)`, unitID); err == nil {
+		t.Fatal("(test_unit_id, version) 唯一约束未生效")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE experiments SET test_unit_id = $1 WHERE id = $2`, unitID, experimentID); err != nil {
+		t.Fatalf("绑定规则单元失败: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM test_units WHERE id = $1`, unitID); err == nil {
+		t.Fatal("experiments.test_unit_id 外键应阻止删除已绑定规则单元")
+	}
+
+	insertSubmission := func(columns, values string, args ...any) error {
+		_, err := db.ExecContext(ctx, `INSERT INTO submissions
+			(experiment_id, group_id, submitter_id, used_eval_mode`+columns+`) VALUES ($1, 1, 1, 'OFFLINE'`+values+`)`,
+			append([]any{experimentID}, args...)...)
+		return err
+	}
+	if err := insertSubmission("", ""); err != nil {
+		t.Fatalf("未入队提交应允许空的规则对: %v", err)
+	}
+	if err := insertSubmission(", test_unit_id, test_unit_version", ", $2, $3", unitID, 1); err != nil {
+		t.Fatalf("引用已存在快照的提交应写入成功: %v", err)
+	}
+	if err := insertSubmission(", test_unit_id, test_unit_version", ", $2, $3", unitID, 2); err == nil {
+		t.Fatal("复合外键应拒绝引用不存在的规则快照版本")
+	}
+	if err := insertSubmission(", test_unit_id", ", $2", unitID); err == nil {
+		t.Fatal("chk_submissions_unit_pair 应拒绝只填规则单元未填版本")
+	}
+	if err := insertSubmission(", test_status", ", 'BROKEN'"); err == nil {
+		t.Fatal("test_status CHECK 约束未生效")
+	}
+	if err := insertSubmission(", is_final", ", TRUE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := insertSubmission(", is_final", ", TRUE"); err == nil {
+		t.Fatal("uq_submissions_final 部分唯一索引未生效")
+	}
+	if err := insertSubmission(", is_final, test_status, queued_at", ", FALSE, 'QUEUED', NOW()"); err != nil {
+		t.Fatal(err)
+	}
+	var queued int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM submissions WHERE test_status IN ('QUEUED', 'TESTING')`).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 1 {
+		t.Fatalf("排队索引查询结果异常: %d", queued)
+	}
+	if err := Run(ctx, db); err != nil {
+		t.Fatalf("重复执行 0004 迁移应幂等: %v", err)
+	}
+}
