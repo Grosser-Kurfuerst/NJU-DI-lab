@@ -3,6 +3,8 @@ package model
 import (
 	"time"
 
+	"gorm.io/gorm"
+
 	"njudilab/internal/judge"
 )
 
@@ -113,3 +115,17 @@ type Submission struct {
 
 // TableName 显式绑定表名。
 func (Submission) TableName() string { return "submissions" }
+
+// BeforeSave 保证 JSONB 非空列写入空数组/空对象，避免零值被序列化成 SQL NULL。
+func (s *Submission) BeforeSave(*gorm.DB) error {
+	if s.OfflineFiles == nil {
+		s.OfflineFiles = map[string]OfflineFile{}
+	}
+	if s.ValidationResults == nil {
+		s.ValidationResults = []judge.CheckResultItem{}
+	}
+	if s.MemberAdjustments == nil {
+		s.MemberAdjustments = map[string]MemberAdjustment{}
+	}
+	return nil
+}
