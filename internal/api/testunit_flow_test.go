@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"njudilab/internal/model"
@@ -44,7 +45,7 @@ func testUnitBody(score float64) map[string]any {
 	}
 }
 
-func (e *testEnv) createTestUnit(t *testing.T, token string, score float64) service.TestUnitDTO {
+func (e *testEnv) createTestUnit(t *testing.T, token string, score float64) (service.TestUnitDTO, apiResp) {
 	t.Helper()
 	rec, resp := e.do(t, http.MethodPost, "/api/admin/test-units", token, testUnitBody(score))
 	if rec.Code != http.StatusCreated || resp.Code != 0 {
@@ -52,7 +53,7 @@ func (e *testEnv) createTestUnit(t *testing.T, token string, score float64) serv
 	}
 	var dto service.TestUnitDTO
 	decodeData(t, resp, &dto)
-	return dto
+	return dto, resp
 }
 
 func TestTestUnitAdminFlow(t *testing.T) {
@@ -74,12 +75,15 @@ func TestTestUnitAdminFlow(t *testing.T) {
 		}
 	}
 
-	unit := e.createTestUnit(t, adminToken, 20)
+	unit, created := e.createTestUnit(t, adminToken, 20)
 	if unit.Version != 1 || unit.TotalScore != 30 {
 		t.Fatalf("创建结果不正确: version=%d total=%v", unit.Version, unit.TotalScore)
 	}
 	if len(unit.BoundExperimentIDs) != 0 {
 		t.Fatalf("新建规则不应绑定实验: %+v", unit.BoundExperimentIDs)
+	}
+	if !strings.Contains(string(created.Data), `"bound_experiment_ids":[]`) {
+		t.Fatalf("未绑定时应返回空数组而非 null: %s", string(created.Data))
 	}
 
 	// 校验失败返回 400 且不改动版本。

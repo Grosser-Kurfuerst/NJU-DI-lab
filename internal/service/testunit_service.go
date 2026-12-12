@@ -202,6 +202,9 @@ func (s *TestUnitService) boundExperimentIDs(ctx context.Context) (map[int64][]i
 }
 
 func toTestUnitDTO(unit *model.TestUnit, boundExperimentIDs []int64) TestUnitDTO {
+	if boundExperimentIDs == nil {
+		boundExperimentIDs = []int64{}
+	}
 	payload := payloadFromTestUnit(unit)
 	return TestUnitDTO{
 		ID: unit.ID, Version: unit.Version, Description: unit.Description,
