@@ -2,9 +2,9 @@
 
 | 文档属性 | 内容 |
 | --- | --- |
-| **文档版本** | v1.1（依据 Codex 评审修订） |
+| **文档版本** | v1.2（依据 M1/M2 代码对照审核与课程业务口径修订） |
 | **所属里程碑** | M3（合并实施系统设计中的阶段四 + 阶段五，按方案 B 推进） |
-| **设计依据** | [需求文档（v1.2）](../requirements.md) · [系统设计文档（v2.3）](../system-design.md) · [阶段一、二实现方案（v1.2）](phase-1-2.md) · [阶段三实现方案（v1.1）](phase-3.md) |
+| **设计依据** | [需求文档（v1.2）](../requirements.md) · [系统设计文档（v2.3）](../system-design.md) · [阶段一、二实现方案（v1.2）](phase-1-2.md) · [阶段三实现方案（v1.3）](phase-3.md) |
 | **适用范围** | 编码前可直接据以开发规则管理、ClickHouse 同步预检、双模提交与 DB 事实队列评测引擎、全宽 PDF 批阅、名册基准成绩导出与生产部署交付 |
 
 ---
@@ -37,9 +37,14 @@
 
 ```txt
 njudilab/
+├── cmd/server/main.go                       # 接线：注入真实 SubmissionChecker、并集 GroupProtector、WorkerPool 与优雅停机顺序
 ├── migrations/
 │   └── 0004_phase4_5_judge_and_review.sql   # test_units, test_unit_snapshots, submissions + 复合 FK + experiments FK
 ├── internal/
+│   ├── config/config.go                     # 新增 JUDGE_WORKERS（默认 6，校验 1~32）
+│   ├── pkg/
+│   │   ├── response/response.go             # 新增错误码 40005 / 40303 / 40909 / 40910 / 40911 / 42901
+│   │   └── filestore/filestore.go           # 新增 PublishSubmissionFile / CleanupSubmission / SweepOrphanTemp
 │   ├── model/judge.go                       # TestUnit, TestUnitSnapshot, Submission 实体（显式 TableName()）
 │   ├── judge/
 │   │   ├── types.go                         # CheckRule, Assertion, CheckResultItem, JudgeSummary DTO
@@ -50,17 +55,21 @@ njudilab/
 │   │   ├── strategy_ch_probe.go             # ClickHouseProbeStrategy（在线只读 SQL）
 │   │   ├── strategy_csv_sqlite.go           # OfflineCsvStrategy（每任务独立 sql.DB :memory: 流式参数化导入）
 │   │   ├── runner.go                        # JudgeRunner（区分停机取消与 15s 超时、独立写回与重试）
-│   │   └── worker_pool.go                   # 启动恢复 TESTING + SKIP LOCKED 循环领取 + 超时孤儿扫描
+│   │   └── worker_pool.go                   # 启动恢复 TESTING + SKIP LOCKED 循环领取 + 60s 孤儿重置（递增 run_seq）
 │   ├── service/
+│   │   ├── experiment_service.go            # Update 补齐锁序与规则兼容性复核；Get 附带脱敏 submission_spec
 │   │   ├── testunit_service.go              # TestUnit CRUD、同构校验、不可变快照落库与已绑实验复核
 │   │   ├── submission_service.go            # 双模提交、事务内复核归属/截止、统一 RecomputeFinalSubmissionTx
 │   │   ├── review_service.go                # 全量小组进度、set-final、带 run_seq+终态批阅、conflict_resolutions
 │   │   └── grade_export_service.go          # REPEATABLE READ 事务内 course_roster 左连接导出与双归属复核
 │   └── api/
+│       ├── router.go                        # 装配新增 15 个 M3 端点及对应 RBAC 中间件
 │       ├── judge_handler.go                 # 预检、双模提交、触发评测、查询结果与共享报告/源码下载
 │       ├── admin_testunit_handler.go        # /api/admin/test-units/* 与规则绑定
 │       └── admin_review_handler.go          # /api/admin/experiments/:id/{submissions,export-grades} 与批阅接口
 ├── web/src/
+│   ├── router/index.ts                      # 新增 /submissions、/admin/test-units、/admin/experiments/:id/submissions、/admin/submissions/:id/review
+│   ├── layouts/MainLayout.vue               # 新增学生「我的提交」与管理员「评测规则」导航；支持 meta.fullWidth 放开 1240px 限制
 │   ├── api/{submission.ts,review.ts}
 │   ├── composables/usePolling.ts            # TESTING 1s / QUEUED 3s 自动轮询，组件卸载自动清理
 │   ├── components/
@@ -69,13 +78,18 @@ njudilab/
 │   │   ├── JudgeResultModal.vue             # 客观总分、通过/失败统计、仅看失败项筛选与逐项诊断
 │   │   └── TestUnitEditor.vue               # JSON 规则编辑器与格式校验
 │   └── views/
+│       ├── MyEnv.vue                        # 托管 RUNNING 或静态模式下挂载 ChPingButton.vue
+│       ├── ExperimentList.vue               # 对 TA/ADMIN 增加「批阅与成绩」入口，直达 SubmissionProgress
+│       ├── ExperimentDetail.vue             # 学生侧挂「提交作业 / 查看本组提交」；TA/ADMIN 挂「批阅与成绩」入口
 │       ├── SubmissionList.vue               # 本组提交历史、正式版徽章、个人最终成绩展示、开始测试/重测
 │       └── admin/
+│           ├── ExperimentManage.vue         # 增加「绑定规则」与「批阅进度」操作入口
+│           ├── TestUnitManage.vue           # 评测规则管理页（承载 TestUnitEditor.vue）
 │           ├── SubmissionProgress.vue       # 全量小组进度总览（独立展示最新提交时间与正式版时间）+ 导出
 │           └── SubmissionReview.vue         # 全宽 PdfViewer(pdfUrl) + 顶部/底部常驻批阅栏（含冲突归属裁定弹窗）
 └── deploy/
-    ├── docker-compose.yml                   # 补齐生产 Nginx 配置、CREDENTIAL_ENC_KEY 与 JUDGE_WORKERS
-    └── scripts/backup_restore.sh            # 一致性时点 PostgreSQL pg_dump + /data/files 配套备份恢复脚本
+    ├── docker-compose.yml                   # 补充 JUDGE_WORKERS，将 postgres 端口收紧为 127.0.0.1:5432:5432
+    └── scripts/backup_restore.sh            # 对齐生产 /opt/njudilab/deploy 与 -p deploy 约定的 PG + /data/files 配套备份恢复脚本
 ```
 
 ---
@@ -184,7 +198,8 @@ CREATE INDEX idx_submissions_pending_queue
       "check_id": "wm_group_verify",
       "title": "Kafka 专属水印核验",
       "score": 10,
-      "min_match_ratio": 1.0
+      "min_match_ratio": 1.0,
+      "match_mode": "line"
     },
     "online_rules": [
       {
@@ -222,10 +237,18 @@ CREATE INDEX idx_submissions_pending_queue
   }
   ```
   - **关键口径**：在线 SQL 必须先按 `table` 聚合 `sum(rows)`（或单独先查 `system.tables` 判缺表、再查 `sum(rows) > 0` 判非空），绝不直接 `count() FROM system.parts`（单张 MergeTree 表可有多个活跃分片）；离线侧使用 `COUNT(DISTINCT table_name)` 对齐，确保同表多分片、空表、缺表、重复汇总行下两侧判定完全一致。
-- **发布与变更联动校验**：
-  - 同模式内 `check_id` 唯一；允许 `BOTH` 模式时，在线与离线的 `check_id` 集合与单题分值必须一一相等；离线槽位 `table_name`/`column.name` 匹配 `^[a-zA-Z_][a-zA-Z0-9_]{0,63}$`；
-  - 更新 `TestUnit`、更新实验的 `auto_max_score`/`eval_mode` 或重新绑定 `test_unit_id` 时，均在事务内复核所有已绑定实验的满分与模式兼容性（不兼容拒绝保存并指明冲突实验 ID）；每次更新递增 `version` 并写入不可变 `test_unit_snapshots`。
-- **学生可见的脱敏提交规格**：扩展 M1 的 `GET /api/experiments/:id`，当 `test_unit_id IS NOT NULL` 时自动附带 `submission_spec: { eval_mode, report_max_mb, code_max_mb, watermark_max_mb, offline_csv_total_max_mb, export_script_hint, offline_slots: [{ slot_key, filename, required, max_rows, columns }] }`，**绝不包含评分 SQL、预期答案或水印规则**。
+- **水印与断言精确语义**：
+  - **水印核验（`WatermarkStrategy`）**：默认 `match_mode = "line"`（按 `\r\n`/`\n` 切行、每行 `TrimSpace`、忽略空行后与 `expected_watermarks` 精确匹配，贴合课程消费者按行落盘规范），同时预留可选 `"contains"`（子串包含匹配）；采用**阈值达标制**计分——`命中 distinct 条数 / len(expected_watermarks) >= min_match_ratio` 得满分 `score`，否则 `0` 分，诊断仅输出命中条数与要求阈值（绝不泄露预期原文）；若 `len(expected_watermarks) == 0`，明确返回诊断“该小组尚未导入预期水印，请联系管理员”且得 `0` 分，禁止除零。
+  - **断言求值器（`AssertionEvaluator`）精确 JSON Schema**：
+    - `eq`：`{ op: "eq", column, expected, tolerance? }` — 取首行指定列；数值比较默认容差 `1e-6`，字符串精确匹配，SQL `NULL` 与非 `NULL` 恒不等；
+    - `range`：`{ op: "range", column, min?, max? }` — 闭区间 `[min, max]`（`min`/`max` 至少填其一），`NULL` 或无行判失败；
+    - `not_empty`：`{ op: "not_empty", min_rows? }` — 结果行数 `>= max(1, min_rows)`；
+    - `set_equals`：`{ op: "set_equals", columns: [...], expected_rows: [[...]], tolerance? }` — 按指定列做无序多重集比对，显式区分 `NULL` 与空串，数值带容差（默认 `1e-6`）。
+- **发布、变更联动校验与纯人工实验支持**：
+  - 同模式内 `check_id` 唯一；允许 `BOTH` 模式时，在线与离线的 `check_id` 集合与单题分值必须一一相等；离线槽位 `slot_key`/`table_name`/`column.name` 匹配 `^[a-zA-Z_][a-zA-Z0-9_]{0,63}$`；
+  - 更新 `TestUnit`、更新实验的 `auto_max_score`/`eval_mode`（改造 `ExperimentService.Update`）或重新绑定 `test_unit_id` 时，均在事务内严格遵循全局锁序（**先锁涉及的 `test_units` 按 `id ASC FOR UPDATE`，再锁涉及的 `experiments` 按 `id ASC FOR UPDATE`**）复核所有已绑定实验的满分与模式兼容性（不兼容拒绝保存并指明冲突实验 ID）；每次更新递增 `version` 并写入不可变 `test_unit_snapshots`。
+  - **纯人工批阅实验（`auto_max_score == 0` 且 `test_unit_id IS NULL`）**：明确允许不绑定 `TestUnit` 直接发布、提交与批阅；当 `auto_max_score > 0` 但尚未绑定 `test_unit_id` 时，允许管理员保存实验草稿，但禁止学生提交（返回 `400` 提示“该实验尚未配置自动评测规则，暂不可提交”）。
+- **学生可见的脱敏提交规格**：扩展 M1 的 `GET /api/experiments/:id`，当 `test_unit_id IS NOT NULL` 时自动附带 `submission_spec: { eval_mode, requires_watermark, report_max_mb, code_max_mb, watermark_max_mb, offline_csv_total_max_mb, export_script_hint, offline_slots: [{ slot_key, filename, required, max_rows, columns }] }`，**绝不包含评分 SQL、预期答案或水印规则**；当 `auto_max_score == 0 && test_unit_id == NULL` 时返回 `submission_spec: { pure_manual: true, report_max_mb, code_max_mb }`。
 
 ### 4.2 受控 ClickHouse HTTP 客户端与同步预检（`internal/judge/ch_http_client.go` & `ch_ping.go`）
 
@@ -235,7 +258,7 @@ CREATE INDEX idx_submissions_pending_queue
   - 请求方式固定为 **`POST`（SQL 置于请求体 `text/plain`）**，URL 查询参数通过 `url.Values` 严格编码：`default_format=JSONEachRow&readonly=1&max_execution_time=3&max_result_rows=1000` 及绑定参数 `param_db=<database>`；
   - 认证使用 `X-ClickHouse-User`、`X-ClickHouse-Key`、`X-ClickHouse-Database` 请求头；
   - 响应读取强制包裹 **`io.LimitReader(resp.Body, 4*1024*1024+1)`**（单条查询响应上限 `4MB`，防止恶意或失控单行撑爆内存）；非 HTTP `200` 截断前 512 字节错误文本上报，逐行解析 `JSONEachRow` 并校验扫描无截断错误；
-  - M3-1 须用课程实际 ClickHouse 只读用户 profile 实测确认 URL 中的 `readonly=1`/`max_execution_time`/`max_result_rows` 可被正常接受。
+  - **课程 ClickHouse 实况契约（已确认）**：学生容器安装 ClickHouse ≥ 22.x，开启 `/etc/clickhouse-server/config.xml` 中 `<listen_host>0.0.0.0</listen_host>`，保持默认端口 `8123`（HTTP）/ `9000`（TCP），账号使用 `default`（或 `<readonly>2</readonly>` 的专用只读账号）；若个别学生自建只读账号误配 `<readonly>1</readonly>` 导致 ClickHouse 返回 `Cannot modify ... setting in readonly mode`，预检在 `AUTH` 阶段透传该错误并附带明确排查提示（`若使用自建只读账号，请将 users.xml 中 readonly 设为 2 或改用 default 账号`）。
 - **同步预检（`POST /api/judge/ping-clickhouse`）**：
   - 同组 `3s` 内存冷却限流（超频返回 HTTP `429` + 业务码 `42901`）；
   - **整次请求共享 `ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)`**（涵盖端点解析、连接、认证、查表与读响应全链路），零 DB 写操作：
@@ -246,14 +269,19 @@ CREATE INDEX idx_submissions_pending_queue
 ### 4.3 双模提交、统一最高分选版与全局锁序（`internal/service/submission_service.go`）
 
 - **全局事务加锁顺序铁律（彻底消除死锁）**：
-  - 任何涉及多表行锁的写事务严格遵循：**`experiments` 行锁（如涉及删实验/提交） → 实验级批阅咨询锁（如涉及批阅/导出归属） → `lab_groups` 行锁（`FOR UPDATE`） → `submissions` 行锁（`FOR UPDATE`）**。
+  - 任何涉及多表行锁的写事务严格遵循：**`test_units`（`id ASC`）→ `experiments`（`id ASC`）→ 实验级批阅咨询锁 → `lab_groups`（`id ASC`）→ `submissions`（`id ASC`）**。
 - **提交写入流程（`POST /api/experiments/:id/submit`）**：
-  1. 解析 multipart 前先用 `http.MaxBytesReader` 限总大小（210MB），逐文件流式落 `.tmp/` 并分别校验单文件上限（PDF ≤ 50MB、源码 ≤ 100MB、水印 ≤ 2MB、离线 CSV 合计 ≤ 20MB）、必传槽位、禁止重复槽位及文件魔数；
+  1. **精确 multipart 契约与流式校验**：解析前先用 `http.MaxBytesReader` 限总大小（210MB，与 `deploy/nginx.conf` 的 `client_max_body_size 210m` 一致），逐文件流式落 `.tmp/` 并校验：
+     - 固定字段：`used_eval_mode`（`ONLINE` | `OFFLINE`）、`report`（PDF ≤ 50MB，`%PDF-` 魔数，必传）、`code`（源码包 ≤ 100MB，`.zip`/`.tar.gz`/`.tgz` 魔数，必传）；
+     - 水印字段：`watermark`（UTF-8 纯文本 ≤ 2MB，禁 NUL 字节；仅当已绑 `TestUnit` 存在且 `watermark_rule.score > 0` 时必传）；
+     - 在线模式字段：`ch_database`、`ch_username`、`ch_password`（非纯人工实验时 `ch_database`/`ch_username` 必填）；
+     - 离线模式字段：`csv_<slot_key>`（合计 ≤ 20MB，禁止同槽位重复传多个 file part；合法 UTF-8、自动剥离首行 UTF-8 BOM `\xEF\xBB\xBF`、禁 NUL 字节、校验表头覆盖槽位全部 `required` 列与不超过 `max_rows`）；
+     - 纯人工实验（`auto_max_score == 0 && test_unit_id == NULL`）：仅需 `report` + `code`，不强制校验 ClickHouse 端点/凭据、水印或离线 CSV（`used_eval_mode` 缺省记为 `OFFLINE`）。
   2. 进入写事务并按锁序**复核全部动态条件**（防上传期间跨截止时间、实验被删或提交人被调组）：
-     - `SELECT ... FROM experiments WHERE id = ? FOR UPDATE`：复核实验存在、`archived = false`、模式允许、`deadline == nil || now < deadline`（超期返回 `40303`）；
-     - 复核提交人当前仍属于目标 `lab_groups` 并锁 `lab_groups WHERE id = ? FOR UPDATE`；在线模式复核存在有效 ClickHouse 端点，离线模式允许无托管容器提交；
+     - `SELECT ... FROM experiments WHERE id = ? FOR UPDATE`：复核实验存在、`archived = false`、模式允许、`deadline == nil || now < deadline`（超期返回 `40303`）；若 `auto_max_score > 0 && test_unit_id == NULL` 返回 `400` 拒绝提交；
+     - 复核提交人当前仍属于目标 `lab_groups` 并锁 `lab_groups WHERE id = ? FOR UPDATE`；非纯人工在线模式复核存在有效 ClickHouse 端点，离线与纯人工模式允许无托管容器提交；
      - 插入 `submissions`（独立不可覆盖记录、`ch_auth_params_enc` 加密、`test_status = 'NOT_TESTED'`）；
-     - 原子移入 `${FILE_STORAGE_DIR}/submissions/{exp_id}/{group_id}/{sub_id}/`（**不可覆盖目录**，绝不复用实验附件替换语义；若写事务最终失败，立即删除本 `sub_id` 目录，启动时顺带清理 `.tmp/` 中超 1 小时的残留临时文件与无 DB 引用的孤立提交目录）；
+     - 调用 `filestore.PublishSubmissionFile` 原子移入 `${FILE_STORAGE_DIR}/submissions/{exp_id}/{group_id}/{sub_id}/`（**不可覆盖目录**，绝不复用实验附件替换语义；若写事务最终失败，立即调用 `CleanupSubmission` 删除本 `sub_id` 目录，启动时调用 `SweepOrphanTemp` 清理 `.tmp/` 中超 1 小时的残留临时文件与无 DB 引用的孤立提交目录）；
      - 调用 `LockGroupTx(tx, groupID)` 固化小组锁定；
      - 调用下方统一的 **`RecomputeFinalSubmissionTx(tx, expID, groupID)`** 维护 `is_final`。
 - **统一正式版选取函数（`RecomputeFinalSubmissionTx`，新提交与评测终态写回共用）**：
@@ -282,7 +310,8 @@ CREATE INDEX idx_submissions_pending_queue
 2. **单活启动恢复、循环领取与卡死兜底（`worker_pool.go`）**：
    - 启动接流量前：`UPDATE submissions SET test_status = 'QUEUED', queued_at = COALESCE(queued_at, NOW()) WHERE test_status = 'TESTING'` 并唤醒 Worker；
    - 默认 `JUDGE_WORKERS = 6`；Worker 被 `wakeCh` 或 5s 兜底定时器唤醒后，**每个独立短事务使用 `FOR UPDATE SKIP LOCKED` 领取一条 `QUEUED` 置 `TESTING`（写 `started_at = NOW()`）并立即提交事务再执行评测**，循环至库内无 `QUEUED`；
-   - 5s 定时器顺带巡检超时孤儿（`test_status = 'TESTING' AND started_at < NOW() - INTERVAL '60 seconds'`）重置为 `QUEUED` 重试（防运行期偶发 DB 写回失败导致记录永久卡死 `TESTING`）。
+   - 5s 定时器顺带巡检超时孤儿（`test_status = 'TESTING' AND started_at < NOW() - INTERVAL '60 seconds'`），**重置为 `QUEUED` 时必须同步递增 `run_seq = run_seq + 1` 并清空 `started_at = NULL`**（防运行期偶发卡死，且保证苏醒的僵尸 Worker 持旧 `run_seq` 写回时 `RowsAffected == 0` 绝不覆写新 Worker 结果）；
+   - **进程优雅停机顺序（`cmd/server/main.go`）**：收到 `SIGINT`/`SIGTERM` 后严格按 **① 取消 `workerShutdownCtx`（使在途 Worker 识别停机并退出、保留 `TESTING` 不写超时终态）→ ② `srv.Shutdown(10s)` 停接新流量 → ③ `workerPool.Wait()` 等待全部 Worker 协程退出 → ④ `prober.Stop()` → ⑤ `sqlDB.Close()`** 执行，杜绝关库与终态写回竞态。
 3. **函数组合执行器、SQLite 隔离与双上下文分离（`runner.go`）**：
    - **区分停机取消与 15s 超时**：`shutdownCtx`（进程优雅退出取消）与 `taskCtx, cancel := context.WithTimeout(shutdownCtx, 15*time.Second)` 分离；
      - 若执行中断原因是 `shutdownCtx.Err() != nil`（服务正在重启）：直接退出 Worker **不写终态**，保留 `TESTING` 交由下次启动自动恢复（绝不冤枉记学生超时失败）；
@@ -290,7 +319,7 @@ CREATE INDEX idx_submissions_pending_queue
    - **按模式编排策略**：
      - `WatermarkStrategy`：读取入队固化的 `submission.watermark_snapshot` 与 `watermark.txt` 比对，诊断仅返回命中条数/状态，严禁泄露预期原文；
      - `ClickHouseProbeStrategy`（在线）：每条 SQL 在 `sqlCtx := context.WithTimeout(taskCtx, 3*time.Second)` 下执行；单条超时/报错记该项 `FAIL`（0 分）并继续；
-     - `OfflineCsvStrategy`（离线）：每次任务独立 `db, err := sql.Open("sqlite", ":memory:")`，立即 `db.SetMaxOpenConns(1)` + `defer db.Close()`；流式 CSV 导入在独立事务中用 `ExecContext(taskCtx, ...)` 参数化插入并**先 `tx.Commit()` 释放单连接**，再逐条在 `sqlCtx := context.WithTimeout(taskCtx, 3*time.Second)` 下 `QueryContext` 查询并**确保每条 `rows.Close()` 立即释放连接**，导入与查询全程响应 `taskCtx` 取消。
+     - `OfflineCsvStrategy`（离线）：每次任务独立 `db, err := sql.Open("sqlite", ":memory:")`，立即 `db.SetMaxOpenConns(1)` + `defer db.Close()`；流式 CSV 导入自动剥离 UTF-8 BOM、校验 `max_rows` 与列类型（空串对数值列转 `NULL`、非法数值报具体行列诊断），在独立事务中用 `ExecContext(taskCtx, ...)` 参数化插入并**先 `tx.Commit()` 释放单连接**，再逐条在 `sqlCtx := context.WithTimeout(taskCtx, 3*time.Second)` 下 `QueryContext` 查询（同样施加 `max_result_rows = 1000` 扫描上限）并**确保每条 `rows.Close()` 立即释放连接**，导入与查询全程响应 `taskCtx` 取消。
    - **按全局锁序写回终态（带重试）**：
      - 使用独立未取消的 `writeCtx, wCancel := context.WithTimeout(context.Background(), 3*time.Second)`（瞬态失败最多退避重试 2 次），开启事务并**严格先锁 `lab_groups` 行（`FOR UPDATE`）、再按 `WHERE id=$1 AND run_seq=$2 AND test_status='TESTING'` 更新 `submissions`（校验 `RowsAffected == 1`）**，同事务调用 `RecomputeFinalSubmissionTx(tx, expID, groupID)` 更新最高分正式版。
 
@@ -303,7 +332,9 @@ CREATE INDEX idx_submissions_pending_queue
 3. **保存评分（`POST /api/admin/submissions/:id/review`）**：
    - 请求体：`{ expected_run_seq, manual_score, bonus_score, review_comment, member_adjustments?, conflict_resolutions?: [{ student_id, owner_group_id }] }`；
    - 事务内按全局锁序获取：① 实验级批阅咨询锁 `pg_advisory_xact_lock(hashtext(fmt.Sprintf("exp_review_%d", expID)))`；② 目标 `lab_groups` 行锁；③ 目标 `submissions` 行锁；
-   - **序号与可批终态双重校验**：校验 `sub.RunSeq == req.ExpectedRunSeq` **且 `sub.TestStatus IN ('PASSED', 'PARTIAL_PASSED', 'FAILED')`**（正常已测 0 分可批；`NOT_TESTED`/`QUEUED`/`TESTING`/`SYSTEM_ERROR` 默认返回 `40910` 拒绝把未测或系统故障固化为 0 分）；
+   - **序号、可批终态与分值范围校验**：
+     - 校验 `manual_score ∈ [0, experiment.manual_max_score]`、`bonus_score ∈ [0, 9999.99]`、`weight ∈ [0, 2]`、`offset ∈ [-100, 100]`，且 `member_adjustments` 中每个 `user_id` 必须属于当前小组成员（否则 `400`）；
+     - 纯人工实验（`experiment.auto_max_score == 0 && experiment.test_unit_id == NULL`）允许在 `sub.TestStatus == 'NOT_TESTED'` 时直接批阅（固化 `graded_auto_score = 0`）；其余实验严格校验 `sub.RunSeq == req.ExpectedRunSeq` **且 `sub.TestStatus IN ('PASSED', 'PARTIAL_PASSED', 'FAILED')`**（正常已测 0 分可批；`NOT_TESTED`/`QUEUED`/`TESTING`/`SYSTEM_ERROR` 返回 `40910` 拒绝把未测或系统故障固化为 0 分）；
    - **正式快照归属冲突检查与显式裁定**：
      - 仅扫描同实验其他**当前正式已批阅提交**（`is_final = true AND reviewed_at IS NOT NULL AND group_id <> sub.GroupID`）的 `member_snapshot`（历史非 `is_final` 快照不干扰当前归属）；
      - 若某当前组成员 `student_id` 已在另一正式已批组中出现，且未在 `req.ConflictResolutions` 中给出明确 `{ student_id, owner_group_id }` 决议：返回 `409`（`40911`）及 `details.conflicts: [{ student_id, real_name, previous_group_no, previous_group_id, previous_submission_id }]`；
@@ -313,9 +344,11 @@ CREATE INDEX idx_submissions_pending_queue
    - 在 `REPEATABLE READ` 只读事务内一次性读取 `course_roster`、`users`、`lab_group_members`、`lab_groups` 及该实验全部 `is_final = true` 的提交；
    - 先对所有 `is_final = true AND reviewed_at IS NOT NULL` 的 `member_snapshot` 做一次 `(experiment_id, student_id)` 唯一性复核（发现双归属立即中断导出并返回 `40911` 列出具体学生与小组）；
    - 按 `course_roster` 每人匹配状态与分值：
-     1. 命中正式已批阅快照 → 状态 `已批阅`，统一读 `graded_auto_score` 与快照中的 `weight`/`offset`，按 `group_total = min(graded_auto_score + manual_score + bonus_score, score_cap)` 折算 `round(group_total * weight + offset, 2)`；
+     1. 命中正式已批阅快照 → 状态 `已批阅`，统一读 `graded_auto_score` 与快照中的 `weight`/`offset`：`raw_total = graded_auto_score + manual_score + bonus_score`，当 `score_cap != NULL` 时 `group_total = min(raw_total, score_cap)`（否则 `group_total = raw_total`），个人最终分 `max(0, round(group_total * weight + offset, 2))`；
      2. 否则按用户注册/组/正式提交状态精确区分：`未注册` / `未入组` / `未提交` / `未测试`（含 `NOT_TESTED`/`QUEUED`/`TESTING`）/ `系统异常`（`SYSTEM_ERROR`）/ `未批阅`（已完成自动评测但 `reviewed_at IS NULL`，输出实时 `auto_score`、最终成绩列留空）；
-   - 学生端个人/本组提交详情与导出使用同一套折算函数，保证 CSV、XLSX 与学生端页面对同一学号给出的归属和最终成绩 100% 一致。
+   - **三方一致性与导出格式细节**：
+     - `GET /api/submissions/group` 计算当前登录学生本实验的个人最终成绩时，复用同一归属查找与折算函数（优先匹配该实验所有 `is_final = true AND reviewed_at IS NOT NULL` 提交的 `member_snapshot` 中归属该学号的记录），确保即使发生“批后调组 + 裁定保留原组”，CSV、XLSX 与学生端页面对同一学号的归属和最终成绩仍 100% 一致；
+     - `format=csv` 响应头设为 `text/csv; charset=utf-8` 并在文件头写入 UTF-8 BOM（`\xEF\xBB\xBF`）防止 Windows Excel 中文乱码；`csv`/`xlsx` 均复用 `filestore.ContentDisposition`。
 
 ---
 
@@ -341,12 +374,17 @@ CREATE INDEX idx_submissions_pending_queue
 
 ---
 
-## 六、前端核心页面与交互要点
+## 六、前端核心页面、路由接线与交互要点
 
-1. **`ChPingButton.vue`（双入口共享组件）**：同时挂载在 `MyEnv.vue`（不含 `experiment_id`）与 `SubmitDialog.vue` 在线 Tab（传入 `experiment_id`），共享同一凭据输入表单与 `{ ok, stage, version, matched_count, missing_tables, hint }` 诊断展示，内置 3s 冷却倒计时。
-2. **`SubmitDialog.vue`**：直接消费 `GET /api/experiments/:id` 返回的 `submission_spec` 动态渲染离线 CSV 槽位、单文件/总大小上限校验、标准一键导表命令及上传进度条。
-3. **`SubmissionList.vue` & `JudgeResultModal.vue`**：`usePolling.ts`（`TESTING` 1s / `QUEUED` 3s，组件卸载清理）；列表高亮正式计分版并明确展示当前学生个人最终成绩（若批阅后后台曾重测，分开标注“批阅固化客观分”与“最新重测分”）。
-4. **`admin/SubmissionReview.vue`（非分屏全宽阅读）**：
+1. **路由、权限与导航入口（`web/src/router/index.ts` & `MainLayout.vue`）**：
+   - `/submissions`（`STUDENT`）→ `SubmissionList.vue`：顶栏学生导航新增「我的提交」；`ExperimentDetail.vue` 顶部增加「提交作业」（打开 `SubmitDialog.vue`）与「查看本组提交」（跳 `/submissions?experiment_id=...`）；
+   - `/admin/test-units`（`ADMIN`）→ `TestUnitManage.vue`（承载 `TestUnitEditor.vue`）：顶栏管理员导航新增「评测规则」；`ExperimentManage.vue` 列表操作区增加「绑定规则」与「批阅进度」入口；
+   - `/admin/experiments/:id/submissions`（`TA`/`ADMIN`）→ `SubmissionProgress.vue`：**在 `ExperimentList.vue` 与 `ExperimentDetail.vue` 中对 `isStaff` 显示「批阅与成绩」按钮**，确保看不到 `/admin/experiments` 的 `TA` 助教有直接的批阅入口；
+   - `/admin/submissions/:id/review`（`TA`/`ADMIN`，`meta: { roles: ['TA', 'ADMIN'], fullWidth: true }`）→ `SubmissionReview.vue`：`MainLayout.vue` 检测到 `route.meta.fullWidth` 时放开 `.main-inner` 的 `1240px` 宽度上限，保障全宽 PDF 阅卷体验。
+2. **`ChPingButton.vue`（双入口共享组件）**：同时挂载在 `MyEnv.vue`（托管 `RUNNING` 或静态模式下可见，不含 `experiment_id`）与 `SubmitDialog.vue` 在线 Tab（传入 `experiment_id`），共享同一凭据输入表单与 `{ ok, stage, version, matched_count, missing_tables, hint }` 诊断展示，内置 3s 冷却倒计时。
+3. **`SubmitDialog.vue`**：直接消费 `GET /api/experiments/:id` 返回的 `submission_spec` 动态渲染在线/离线表单、离线 CSV 槽位、单文件/总大小上限校验、标准一键导表命令及上传进度条；当 `submission_spec.pure_manual === true` 时仅展示报告与源码上传区。
+4. **`SubmissionList.vue` & `JudgeResultModal.vue`**：`usePolling.ts`（`TESTING` 1s / `QUEUED` 3s，组件卸载清理）；列表高亮正式计分版并明确展示当前学生个人最终成绩（若批阅后后台曾重测，分开标注“批阅固化客观分”与“最新重测分”）。
+5. **`admin/SubmissionReview.vue`（非分屏全宽阅读）**：
    - 主区域 100% 宽度复用 M1 的 `PdfViewer.vue`（传入 `pdfUrl="/api/submissions/${id}/report"`）；
    - 顶部常驻工具栏（组号、版本切换器 +“设为正式版”、下载源码包按钮、展开固化/实时客观明细抽屉）；
    - 底部常驻打分栏（展示当前成员与权重、自动分只读、主观分/加分/评语、可折叠个人系数微调、保存评分按钮）；遇 `40910` 提示刷新核对新分，遇 `40911` 弹窗逐人勾选“移交本组”或“保留原组”后附 `conflict_resolutions` 重新提交。
@@ -368,13 +406,13 @@ CREATE INDEX idx_submissions_pending_queue
   - 用课程真实 ClickHouse 只读账号实测 URL 限额参数与三阶段预检（连通失败、认证失败、表名缺失、控制台无 `experiment_id` 成功、3s 总预算与 `42901` 限流），零提交记录；
   - 用“同表多分片、空表、缺表、重复汇总行”样例逐项核对在线与离线规则得分完全一致。
 - **子步 M3-2（双模提交、DB 事实队列与三类策略）**：
-  - 无容器小组完成离线提交并锁组；两组连续上传同名表不同数据的离线 CSV 互不串数据；
-  - 覆盖边界场景：有效 0 分优于未测、全未测选最新、规则更新后旧入队任务恢复仍用旧快照、`SYSTEM_ERROR` 与有效 0 分区分、重测中并发写回与人工切版无死锁/无旧 `run_seq` 覆盖、正常停机不误标超时、15s 耗尽后独立上下文成功落库不卡 `TESTING`、学生超期提交/首次测/重测均返 `40303`、非本组触发 `POST /api/judge/run` 返 `40301`；
+  - 无容器小组完成离线提交并锁组；纯人工实验（`auto_max_score = 0`）无 `TestUnit` 直接完成提交；两组连续上传同名表不同数据（含带 UTF-8 BOM 的 Excel CSV）互不串数据；
+  - 覆盖边界场景：有效 0 分优于未测、全未测选最新、规则更新后旧入队任务恢复仍用旧快照、`SYSTEM_ERROR` 与有效 0 分区分、60s 孤儿重置递增 `run_seq` 后旧僵尸 Worker 写回被安全忽略、重测中并发写回与人工切版无死锁/无旧 `run_seq` 覆盖、正常停机按顺序退出 Worker 且不误标超时、15s 耗尽后独立上下文成功落库不卡 `TESTING`、学生超期提交/首次测/重测均返 `40303`、非本组触发 `POST /api/judge/run` 返 `40301`；
   - **压测验收**：在线、离线分别以 **10 组并发**同时触发典型作业三规则（1 水印 + 10 SQL、CSV ≤ 20MB），分别记录排队、纯执行、终态写回三段耗时，验证纯执行 ≤ 5s、P95 端到端 ≤ 15s。
 - **子步 M3-3（全宽 PDF 批阅、冲突裁定与名册导出）**：
-  - 全宽 PDF 翻页与源码下载流畅，非本组学生访问 `/api/submissions/:id/{report,code}` 返回 `40301`；
-  - 验证同组先后批两版切正式版、同生跨两组分别选择“保留原组”与“移交本组”、并发重测触发 `40910`；
-  - 用涵盖“未注册、未入组、零提交、未测试、系统异常、未批阅、已批零分、多版本最高分、批后调组裁定、个人系数微调”的测试名册核对 CSV、XLSX 与学生端页面，三方对同一学号的归属与最终成绩 100% 一致。
+  - `TA` 角色从实验大厅进入批阅进度页与全宽 PDF 批阅页流畅，非本组学生访问 `/api/submissions/:id/{report,code}` 返回 `40301`；
+  - 验证同组先后批两版切正式版、纯人工实验 `NOT_TESTED` 直接批阅、`score_cap == NULL` 与非空封顶公式、同生跨两组分别选择“保留原组”与“移交本组”、并发重测触发 `40910`；
+  - 用涵盖“未注册、未入组、零提交、未测试、系统异常、未批阅、已批零分、多版本最高分、批后调组裁定、个人系数微调”的测试名册核对 CSV（含 UTF-8 BOM）、XLSX 与学生端页面，三方对同一学号的归属与最终成绩 100% 一致。
 - **子步 M3-4（全栈生产交付与一致性灾备验证）**：
-  - 空环境一键拉起中心 `deploy/docker-compose.yml` 配合宿主机清单端到端走通 `UC-01 ~ UC-06`；
-  - 在明确一致性时点执行 `backup_restore.sh` 备份 PostgreSQL + `/data/files`（及独立保存的 `CREDENTIAL_ENC_KEY`），在干净空环境完整恢复后验证既有提交 PDF/源码、成绩快照可读，且独立密钥可正确解密既有 SSH 与 ClickHouse 凭据。
+  - 空环境一键拉起中心 `deploy/docker-compose.yml`（`postgres` 仅绑定 `127.0.0.1:5432`）配合宿主机清单端到端走通 `UC-01 ~ UC-06`；
+  - 在明确一致性时点执行 `backup_restore.sh`（对齐 `/opt/njudilab/deploy` 与 `-p deploy`）备份 PostgreSQL + `/data/files`（及独立保存的 `CREDENTIAL_ENC_KEY`），在干净空环境完整恢复后验证既有提交 PDF/源码、成绩快照可读，且独立密钥可正确解密既有 SSH 与 ClickHouse 凭据。
