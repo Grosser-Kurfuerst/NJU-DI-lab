@@ -189,18 +189,31 @@ func TestTestUnitUpdateRejectedWhenBoundExperimentIncompatible(t *testing.T) {
 	e := newTestUnitEnv(t)
 	unit := e.createUnit(t, rulePayload(20), "典型作业")
 	exp := e.createExperiment(t, model.EvalModeBoth, 30)
-	if err := e.units.BindExperiment(e.ctx, exp.ID, &unit.ID); err != nil {
-		t.Fatalf("绑定规则失败: %v", err)
+	offlineExp := e.createExperiment(t, model.EvalModeOffline, 30)
+	for _, id := range []int64{exp.ID, offlineExp.ID} {
+		if err := e.units.BindExperiment(e.ctx, id, &unit.ID); err != nil {
+			t.Fatalf("绑定规则失败: %v", err)
+		}
 	}
-
-	_, err := e.units.Update(e.ctx, unit.ID, TestUnitInput{Payload: rulePayload(40)})
+	// 满分不一致时两个实验都冲突，冲突明细应逐一列出。
+	_, err := e.units.Update(e.ctx, unit.ID, TestUnitInput{Payload: rulePayload(30)})
 	appErr := asAppError(t, err, response.CodeBadRequest)
 	ids := conflictExperimentIDs(t, appErr)
-	if len(ids) != 1 || ids[0] != exp.ID {
-		t.Fatalf("应指明冲突实验 %d，实际 %+v", exp.ID, ids)
+	if len(ids) != 2 || ids[0] != exp.ID || ids[1] != offlineExp.ID {
+		t.Fatalf("冲突明细应列出两个实验 [%d %d]，实际 %+v", exp.ID, offlineExp.ID, ids)
 	}
-	if !strings.Contains(appErr.Message, "不一致") {
-		t.Fatalf("错误信息应说明满分不一致，实际 %q", appErr.Message)
+
+	// 仅双模实验冲突时，兼容的离线实验不得出现在冲突明细中。
+	offlineOnlyRules := rulePayload(20)
+	offlineOnlyRules.OnlineRules = nil
+	_, err = e.units.Update(e.ctx, unit.ID, TestUnitInput{Payload: offlineOnlyRules})
+	appErr = asAppError(t, err, response.CodeBadRequest)
+	ids = conflictExperimentIDs(t, appErr)
+	if len(ids) != 1 || ids[0] != exp.ID {
+		t.Fatalf("应只指明冲突的双模实验 %d，实际 %+v", exp.ID, ids)
+	}
+	if !strings.Contains(appErr.Message, "双模") {
+		t.Fatalf("应提示双模规则缺少离线检查项，实际 %q", appErr.Message)
 	}
 
 	var unitRow model.TestUnit

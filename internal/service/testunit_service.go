@@ -115,14 +115,16 @@ func (s *TestUnitService) Update(ctx context.Context, id int64, in TestUnitInput
 		if err != nil {
 			return err
 		}
+		conflictIDs := make([]int64, 0, len(bound))
 		conflicts := make([]string, 0, len(bound))
 		for i := range bound {
 			if issue := compatibilityIssue(&payload, bound[i].ID, bound[i].EvalMode, bound[i].AutoMaxScore); issue != "" {
+				conflictIDs = append(conflictIDs, bound[i].ID)
 				conflicts = append(conflicts, issue)
 			}
 		}
 		if len(conflicts) > 0 {
-			return incompatibleTestUnitError(bound, conflicts)
+			return incompatibleTestUnitError(conflictIDs, conflicts)
 		}
 		if err := updateTestUnitTx(tx, id, description, payload); err != nil {
 			return err
@@ -317,11 +319,7 @@ func compatibilityIssue(payload *judge.TestUnitPayload, experimentID int64, eval
 	return ""
 }
 
-func incompatibleTestUnitError(experiments []model.Experiment, issues []string) *response.AppError {
-	ids := make([]int64, 0, len(experiments))
-	for i := range experiments {
-		ids = append(ids, experiments[i].ID)
-	}
+func incompatibleTestUnitError(conflictIDs []int64, issues []string) *response.AppError {
 	return response.BadRequest("规则与已绑定实验不兼容：" + strings.Join(issues, "；")).
-		WithDetails(map[string]any{"conflicting_experiment_ids": ids, "issues": issues})
+		WithDetails(map[string]any{"conflicting_experiment_ids": conflictIDs, "issues": issues})
 }

@@ -126,6 +126,7 @@ func TestAssertionValidate(t *testing.T) {
 		{"set_equals 缺期望行", Assertion{Op: OpSetEquals, Columns: []string{"v"}}, "expected_rows"},
 		{"set_equals 行宽不一致", Assertion{Op: OpSetEquals, Columns: []string{"a", "b"}, ExpectedRows: [][]any{{1}}}, "不一致"},
 		{"set_equals 单元格类型非法", Assertion{Op: OpSetEquals, Columns: []string{"a"}, ExpectedRows: [][]any{{true}}}, "字符串或数值"},
+		{"负容差", Assertion{Op: OpEq, Column: "v", Expected: float64(1), Tolerance: floatPtr(-1)}, "负数"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,6 +145,7 @@ func TestAssertionValidate(t *testing.T) {
 		{Op: OpRange, Column: "v", Min: floatPtr(1)},
 		{Op: OpNotEmpty},
 		{Op: OpSetEquals, Columns: []string{"a", "b"}, ExpectedRows: [][]any{{"x", float64(1)}}},
+		{Op: OpSetEquals, Columns: []string{"a"}, ExpectedRows: [][]any{{nil}}},
 	}
 	for _, a := range ok {
 		if err := a.Validate(); err != nil {

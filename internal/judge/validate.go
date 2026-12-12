@@ -140,6 +140,9 @@ func (r *CheckRule) validate(mode string) error {
 
 // Validate 校验断言结构完整性。
 func (a *Assertion) Validate() error {
+	if err := a.validateTolerance(); err != nil {
+		return err
+	}
 	switch a.Op {
 	case OpEq:
 		if a.Column == "" {
@@ -182,6 +185,9 @@ func (a *Assertion) Validate() error {
 				return fmt.Errorf("set_equals 断言期望行列数 %d 与 columns 数量 %d 不一致", len(row), len(a.Columns))
 			}
 			for _, cell := range row {
+				if cell == nil {
+					continue // NULL 单元格按“只匹配实际 NULL”参与多重集比对
+				}
 				if err := validateExpectedValue(cell); err != nil {
 					return err
 				}
@@ -193,6 +199,14 @@ func (a *Assertion) Validate() error {
 	default:
 		return fmt.Errorf("不支持的断言操作 %q", a.Op)
 	}
+}
+
+// Validate 同时约束容差必须为非负，避免负容差让数值断言恒判失败。
+func (a *Assertion) validateTolerance() error {
+	if a.Tolerance != nil && *a.Tolerance < 0 {
+		return fmt.Errorf("断言容差不能为负数")
+	}
+	return nil
 }
 
 func validateExpectedValue(v any) error {
