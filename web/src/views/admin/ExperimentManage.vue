@@ -11,9 +11,10 @@ import {
   type ExperimentInput,
 } from '@/api/admin'
 import { getExperiment, listExperiments } from '@/api/experiment'
+import { bindExperimentTestUnit, listTestUnits } from '@/api/testunit'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
-import type { ExperimentSummary } from '@/api/types'
+import type { ExperimentSummary, TestUnit } from '@/api/types'
 
 const items = ref<ExperimentSummary[]>([])
 const loading = ref(false)
@@ -44,6 +45,66 @@ const uploadPercent = ref(0)
 const uploading = ref(false)
 const removingFile = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
+
+const ruleVisible = ref(false)
+const ruleTarget = ref<ExperimentSummary | null>(null)
+const ruleUnits = ref<TestUnit[]>([])
+const ruleLoading = ref(false)
+const ruleSaving = ref(false)
+const selectedUnitId = ref<number | null>(null)
+
+const selectedUnit = computed(() => ruleUnits.value.find((unit) => unit.id === selectedUnitId.value) || null)
+
+// 规则总分与评测模式必须与实验一致才能绑定，界面提前给出可绑定提示。
+function ruleCompatible(unit: TestUnit): boolean {
+  const target = ruleTarget.value
+  if (!target) return false
+  if (Math.abs(unit.total_score - target.auto_max_score) > 1e-6) return false
+  const hasOnline = (unit.payload.online_rules?.length || 0) > 0
+  const hasOffline = (unit.payload.offline_slots_and_rules?.rules?.length || 0) > 0
+  if (target.eval_mode === 'ONLINE') return hasOnline
+  if (target.eval_mode === 'OFFLINE') return hasOffline
+  return hasOnline && hasOffline
+}
+
+function compatibleHint(unit: TestUnit): string {
+  const target = ruleTarget.value
+  if (!target) return ''
+  if (Math.abs(unit.total_score - target.auto_max_score) > 1e-6) {
+    return `规则总分 ${unit.total_score} 与实验满分 ${target.auto_max_score} 不一致，需先调整（可先解绑后修改规则）`
+  }
+  if (!ruleCompatible(unit)) return `规则未覆盖实验的 ${target.eval_mode} 评测模式`
+  return '满分与评测模式均匹配，可直接绑定'
+}
+
+async function openRule(item: ExperimentSummary) {
+  ruleTarget.value = item
+  selectedUnitId.value = item.test_unit_id
+  ruleVisible.value = true
+  ruleLoading.value = true
+  try {
+    ruleUnits.value = await listTestUnits()
+  } catch (error) {
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+  } finally {
+    ruleLoading.value = false
+  }
+}
+
+async function saveRule() {
+  if (!ruleTarget.value || ruleSaving.value) return
+  ruleSaving.value = true
+  try {
+    await bindExperimentTestUnit(ruleTarget.value.id, selectedUnitId.value)
+    ElMessage.success(selectedUnitId.value === null ? '已解绑评测规则' : '已绑定评测规则')
+    ruleVisible.value = false
+    await load()
+  } catch (error) {
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+  } finally {
+    ruleSaving.value = false
+  }
+}
 
 const currentUploadFilename = computed(() => {
   if (!uploadTarget.value) return ''
@@ -283,6 +344,14 @@ onMounted(load)
             <span class="tabular">{{ row.deadline ? new Date(row.deadline).toLocaleString('zh-CN', { hour12: false }) : '未设置' }}</span>
           </template>
         </el-table-column>
+        <el-table-column label="评测规则" width="150">
+          <template #default="{ row }">
+            <el-tag v-if="row.test_unit_id" size="small" effect="light" type="info">
+              规则 #{{ row.test_unit_id }}
+            </el-tag>
+            <span v-else class="muted">未绑定</span>
+          </template>
+        </el-table-column>
         <el-table-column label="状态" width="90">
           <template #default="{ row }">
             <el-tag :type="row.archived ? 'info' : 'success'" effect="light" size="small">
@@ -290,9 +359,10 @@ onMounted(load)
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="320" align="right">
+        <el-table-column label="操作" width="400" align="right">
           <template #default="{ row }">
             <el-button size="small" plain @click="openEdit(row)">编辑</el-button>
+            <el-button size="small" plain @click="openRule(row)">绑定规则</el-button>
             <el-button size="small" plain @click="openUpload(row, 'pdf')">PDF</el-button>
             <el-button size="small" plain @click="openUpload(row, 'attachment')">附件</el-button>
             <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
@@ -377,6 +447,32 @@ onMounted(load)
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="saving" @click="save">保存实验</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="ruleVisible" title="绑定评测规则" width="640px">
+      <p class="dialog-hint">
+        目标实验：<strong>{{ ruleTarget?.title }}</strong>（{{ ruleTarget?.eval_mode }}，自动评测满分
+        {{ ruleTarget?.auto_max_score }}）
+      </p>
+      <el-select v-model="selectedUnitId" clearable filterable placeholder="未绑定（纯人工或暂不评测）" style="width: 100%">
+        <el-option v-for="unit in ruleUnits" :key="unit.id" :value="unit.id" :label="`#${unit.id} · ${unit.description || '未命名规则'} · v${unit.version} · 总分 ${unit.total_score}`">
+          <div class="rule-option">
+            <span class="rule-option-title">#{{ unit.id }} · {{ unit.description || '未命名规则' }}</span>
+            <span class="rule-option-meta">
+              v{{ unit.version }} · 总分 {{ unit.total_score }} ·
+              {{ ruleCompatible(unit) ? '可绑定' : '不兼容' }}
+            </span>
+          </div>
+        </el-option>
+      </el-select>
+      <div v-if="selectedUnit" class="rule-hint" :class="{ warn: !ruleCompatible(selectedUnit) }">
+        {{ compatibleHint(selectedUnit) }}
+      </div>
+      <p v-else class="rule-hint">清空选择即解除绑定，可用于纯人工批阅实验或暂不开放提交。</p>
+      <template #footer>
+        <el-button @click="ruleVisible = false">取消</el-button>
+        <el-button type="primary" :loading="ruleSaving" @click="saveRule">保存绑定</el-button>
       </template>
     </el-dialog>
 
@@ -508,6 +604,36 @@ onMounted(load)
   max-height: 400px;
   overflow-y: auto;
   background: #ffffff;
+}
+
+.rule-option {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.4;
+}
+
+.rule-option-title {
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.rule-option-meta {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.rule-hint {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.rule-hint.warn {
+  background: #fffbeb;
+  color: #b45309;
 }
 
 .dialog-hint {

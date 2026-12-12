@@ -68,6 +68,7 @@ export interface ExperimentSummary {
   manual_max_score: number
   score_cap: number | null
   deadline: string | null
+  test_unit_id: number | null
   archived: boolean
   has_pdf: boolean
   pdf_filename: string
@@ -212,4 +213,72 @@ export interface StaticEnvPayload {
   ch_tcp_port: number
   port_range_hint: string
   note: string
+}
+
+export type AssertionOp = 'eq' | 'range' | 'not_empty' | 'set_equals'
+
+export interface JudgeAssertion {
+  op: AssertionOp
+  column?: string
+  columns?: string[]
+  expected?: string | number
+  tolerance?: number
+  min?: number
+  max?: number
+  min_rows?: number
+  expected_rows?: (string | number | null)[][]
+}
+
+export interface CheckRule {
+  check_id: string
+  title: string
+  score: number
+  sql: string
+  assertion: JudgeAssertion
+}
+
+export interface WatermarkRule {
+  check_id: string
+  title: string
+  score: number
+  min_match_ratio?: number
+  match_mode?: 'line' | 'contains'
+}
+
+export interface OfflineColumn {
+  name: string
+  type: 'TEXT' | 'INTEGER' | 'REAL'
+  required: boolean
+}
+
+export interface OfflineSlot {
+  slot_key: string
+  filename: string
+  table_name: string
+  required: boolean
+  max_rows: number
+  columns: OfflineColumn[]
+}
+
+export interface TestUnitPayload {
+  version?: number
+  expected_tables: string[]
+  watermark_rule: WatermarkRule
+  online_rules: CheckRule[]
+  offline_slots_and_rules: {
+    slots: OfflineSlot[]
+    rules: CheckRule[]
+  }
+  export_script_hint: string
+}
+
+export interface TestUnit {
+  id: number
+  version: number
+  description: string
+  payload: TestUnitPayload
+  total_score: number
+  bound_experiment_ids: number[]
+  created_at: string
+  updated_at: string
 }

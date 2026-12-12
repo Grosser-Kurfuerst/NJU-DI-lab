@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowDown, Collection, Cpu, Management, Monitor, Notebook, Setting, SwitchButton, User, UserFilled } from '@element-plus/icons-vue'
+import { ArrowDown, Collection, Cpu, DocumentChecked, Management, Monitor, Notebook, Setting, SwitchButton, User, UserFilled } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { useGroupStore } from '@/stores/group'
 import UserProfileDrawer from '@/components/UserProfileDrawer.vue'
@@ -34,6 +34,7 @@ const navItems = computed<NavItem[]>(() => {
     items.push({ path: '/admin/hosts', label: '宿主机管理', icon: Cpu, section: 'admin' })
     items.push({ path: '/admin/users', label: '用户与名册', icon: Management, section: 'admin' })
     items.push({ path: '/admin/experiments', label: '实验管理', icon: Setting, section: 'admin' })
+    items.push({ path: '/admin/test-units', label: '评测规则', icon: DocumentChecked, section: 'admin' })
   }
   return items
 })

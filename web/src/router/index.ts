@@ -38,6 +38,11 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/admin/ExperimentManage.vue'),
         meta: { roles: ['ADMIN'] },
       },
+      {
+        path: 'admin/test-units',
+        component: () => import('@/views/admin/TestUnitManage.vue'),
+        meta: { roles: ['ADMIN'] },
+      },
     ],
   },
   { path: '/:pathMatch(.*)*', redirect: '/experiments' },
