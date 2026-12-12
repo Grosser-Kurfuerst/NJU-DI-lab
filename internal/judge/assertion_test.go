@@ -321,6 +321,43 @@ func TestSetEqualsMultisetSemantics(t *testing.T) {
 	}
 }
 
+// TestSetEqualsToleranceIsOrderIndependent 保证容差下的多重集判定与结果行顺序无关。
+func TestSetEqualsToleranceIsOrderIndependent(t *testing.T) {
+	a := Assertion{Op: OpSetEquals, Columns: []string{"v"}, Tolerance: floatPtr(1), ExpectedRows: [][]any{
+		{float64(10)}, {float64(12)},
+	}}
+	cases := []struct {
+		name string
+		rows []Row
+		want bool
+	}{
+		{"升序且可就近匹配", []Row{{"v": 10.0}, {"v": 11.0}}, true},
+		{"降序需重分配", []Row{{"v": 11.0}, {"v": 10.0}}, true},
+		{"字符串升序", []Row{{"v": "10"}, {"v": "11"}}, true},
+		{"字符串降序", []Row{{"v": "11"}, {"v": "10"}}, true},
+		{"超出容差", []Row{{"v": 11.0}, {"v": 14.0}}, false},
+		{"行数不足", []Row{{"v": 10.0}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := EvaluateAssertion(a, tc.rows)
+			if res.Passed != tc.want {
+				t.Fatalf("期望通过=%v，实际=%v（%s）", tc.want, res.Passed, res.Message)
+			}
+			if tc.want {
+				// 乱序结果不得因求值顺序改变判定。
+				reversed := make([]Row, len(tc.rows))
+				for i := range tc.rows {
+					reversed[len(tc.rows)-1-i] = tc.rows[i]
+				}
+				if got := EvaluateAssertion(a, reversed); got.Passed != true {
+					t.Fatalf("逆序结果应同样通过: %s", got.Message)
+				}
+			}
+		})
+	}
+}
+
 func TestUnknownAssertionOpFails(t *testing.T) {
 	res := EvaluateAssertion(Assertion{Op: "gte"}, []Row{{"v": 1}})
 	if res.Passed || !strings.Contains(res.Message, "不支持") {

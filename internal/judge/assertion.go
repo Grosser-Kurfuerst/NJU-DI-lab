@@ -101,30 +101,45 @@ func evalSetEquals(a Assertion, rows []Row) AssertionResult {
 	}
 
 	tolerance := toleranceOf(a.Tolerance)
-	matched := make([]bool, len(rows))
 	for _, want := range a.ExpectedRows {
 		if len(want) != len(a.Columns) {
 			return failf("期望行列数 %d 与比对列数 %d 不一致", len(want), len(a.Columns))
 		}
-		hit := -1
+	}
+	// 无序多重集必须允许重分配：容差下贪心匹配会受结果行顺序影响，
+	// 因此用二分图增广路径（Kuhn 算法）求最大匹配，再核对是否全覆盖。
+	matchOf := make([]int, len(rows))
+	for i := range matchOf {
+		matchOf[i] = -1
+	}
+	visited := make([]bool, len(rows))
+	var assign func(expectIdx int) bool
+	assign = func(expectIdx int) bool {
+		want := a.ExpectedRows[expectIdx]
 		for i, row := range rows {
-			if matched[i] {
+			if visited[i] || !rowMatches(a.Columns, want, row, tolerance) {
 				continue
 			}
-			if rowMatches(a.Columns, want, row, tolerance) {
-				hit = i
-				break
+			visited[i] = true
+			if matchOf[i] < 0 || assign(matchOf[i]) {
+				matchOf[i] = expectIdx
+				return true
 			}
 		}
-		if hit < 0 {
-			return failf("结果中找不到期望行 %s（数值容差 %v）", describeCells(want), tolerance)
+		return false
+	}
+	for expectIdx, want := range a.ExpectedRows {
+		for i := range visited {
+			visited[i] = false
 		}
-		matched[hit] = true
+		if !assign(expectIdx) {
+			return failf("结果中找不到期望行 %s 的可匹配实际行（数值容差 %v）", describeCells(want), tolerance)
+		}
 	}
 
 	extra := make([]string, 0, len(rows))
 	for i, row := range rows {
-		if !matched[i] {
+		if matchOf[i] < 0 {
 			extra = append(extra, describeRow(a.Columns, row))
 		}
 	}

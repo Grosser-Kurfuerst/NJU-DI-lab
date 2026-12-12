@@ -46,6 +46,15 @@ func (p *TestUnitPayload) Validate() error {
 	if err != nil {
 		return err
 	}
+	// 水印核验与 SQL 检查项共用逐项结果列表，启用水印时 check_id 不得与任一检查项重复。
+	if p.WatermarkRule.CheckID != "" {
+		if _, dup := onlineScores[p.WatermarkRule.CheckID]; dup {
+			return fmt.Errorf("水印规则 check_id %q 与在线检查项重复", p.WatermarkRule.CheckID)
+		}
+		if _, dup := offlineScores[p.WatermarkRule.CheckID]; dup {
+			return fmt.Errorf("水印规则 check_id %q 与离线检查项重复", p.WatermarkRule.CheckID)
+		}
+	}
 	total := p.TotalScore()
 	if total <= 0 {
 		return fmt.Errorf("规则总分必须大于 0")

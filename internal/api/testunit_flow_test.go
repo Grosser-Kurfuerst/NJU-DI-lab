@@ -185,6 +185,50 @@ func TestTestUnitAdminFlow(t *testing.T) {
 	}
 }
 
+// TestBindExperimentRequiresExplicitTestUnitID 校验字段缺失不得被当成解绑。
+func TestBindExperimentRequiresExplicitTestUnitID(t *testing.T) {
+	e := newTestEnv(t)
+	seedUser(t, e.db, "admin001", "管理员", model.RoleAdmin, "AdminPass123!")
+	adminToken := e.login(t, "admin001", "AdminPass123!")
+	unit, _ := e.createTestUnit(t, adminToken, 20)
+	exp := e.createExperiment(t, adminToken, map[string]any{
+		"category": "阶段四", "title": "作业三", "eval_mode": model.EvalModeBoth,
+		"auto_max_score": 30, "manual_max_score": 40,
+	})
+
+	bindPath := fmt.Sprintf("/api/admin/experiments/%d/test-unit", exp.ID)
+	if rec, resp := e.do(t, http.MethodPut, bindPath, adminToken, map[string]any{"test_unit_id": unit.ID}); rec.Code != http.StatusOK || resp.Code != 0 {
+		t.Fatalf("显式绑定失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+
+	// 字段缺失或字段名错误一律拒绝，且不得改动已有绑定。
+	for _, body := range []map[string]any{{}, {"test_unit": unit.ID}, {"test_unit_id": 0}, {"test_unit_id": "1"}} {
+		rec, resp := e.do(t, http.MethodPut, bindPath, adminToken, body)
+		if rec.Code != http.StatusBadRequest || resp.Code != 40001 {
+			t.Fatalf("请求体 %v 应 400/40001，得到 %d/%d", body, rec.Code, resp.Code)
+		}
+		var current model.Experiment
+		if err := e.db.First(&current, exp.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if current.TestUnitID == nil || *current.TestUnitID != unit.ID {
+			t.Fatalf("请求体 %v 失败后不应改动绑定: %+v", body, current.TestUnitID)
+		}
+	}
+
+	// 显式 null 才解绑。
+	if rec, resp := e.do(t, http.MethodPut, bindPath, adminToken, map[string]any{"test_unit_id": nil}); rec.Code != http.StatusOK || resp.Code != 0 {
+		t.Fatalf("显式 null 应解绑: %d/%d", rec.Code, resp.Code)
+	}
+	var unbound model.Experiment
+	if err := e.db.First(&unbound, exp.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if unbound.TestUnitID != nil {
+		t.Fatalf("显式 null 后应解绑，实际 %+v", unbound.TestUnitID)
+	}
+}
+
 func decodeDetails(resp apiResp, target any) error {
 	return json.Unmarshal(resp.Details, target)
 }

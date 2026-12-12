@@ -328,6 +328,39 @@ func TestExperimentUpdateRechecksBoundRules(t *testing.T) {
 	}
 }
 
+// TestTestUnitUpdateRejectsDuplicateWatermarkCheckID 验证水印核验与 SQL 检查项共用 check_id 时拒绝保存。
+func TestTestUnitUpdateRejectsDuplicateWatermarkCheckID(t *testing.T) {
+	e := newTestUnitEnv(t)
+	unit := e.createUnit(t, rulePayload(20), "典型作业")
+
+	dupOnline := rulePayload(20)
+	dupOnline.WatermarkRule.CheckID = dupOnline.OnlineRules[0].CheckID
+	_, err := e.units.Update(e.ctx, unit.ID, TestUnitInput{Payload: dupOnline})
+	appErr := asAppError(t, err, response.CodeBadRequest)
+	if !strings.Contains(appErr.Message, "与在线检查项重复") {
+		t.Fatalf("应提示与在线检查项重复，实际 %q", appErr.Message)
+	}
+
+	dupOffline := rulePayload(20)
+	dupOffline.OfflineSlotsAndRules.Rules[0].CheckID = "offline_only_check"
+	dupOffline.WatermarkRule.CheckID = "offline_only_check"
+	_, err = e.units.Update(e.ctx, unit.ID, TestUnitInput{Payload: dupOffline})
+	if appErr := asAppError(t, err, response.CodeBadRequest); !strings.Contains(appErr.Message, "与离线检查项重复") {
+		t.Fatalf("应提示与离线检查项重复，实际 %q", appErr.Message)
+	}
+
+	var unitRow model.TestUnit
+	if err := e.db.First(&unitRow, unit.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if unitRow.Version != 1 {
+		t.Fatalf("校验失败不得递增版本，实际 %d", unitRow.Version)
+	}
+	if count := e.snapshotCount(t, unit.ID); count != 1 {
+		t.Fatalf("校验失败不得写入快照，实际 %d 份", count)
+	}
+}
+
 // TestConcurrentRuleAndExperimentUpdates 并发执行规则更新、实验更新与绑定切换，
 // 验证全局锁序（test_units → experiments）下无死锁且状态始终兼容。
 func TestConcurrentRuleAndExperimentUpdates(t *testing.T) {

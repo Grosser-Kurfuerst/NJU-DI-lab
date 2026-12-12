@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -56,23 +58,33 @@ func (h *AdminTestUnitHandler) update(c *gin.Context) {
 }
 
 // bindExperiment 处理 PUT /api/admin/experiments/:id/test-unit。
+// 必须显式传 test_unit_id（解绑传 null），字段缺失直接拒绝，避免误操作解绑实验。
 func (h *AdminTestUnitHandler) bindExperiment(c *gin.Context) {
 	experimentID, ok := parseExperimentID(c)
 	if !ok {
 		return
 	}
 	var in struct {
-		TestUnitID *int64 `json:"test_unit_id"`
+		TestUnitID json.RawMessage `json:"test_unit_id"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		response.Fail(c, response.BadRequest("请求体格式错误"))
 		return
 	}
-	if in.TestUnitID != nil && *in.TestUnitID <= 0 {
-		response.Fail(c, response.BadRequest("test_unit_id 不合法"))
+	if len(in.TestUnitID) == 0 {
+		response.Fail(c, response.BadRequest("缺少 test_unit_id 字段，解绑请显式传 null"))
 		return
 	}
-	if err := h.svc.BindExperiment(c.Request.Context(), experimentID, in.TestUnitID); err != nil {
+	var testUnitID *int64
+	if strings.TrimSpace(string(in.TestUnitID)) != "null" {
+		var id int64
+		if err := json.Unmarshal(in.TestUnitID, &id); err != nil || id <= 0 {
+			response.Fail(c, response.BadRequest("test_unit_id 不合法"))
+			return
+		}
+		testUnitID = &id
+	}
+	if err := h.svc.BindExperiment(c.Request.Context(), experimentID, testUnitID); err != nil {
 		response.Fail(c, err)
 		return
 	}

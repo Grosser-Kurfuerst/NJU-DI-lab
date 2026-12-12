@@ -36,7 +36,11 @@ export function parseTestUnitPayload(text: string): TestUnitPayload {
   return parsed as TestUnitPayload
 }
 
-/** 新建规则时展示的可直接改写的样板。 */
+/**
+ * 新建规则时展示的可直接改写的样板。
+ * 在线与离线必须衡量同一逻辑对象：双方都把范围限定到同一批目标表，
+ * 在线先按 table 聚合 sum(rows)（合并同表多分片）再计数，离线用 COUNT(DISTINCT table_name) 对齐。
+ */
 export const TEST_UNIT_TEMPLATE = {
   expected_tables: ['pri_cust_contact_info', 'dm_v_tr_etc_mx'],
   watermark_rule: {
@@ -48,11 +52,16 @@ export const TEST_UNIT_TEMPLATE = {
   },
   online_rules: [
     {
-      check_id: 'offline_tables_nonempty_count',
-      title: '10 张离线表存在且非空核验',
+      check_id: 'target_tables_nonempty_count',
+      title: '2 张目标表存在且非空核验（在线）',
       score: 10,
-      sql: "SELECT count() AS cnt FROM (SELECT table, sum(rows) AS total_rows FROM system.parts WHERE database = {db:String} AND active = 1 GROUP BY table HAVING total_rows > 0)",
-      assertion: { op: 'eq', column: 'cnt', expected: 10 },
+      sql:
+        "SELECT count() AS cnt FROM (" +
+        "SELECT table, sum(rows) AS total_rows FROM system.parts " +
+        "WHERE database = {db:String} AND active = 1 " +
+        "AND table IN ('pri_cust_contact_info', 'dm_v_tr_etc_mx') " +
+        "GROUP BY table HAVING total_rows > 0)",
+      assertion: { op: 'eq', column: 'cnt', expected: 2 },
     },
   ],
   offline_slots_and_rules: {
@@ -71,11 +80,13 @@ export const TEST_UNIT_TEMPLATE = {
     ],
     rules: [
       {
-        check_id: 'offline_tables_nonempty_count',
-        title: '10 张离线表存在且非空核验',
+        check_id: 'target_tables_nonempty_count',
+        title: '2 张目标表存在且非空核验（离线）',
         score: 10,
-        sql: "SELECT COUNT(DISTINCT table_name) AS cnt FROM tables_summary WHERE table_name IN ('pri_cust_contact_info', 'dm_v_tr_etc_mx') AND row_count > 0",
-        assertion: { op: 'eq', column: 'cnt', expected: 10 },
+        sql:
+          "SELECT COUNT(DISTINCT table_name) AS cnt FROM tables_summary " +
+          "WHERE table_name IN ('pri_cust_contact_info', 'dm_v_tr_etc_mx') AND row_count > 0",
+        assertion: { op: 'eq', column: 'cnt', expected: 2 },
       },
     ],
   },

@@ -92,6 +92,13 @@ func TestValidateRejectsBrokenPayloads(t *testing.T) {
 		{"水印匹配模式非法", func(p *TestUnitPayload) { p.WatermarkRule.MatchMode = "regex" }, "匹配模式"},
 		{"检查项缺少 SQL", func(p *TestUnitPayload) { p.OnlineRules[0].SQL = "  " }, "缺少 SQL"},
 		{"检查项分值非正", func(p *TestUnitPayload) { p.OnlineRules[0].Score = 0 }, "分值"},
+		{"水印与在线检查项同号", func(p *TestUnitPayload) {
+			p.WatermarkRule.CheckID = p.OnlineRules[0].CheckID
+		}, "与在线检查项重复"},
+		{"水印与离线检查项同号", func(p *TestUnitPayload) {
+			p.OfflineSlotsAndRules.Rules[0].CheckID = "offline_only_check"
+			p.WatermarkRule.CheckID = "offline_only_check"
+		}, "与离线检查项重复"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

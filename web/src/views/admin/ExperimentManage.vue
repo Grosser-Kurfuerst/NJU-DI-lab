@@ -51,7 +51,7 @@ const ruleTarget = ref<ExperimentSummary | null>(null)
 const ruleUnits = ref<TestUnit[]>([])
 const ruleLoading = ref(false)
 const ruleSaving = ref(false)
-const selectedUnitId = ref<number | null>(null)
+const selectedUnitId = ref<number | null | undefined>(null)
 
 const selectedUnit = computed(() => ruleUnits.value.find((unit) => unit.id === selectedUnitId.value) || null)
 
@@ -93,10 +93,12 @@ async function openRule(item: ExperimentSummary) {
 
 async function saveRule() {
   if (!ruleTarget.value || ruleSaving.value) return
+  // el-select 清空后可能置为 undefined，必须显式归一成 null 才会触发后端解绑。
+  const unitId = selectedUnitId.value ?? null
   ruleSaving.value = true
   try {
-    await bindExperimentTestUnit(ruleTarget.value.id, selectedUnitId.value)
-    ElMessage.success(selectedUnitId.value === null ? '已解绑评测规则' : '已绑定评测规则')
+    await bindExperimentTestUnit(ruleTarget.value.id, unitId)
+    ElMessage.success(unitId === null ? '已解绑评测规则' : '已绑定评测规则')
     ruleVisible.value = false
     await load()
   } catch (error) {
