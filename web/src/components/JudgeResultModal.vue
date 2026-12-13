@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { getJudgeResult } from '@/api/judge'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import { usePolling } from '@/composables/usePolling'
-import { isPendingStatus, pollingInterval } from '@/utils/judgePolling'
+import { isPendingStatus, judgeScoreDisplay, pollingInterval } from '@/utils/judgePolling'
 import type { JudgeCheckItem, JudgeResult } from '@/api/types'
 
 const props = defineProps<{ modelValue: boolean; submissionId: number | null }>()
@@ -29,23 +29,12 @@ const statusLabel: Record<string, string> = {
   SYSTEM_ERROR: '系统异常',
 }
 
-const totalScore = computed(() => {
-  const items = result.value?.validation_results ?? []
-  return items.reduce((sum, item) => sum + item.score, 0)
-})
-
-// 未产生有效成绩时只显示占位符，绝不展示 0/0。
-const scoreMain = computed(() => {
-  const current = result.value
-  if (!current || current.valid_run_seq === null) return '-'
-  return `${current.auto_score}`
-})
-
-const scoreTotal = computed(() => {
-  const current = result.value
-  if (!current || current.valid_run_seq === null) return ''
-  return `/ ${totalScore.value}`
-})
+// 分数文案统一由 judgeScoreDisplay 计算：未产生有效成绩时只显示占位符。
+const scoreDisplay = computed(() =>
+  result.value
+    ? judgeScoreDisplay(result.value)
+    : { main: '-', total: '' },
+)
 
 const passedCount = computed(
   () => (result.value?.validation_results ?? []).filter((item) => item.status === 'PASS').length,
@@ -88,18 +77,19 @@ async function load() {
   loading.value = true
   loadError.value = ''
   const target = props.submissionId
+  // 关闭弹窗或切换提交后，在途响应一律丢弃，避免关闭后继续排程轮询。
+  const stale = () => !props.modelValue || props.submissionId !== target
   try {
     const data = await getJudgeResult(target)
-    // 快速切换提交时，旧响应不得覆盖新提交的明细。
-    if (props.submissionId !== target) return
+    if (stale()) return
     result.value = data
     emit('refreshed', data)
     polling.resume(data)
   } catch (error) {
-    if (props.submissionId !== target) return
+    if (stale()) return
     loadError.value = isForbiddenHandled(error) ? '' : errorMessage(error)
   } finally {
-    if (props.submissionId === target) loading.value = false
+    if (!stale()) loading.value = false
   }
 }
 
@@ -134,8 +124,8 @@ defineExpose({ reload: load })
         <div class="score-head">
           <div>
             <div class="score-value tabular">
-              {{ scoreMain }}
-              <span v-if="scoreTotal" class="score-total tabular">{{ scoreTotal }}</span>
+              {{ scoreDisplay.main }}
+              <span v-if="scoreDisplay.total" class="score-total tabular">{{ scoreDisplay.total }}</span>
             </div>
             <div class="score-meta">
               {{ statusLabel[result.test_status] ?? result.test_status }} · run_seq {{ result.run_seq }}

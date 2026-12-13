@@ -59,7 +59,7 @@ func TestAssertionDiagnosticsDoNotLeakExpectations(t *testing.T) {
 			assertion: Assertion{Op: OpSetEquals, Columns: []string{"code"},
 				ExpectedRows: [][]any{{secretText}}},
 			rows:        []Row{{"code": "other"}},
-			mustContain: "容差",
+			mustContain: "other",
 		},
 		{
 			name: "set_equals 行数不符",

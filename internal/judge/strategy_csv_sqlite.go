@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
@@ -68,8 +69,10 @@ func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckR
 			}
 			dataErr, isData := asStudentDataError(err)
 			if !isData {
-				// 文件丢失、读取失败、建表/导入事务失败都属基础设施故障。
-				return nil, fmt.Errorf("离线 CSV（%s）处理失败：%w", slot.SlotKey, err)
+				// 文件丢失、读取失败、建表/导入事务失败都属基础设施故障：
+				// 详细原因只写服务端日志，学生侧只看到安全文案。
+				slog.Error("离线 CSV 处理失败", "slot_key", slot.SlotKey, "error", err)
+				return nil, fmt.Errorf("离线 CSV（%s）处理失败，请联系管理员", slot.SlotKey)
 			}
 			failures[strings.ToLower(slot.TableName)] =
 				fmt.Sprintf("离线 CSV（%s）导入失败：%v", slot.SlotKey, dataErr)

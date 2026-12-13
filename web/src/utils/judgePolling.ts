@@ -112,6 +112,23 @@ export function scoreView(record: ScoreRecord): ScoreView {
   return { main, note: '最新评测', tone: 'normal' }
 }
 
+/** 评测明细弹窗的分数展示：未产生有效成绩时只显示占位符，绝不显示 0/0。 */
+export interface JudgeScoreDisplay {
+  main: string
+  total: string
+}
+
+/** 由评测结果计算弹窗主分数与总分文案。 */
+export function judgeScoreDisplay(result: {
+  auto_score: number
+  valid_run_seq: number | null
+  validation_results: { score: number }[]
+}): JudgeScoreDisplay {
+  if (result.valid_run_seq === null) return { main: '-', total: '' }
+  const total = result.validation_results.reduce((sum, item) => sum + item.score, 0)
+  return { main: `${result.auto_score}`, total: `/ ${total}` }
+}
+
 /** 判定实验是否为纯人工批阅实验（无自动评测规则）。 */
 export function isPureManualExperiment(experiment: { auto_max_score: number; test_unit_id: number | null }): boolean {
   return experiment.auto_max_score === 0 && experiment.test_unit_id === null

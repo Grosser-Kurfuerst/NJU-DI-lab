@@ -267,22 +267,26 @@ type loadTimings struct {
 	avgE2E       time.Duration
 }
 
-// timingWriter 包装终态写回器，实测每次写回耗时（只观测，不改变行为）。
+// timingWriter 包装终态写回器，实测每次写回耗时与完成时刻（只观测，不改变行为）。
 type timingWriter struct {
 	inner     judge.TerminalWriter
 	mu        sync.Mutex
 	durations map[int64]time.Duration
+	finished  map[int64]time.Time
 }
 
-// WriteOutcome 记录写回耗时后委托真实写回。
+// WriteOutcome 记录写回耗时与完成时刻后委托真实写回。
 func (w *timingWriter) WriteOutcome(ctx context.Context, out judge.Outcome) error {
 	started := time.Now()
 	err := w.inner.WriteOutcome(ctx, out)
+	done := time.Now()
 	w.mu.Lock()
 	if w.durations == nil {
 		w.durations = make(map[int64]time.Duration, loadGroups)
+		w.finished = make(map[int64]time.Time, loadGroups)
 	}
-	w.durations[out.SubmissionID] += time.Since(started)
+	w.durations[out.SubmissionID] += done.Sub(started)
+	w.finished[out.SubmissionID] = done
 	w.mu.Unlock()
 	return err
 }
@@ -292,6 +296,13 @@ func (w *timingWriter) duration(submissionID int64) time.Duration {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.durations[submissionID]
+}
+
+// finishedAt 返回指定提交的终态落库完成时刻。
+func (w *timingWriter) finishedAt(submissionID int64) time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.finished[submissionID]
 }
 
 // measure 汇总若干耗时。
@@ -404,11 +415,16 @@ func (e *loadEnv) run(t *testing.T, mode string) loadTimings {
 			t.Fatalf("时间戳不完整: %+v", sub)
 		}
 		write := e.writer.duration(id)
+		finished := e.writer.finishedAt(id)
+		if finished.IsZero() {
+			t.Fatalf("提交 %d 缺少写回完成时刻", id)
+		}
 		queueing.add(sub.StartedAt.Sub(*sub.QueuedAt))
 		writeBack.add(write)
-		// judged_at 在写回事务内写入，故纯执行 = judged_at - started_at - 写回耗时。
-		exec.add(sub.JudgedAt.Sub(*sub.StartedAt) - write)
-		e2e.add(sub.JudgedAt.Sub(*sub.QueuedAt))
+		// judged_at 由写回入口取时，故纯执行 = judged_at - started_at；
+		// 端到端统计到写回真正落库完成，不把写回排除在外。
+		exec.add(sub.JudgedAt.Sub(*sub.StartedAt))
+		e2e.add(finished.Sub(*sub.QueuedAt))
 	}
 	timings.queueing = queueing.values
 	timings.exec = exec.values

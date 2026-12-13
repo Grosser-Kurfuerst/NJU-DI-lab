@@ -21,6 +21,7 @@ import {
   isPendingStatus,
   isPureManualExperiment,
   judgeActionLabel,
+  judgeScoreDisplay,
   listPollingInterval,
   newlyFinished,
   pollingInterval,
@@ -204,6 +205,22 @@ const reviewed = { test_status: 'PASSED', auto_score: 30, valid_run_seq: 2, grad
 check('批阅固化分与最新评测分分开标注', scoreView(reviewed).note.includes('批阅固化 28'))
 const latest = { test_status: 'PARTIAL_PASSED', auto_score: 20, valid_run_seq: 3, graded_auto_score: null, reviewed_at: null }
 check('最新重测分标注来源', scoreView(latest).main === '20' && scoreView(latest).note === '最新评测')
+
+console.log('评测明细弹窗分数口径')
+const pendingResult = { auto_score: 0, valid_run_seq: null, validation_results: [] }
+check(
+  '未产生有效成绩不显示 0/0',
+  judgeScoreDisplay(pendingResult).main === '-' && judgeScoreDisplay(pendingResult).total === '',
+)
+const scoredResult = {
+  auto_score: 10,
+  valid_run_seq: 2,
+  validation_results: [{ score: 10 }, { score: 20 }],
+}
+check(
+  '有效成绩显示分数与规则总分',
+  judgeScoreDisplay(scoredResult).main === '10' && judgeScoreDisplay(scoredResult).total === '/ 30',
+)
 
 console.log('轮询生命周期（假时钟驱动真实调度器）')
 function fakeClock() {

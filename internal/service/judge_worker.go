@@ -230,7 +230,8 @@ func (q *JudgeQueue) ResetOrphans(ctx context.Context) (int64, error) {
 func (q *JudgeQueue) LoadTask(ctx context.Context, claimed judge.Claimed) (*judge.Task, error) {
 	var sub model.Submission
 	if err := q.db.WithContext(ctx).First(&sub, claimed.SubmissionID).Error; err != nil {
-		return nil, fmt.Errorf("读取提交失败：%w", err)
+		slog.Error("读取评测提交失败", "submission_id", claimed.SubmissionID, "error", err)
+		return nil, errors.New("读取提交信息失败，请联系管理员")
 	}
 	if sub.TestUnitID == nil || sub.TestUnitVersion == nil {
 		return nil, errors.New("提交缺少评测规则快照")
@@ -239,7 +240,8 @@ func (q *JudgeQueue) LoadTask(ctx context.Context, claimed judge.Claimed) (*judg
 	if err := q.db.WithContext(ctx).
 		Where("test_unit_id = ? AND version = ?", *sub.TestUnitID, *sub.TestUnitVersion).
 		First(&snapshot).Error; err != nil {
-		return nil, fmt.Errorf("读取评测规则快照失败：%w", err)
+		slog.Error("读取评测规则快照失败", "submission_id", sub.ID, "error", err)
+		return nil, errors.New("评测规则快照不可用，请联系管理员")
 	}
 	// 快照损坏（含空规则）必须按系统故障处理，绝不当成有效零分。
 	if err := snapshot.Payload.Validate(); err != nil {
@@ -256,7 +258,8 @@ func (q *JudgeQueue) LoadTask(ctx context.Context, claimed judge.Claimed) (*judg
 	if snapshot.Payload.WatermarkRule.Score > 0 {
 		content, err := readStoredFile(q.store, sub.WatermarkPath)
 		if err != nil {
-			return nil, fmt.Errorf("读取水印文件失败：%w", err)
+			slog.Error("读取水印文件失败", "submission_id", sub.ID, "path", sub.WatermarkPath, "error", err)
+			return nil, errors.New("读取水印文件失败，请联系管理员")
 		}
 		task.Watermark = content
 	}
@@ -267,7 +270,8 @@ func (q *JudgeQueue) LoadTask(ctx context.Context, claimed judge.Claimed) (*judg
 		}
 		auth, err := q.decryptCHAuth(sub.CHAuthParamsEnc)
 		if err != nil {
-			return nil, err
+			slog.Error("解密 ClickHouse 凭据失败", "submission_id", sub.ID, "error", err)
+			return nil, errors.New("ClickHouse 凭据不可用，请按最新规则重新提交")
 		}
 		task.Endpoint = &judge.Endpoint{Host: endpoint.Host, HTTPPort: endpoint.HTTPPort}
 		task.Auth = &auth

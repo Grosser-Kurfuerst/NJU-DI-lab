@@ -5,6 +5,7 @@ import (
 	"math"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // DefaultTolerance 是数值断言的默认容差。
@@ -136,11 +137,55 @@ func evalSetEquals(a Assertion, rows []Row) AssertionResult {
 			visited[i] = false
 		}
 		if !assign(expectIdx) {
-			return failf("结果中找不到期望行对应的实际行（数值容差 %v，实际 %d 行）", tolerance, len(rows))
+			// 诊断只给出学生侧实际数据（未匹配行示例），绝不涉露期望行内容。
+			return failf("结果中找不到期望行对应的实际行（数值容差 %v，未匹配实际行 %d 行：%s）",
+				tolerance, countUnmatched(matchOf), sampleUnmatched(a.Columns, rows, matchOf))
 		}
 	}
 
 	return passed()
+}
+
+// countUnmatched 统计尚未匹配到任何期望行的实际行数。
+func countUnmatched(matchOf []int) int {
+	unmatched := 0
+	for _, matched := range matchOf {
+		if matched < 0 {
+			unmatched++
+		}
+	}
+	return unmatched
+}
+
+// sampleUnmatched 输出最多两行未匹配的实际行，便于学生定位数据差异。
+func sampleUnmatched(columns []string, rows []Row, matchOf []int) string {
+	samples := make([]string, 0, 2)
+	for i, matched := range matchOf {
+		if matched >= 0 || i >= len(rows) {
+			continue
+		}
+		values := make([]any, 0, len(columns))
+		for _, column := range columns {
+			values = append(values, rows[i][column])
+		}
+		samples = append(samples, describeValues(values))
+		if len(samples) == 2 {
+			break
+		}
+	}
+	if len(samples) == 0 {
+		return "无"
+	}
+	return strings.Join(samples, "、")
+}
+
+// describeValues 输出实际值列表（区分 NULL 与空串）。
+func describeValues(values []any) string {
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		parts = append(parts, describeCell(value))
+	}
+	return "(" + strings.Join(parts, ", ") + ")"
 }
 
 func rowMatches(columns []string, want []any, actual Row, tolerance float64) bool {
