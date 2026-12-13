@@ -7,7 +7,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"njudilab/internal/model"
@@ -459,6 +462,104 @@ func TestSubmitPureManualRejectsExtraFiles(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("非法组合不应写入记录，实际 %d", count)
+	}
+}
+
+// gatedReader 在首次读取时阻塞，用于在 multipart 上传过程中制造调组。
+type gatedReader struct {
+	body    *bytes.Reader
+	blocked chan struct{}
+	release chan struct{}
+	once    *sync.Once
+}
+
+func (r *gatedReader) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		close(r.blocked)
+		<-r.release
+	})
+	return r.body.Read(p)
+}
+
+// TestSubmitRejectsGroupChangeDuringUpload 复现「multipart 上传过程中被调组」：
+// 目标小组在上传前固定，上传期间调组后请求必须被拒绝且两组都无提交、无残留文件。
+func TestSubmitRejectsGroupChangeDuringUpload(t *testing.T) {
+	e := newTestEnv(t)
+	token, group := seedStudentGroup(t, e, 1)
+	adminToken := e.login(t, seedAdminUser(t, e), "adminpass")
+	exp := e.seedBoundExperiment(t, adminToken, model.EvalModeBoth, 30)
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	if err := writer.WriteField("used_eval_mode", model.EvalModeOffline); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range offlineSubmissionFiles() {
+		part, err := writer.CreateFormFile(f.field, f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(f.content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := &gatedReader{
+		body: bytes.NewReader(buf.Bytes()), blocked: make(chan struct{}),
+		release: make(chan struct{}), once: &sync.Once{},
+	}
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/experiments/%d/submit", exp.ID), reader)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		e.router.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	// 等待请求进入上传阶段（此时目标小组已固定），再把学生调到第二组。
+	<-reader.blocked
+	secondGroup := model.LabGroup{GroupNo: 2, Name: "第二组", ExpectedWatermarks: []string{}}
+	if err := e.db.Create(&secondGroup).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Model(&model.LabGroupMember{}).Where("user_id = ?", group.ID).
+		Update("group_id", secondGroup.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	close(reader.release)
+	<-done
+
+	resp := parseResp(t, rec)
+	if rec.Code != http.StatusConflict || resp.Code != 40903 {
+		t.Fatalf("上传期间调组应 409/40903，得到 %d/%d（%s）", rec.Code, resp.Code, resp.Message)
+	}
+	var count int64
+	if err := e.db.Model(&model.Submission{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("调组后不得产生提交记录，实际 %d 条", count)
+	}
+	tmpEntries, err := os.ReadDir(filepath.Join(e.store.Root(), ".tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tmpEntries) != 0 {
+		t.Fatalf("失败提交不得残留临时文件，实际 %d 个", len(tmpEntries))
+	}
+	// 原小组不得被锁定。
+	var original model.LabGroup
+	if err := e.db.First(&original, group.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if original.Locked {
+		t.Fatal("失败提交不得锁定原小组")
 	}
 }
 
