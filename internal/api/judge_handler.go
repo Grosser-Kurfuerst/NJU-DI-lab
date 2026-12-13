@@ -107,24 +107,25 @@ func (h *JudgeHandler) consumeSubmissionPart(part *multipart.Part, up *service.S
 		if err != nil {
 			return err
 		}
-		up.UsedEvalMode = value
+		up.UsedEvalMode = strings.TrimSpace(value)
 	case "ch_database":
 		value, err := readPartText(part, 256)
 		if err != nil {
 			return err
 		}
-		up.CHDatabase = value
+		up.CHDatabase = strings.TrimSpace(value)
 	case "ch_username":
 		value, err := readPartText(part, 256)
 		if err != nil {
 			return err
 		}
-		up.CHUsername = value
+		up.CHUsername = strings.TrimSpace(value)
 	case "ch_password":
 		value, err := readPartText(part, 512)
 		if err != nil {
 			return err
 		}
+		// 密码按用户输入的原始值保存，绝不做任何裁剪。
 		up.CHPassword = value
 	case "report":
 		if up.Report != nil {
@@ -207,7 +208,8 @@ func requireExtension(filename, label string, allowed ...string) error {
 		label+"仅支持 "+strings.Join(allowed, "/")+" 格式")
 }
 
-// readPartText 读取短文本字段并限制长度；读取阶段的请求体超限统一映射为 413。
+// readPartText 读取短文本字段的原始内容并限制长度；规范化由调用方按字段语义处理。
+// 读取阶段的请求体超限统一映射为 413。
 func readPartText(part *multipart.Part, maxBytes int64) (string, error) {
 	body, err := io.ReadAll(io.LimitReader(part, maxBytes+1))
 	if err != nil {
@@ -221,7 +223,7 @@ func readPartText(part *multipart.Part, maxBytes int64) (string, error) {
 	if int64(len(body)) > maxBytes {
 		return "", response.BadRequest("上传字段 " + part.FormName() + " 过长")
 	}
-	return strings.TrimSpace(string(body)), nil
+	return string(body), nil
 }
 
 // mapUploadError 把文件存储错误映射为统一业务错误。

@@ -42,6 +42,7 @@ type testEnv struct {
 	testUnitSvc   *service.TestUnitService
 	judgeSvc      *service.JudgeService
 	submissionSvc *service.SubmissionService
+	cipher        *crypto.Cipher
 	envRuntime    *fakeEnvRuntime
 	envTransport  *fakeEnvTransport
 	hostCertRoot  string
@@ -98,6 +99,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 		testUnitSvc:   testUnitSvc,
 		judgeSvc:      judgeSvc,
 		submissionSvc: submissionSvc,
+		cipher:        cipher,
 		envRuntime:    envRuntime,
 		envTransport:  envTransport,
 		hostCertRoot:  certRoot,

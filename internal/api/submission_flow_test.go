@@ -617,3 +617,89 @@ func TestSubmitAfterDeadlineReturns40303(t *testing.T) {
 		t.Fatalf("超期提交应 403/40303，得到 %d/%d", rec.Code, resp.Code)
 	}
 }
+
+// decryptCHAuth 解密提交中保存的 ClickHouse 凭据，用于回归断言。
+func (e *testEnv) decryptCHAuth(t *testing.T, submissionID int64) service.CHCredential {
+	t.Helper()
+	var sub model.Submission
+	if err := e.db.First(&sub, submissionID).Error; err != nil {
+		t.Fatalf("读取提交记录失败: %v", err)
+	}
+	if sub.CHAuthParamsEnc == "" {
+		t.Fatal("在线提交应保存加密凭据")
+	}
+	plain, err := e.cipher.Decrypt(sub.CHAuthParamsEnc)
+	if err != nil {
+		t.Fatalf("解密凭据失败: %v", err)
+	}
+	var credential service.CHCredential
+	if err := json.Unmarshal([]byte(plain), &credential); err != nil {
+		t.Fatalf("解析凭据失败: %v", err)
+	}
+	return credential
+}
+
+// TestSubmitPreservesClickHousePassword 验证 multipart 提交后密码按原始值加密保存，
+// 数据库名与用户名仍按既有规则裁剪空白。
+func TestSubmitPreservesClickHousePassword(t *testing.T) {
+	e := newTestEnv(t)
+	token, group := seedStudentGroup(t, e, 1)
+	mockPort := mockClickHouse(t, []string{"pri_cust_contact_info"}, "23.8.1.1")
+	seedStaticClickHouseEnv(t, e, group.ID, mockPort)
+	adminToken := e.login(t, seedAdminUser(t, e), "adminpass")
+	exp := e.seedBoundExperiment(t, adminToken, model.EvalModeBoth, 30)
+
+	cases := []struct {
+		name         string
+		database     string
+		username     string
+		password     string
+		wantDatabase string
+		wantUsername string
+	}{
+		{"普通密码", "di_lab", "reader", "Passw0rd!", "di_lab", "reader"},
+		{"首尾半角空格", "di_lab", "reader", "  Passw0rd!  ", "di_lab", "reader"},
+		{"首尾全角空格", "di_lab", "reader", "\u3000Passw0rd!\u3000", "di_lab", "reader"},
+		{"空密码", "di_lab", "reader", "", "di_lab", "reader"},
+		{"库名与用户名的首尾空白被裁剪", "  di_lab  ", "  reader  ", "Passw0rd!", "di_lab", "reader"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := []submissionFile{
+				{field: "report", name: "报告.pdf", content: []byte("%PDF-1.4\nbody")},
+				{field: "code", name: "code.zip", content: []byte{'P', 'K', 3, 4}},
+				{field: "watermark", name: "wm.txt", content: []byte("wm-a\n")},
+			}
+			rec, resp := e.submitMultipart(t, fmt.Sprintf("/api/experiments/%d/submit", exp.ID), token,
+				map[string]string{
+					"used_eval_mode": model.EvalModeOnline,
+					"ch_database":    tc.database,
+					"ch_username":    tc.username,
+					"ch_password":    tc.password,
+				}, files)
+			if rec.Code != http.StatusCreated || resp.Code != 0 {
+				t.Fatalf("在线提交失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+			}
+			var created service.SubmissionDTO
+			decodeData(t, resp, &created)
+
+			credential := e.decryptCHAuth(t, created.ID)
+			if credential.Database != tc.wantDatabase {
+				t.Fatalf("数据库名规范化不正确: 期望 %q 实际 %q", tc.wantDatabase, credential.Database)
+			}
+			if credential.Username != tc.wantUsername {
+				t.Fatalf("用户名规范化不正确: 期望 %q 实际 %q", tc.wantUsername, credential.Username)
+			}
+			if credential.Password != tc.password {
+				t.Fatalf("密码原值未被保留（长度 期望 %d 实际 %d）", len(tc.password), len(credential.Password))
+			}
+			// 响应体不得包含凭据密文或明文密码。
+			if strings.Contains(string(resp.Data), "ch_auth_params_enc") {
+				t.Fatal("提交响应不得包含凭据密文字段")
+			}
+			if tc.password != "" && strings.Contains(string(resp.Data), tc.password) {
+				t.Fatal("提交响应不得包含密码原文")
+			}
+		})
+	}
+}
