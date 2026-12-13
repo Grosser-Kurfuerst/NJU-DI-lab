@@ -261,8 +261,13 @@ func (q *JudgeQueue) WriteOutcome(ctx context.Context, out judge.Outcome) error 
 		fields = append(fields, "last_error")
 	} else {
 		runSeq := out.RunSeq
+		results := out.Results
+		if results == nil {
+			// validation_results 是 NOT NULL 列，空明细统一写空数组。
+			results = []judge.CheckResultItem{}
+		}
 		patch.AutoScore = out.Awarded
-		patch.ValidationResults = out.Results
+		patch.ValidationResults = results
 		patch.ValidRunSeq = &runSeq
 		patch.ValidJudgedAt = &now
 		patch.LastError = ""
