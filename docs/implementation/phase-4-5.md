@@ -343,7 +343,7 @@ CREATE INDEX idx_submissions_pending_queue
      | 学生缺表/缺列、断言不符、离线 CSV 格式/类型/缺必选列/超行数错误 | 对应检查项计 `0` 分 `FAIL`（附行列/原因诊断），其余独立项继续执行 | 按总分归入 `PARTIAL_PASSED` 或 `FAILED` | 是 |
      | 单条 SQL 超过 3s 预算 | 该项记 `0` 分 `TIMEOUT`，继续执行剩余项 | 按总分归入 `PARTIAL_PASSED` 或 `FAILED` | 是 |
      | 整体 15s 执行预算耗尽（非停机取消） | 进行中与剩余项记 `0` 分 `TIMEOUT` | 按已完成项总分归入 `PARTIAL_PASSED` 或 `FAILED` | 是 |
-     | **前置/基础设施故障**：磁盘文件丢失、凭据解密失败、规则快照损坏、SQLite 初始化失败、**在线 ClickHouse 端点不可用/连接超时/认证失败**（前置 `SELECT 1` 探活未过）、管理员规则 SQL 语法错误（SQLite 语法报错或 ClickHouse `SYNTAX_ERROR`） | 中断评测，将原因写入 `last_error` | `SYSTEM_ERROR` | **否**（保留上一次有效 `auto_score`/`valid_run_seq`/`valid_judged_at`/`validation_results`，绝不因系统或连接故障抹掉学生此前已得有效分） |
+     | **前置/基础设施故障**：磁盘文件丢失、离线 CSV 读取期底层 I/O 故障、凭据解密失败、规则快照损坏（含缺少当前提交模式检查项）、SQLite 初始化失败、**在线 ClickHouse 端点不可用/连接超时/认证失败**（前置 `SELECT 1` 探活未过）、管理员规则 SQL 语法错误（SQLite 语法报错或 ClickHouse `SYNTAX_ERROR`） | 中断评测，将原因写入 `last_error` | `SYSTEM_ERROR` | **否**（保留上一次有效 `auto_score`/`valid_run_seq`/`valid_judged_at`/`validation_results`，绝不因系统或连接故障抹掉学生此前已得有效分） |
      | 进程优雅停机取消（`shutdownCtx.Err() != nil`） | 立即中止退出，不写终态 | 保持 `TESTING`（重启自动恢复为 `QUEUED`） | 否 |
 
    - **按全局锁序写回终态（带重试）**：

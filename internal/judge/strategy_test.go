@@ -143,6 +143,22 @@ type failingReader struct{ err error }
 // Read 直接返回底层错误。
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
+// headerOKThenFailReader 第一次读到合法表头，第二次读取返回底层错误。
+type headerOKThenFailReader struct {
+	header []byte
+	err    error
+	done   bool
+}
+
+// Read 先吐出表头，再返回底层 I/O 错误。
+func (r *headerOKThenFailReader) Read(p []byte) (int, error) {
+	if !r.done {
+		r.done = true
+		return copy(p, r.header), nil
+	}
+	return 0, r.err
+}
+
 // failingReadStore 返回固定底层读取错误的文件源。
 type failingReadStore struct{ err error }
 
@@ -164,6 +180,32 @@ func TestOfflineCsvReadErrorIsSystemError(t *testing.T) {
 	if strings.Contains(err.Error(), "input/output error") || strings.Contains(err.Error(), "/data/files") {
 		t.Fatalf("学生可见文案不得包含底层错误或服务器路径：%q", err)
 	}
+}
+
+// TestOfflineCsvDataRowReadErrorIsSystemError 验证数据行阶段的底层 I/O 故障同样升级为系统故障。
+func TestOfflineCsvDataRowReadErrorIsSystemError(t *testing.T) {
+	slot := tableSlot("tables_summary", OfflineColumn{Name: "name", Type: "TEXT", Required: true})
+	rules := []CheckRule{eqRule("r", "SELECT COUNT(*) AS cnt FROM tables_summary", "cnt", float64(1))}
+	reader := &headerOKThenFailReader{
+		header: []byte("name\n"), err: errors.New("read csv_tables_summary.csv: input/output error"),
+	}
+	store := readerStore{reader: reader}
+	_, err := EvaluateOfflineCSV(context.Background(), []OfflineSlot{slot}, rules, store,
+		map[string]string{"tables_summary": "csv_tables_summary.csv"})
+	if err == nil || errors.Is(err, ErrTaskTimeout) {
+		t.Fatalf("数据行读失败应返回系统级错误，实际 %v", err)
+	}
+	if strings.Contains(err.Error(), "input/output error") {
+		t.Fatalf("学生可见文案不得包含底层错误：%q", err)
+	}
+}
+
+// readerStore 返回固定 reader 的文件源。
+type readerStore struct{ reader io.Reader }
+
+// OpenRead 返回该 reader 的只读句柄。
+func (s readerStore) OpenRead(string) (io.ReadCloser, error) {
+	return io.NopCloser(s.reader), nil
 }
 
 // TestOfflineCsvFormatErrorStaysStudentData 验证 CSV 格式错误仍按学生数据问题处理。
