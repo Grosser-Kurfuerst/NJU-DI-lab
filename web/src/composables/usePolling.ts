@@ -10,32 +10,69 @@ export interface PollingOptions<T> {
   onData: (data: T) => void
   /** 单次拉取失败回调。 */
   onError?: (error: unknown) => void
-  /** 立即执行一次并开始计时（默认 true）。 */
-  immediate?: boolean
+  /** 轮询启停状态变化回调。 */
+  onActiveChange?: (active: boolean) => void
+}
+
+/** 计时器接口，便于用假时钟验证轮询生命周期。 */
+export interface TimerApi {
+  setTimeout(callback: () => void, ms: number): number
+  clearTimeout(handle: number): void
+}
+
+const globalTimers: TimerApi = {
+  setTimeout: (callback, ms) => globalThis.setTimeout(callback, ms) as unknown as number,
+  clearTimeout: (handle) => globalThis.clearTimeout(handle),
+}
+
+/** 轮询调度器：start 立即拉取一次，之后按数据决定的间隔继续。 */
+export interface Poller<T> {
+  /** 立即拉取一次并进入轮询。 */
+  start(): void
+  /** 停止轮询并作废在途响应（不销毁，可在 resume 后继续）。 */
+  stop(): void
+  /** 依据已加载的数据恢复轮询（刷新、切换筛选、重新打开弹窗）。 */
+  resume(data: T): void
+  /** 永久销毁（组件卸载）。 */
+  dispose(): void
+  /** 当前是否处于轮询中。 */
+  isActive(): boolean
 }
 
 /**
- * 数据驱动的自动轮询：只在数据判定仍需等待时继续，卸载自动清理。
- * 每次拉取带自增序号，过期响应不会覆盖更新的状态；stop 之后再发起的请求同样被丢弃。
+ * 创建轮询调度器：每次拉取带自增序号，过期响应不会覆盖更新的状态；
+ * stop 之后不再排程，resume 可重新启动；dispose 后彻底失效。
  */
-export function usePolling<T>(options: PollingOptions<T>) {
-  const active = ref(false)
-  let timer: ReturnType<typeof setTimeout> | null = null
+export function createPoller<T>(options: PollingOptions<T>, timers: TimerApi = globalTimers): Poller<T> {
+  let timer: number | null = null
   let ticket = 0
   let disposed = false
+  let active = false
+
+  function setActive(next: boolean) {
+    if (active === next) return
+    active = next
+    options.onActiveChange?.(next)
+  }
 
   function clearTimer() {
     if (timer !== null) {
-      clearTimeout(timer)
+      timers.clearTimeout(timer)
       timer = null
     }
   }
 
   function schedule(interval: number | null) {
     clearTimer()
-    active.value = !disposed && interval !== null
-    if (!active.value) return
-    timer = setTimeout(tick, interval as number)
+    if (disposed || interval === null) {
+      setActive(false)
+      return
+    }
+    setActive(true)
+    timer = timers.setTimeout(() => {
+      timer = null
+      void tick()
+    }, interval)
   }
 
   async function tick() {
@@ -52,31 +89,44 @@ export function usePolling<T>(options: PollingOptions<T>) {
     }
   }
 
-  /**
-   * 依据已加载的数据恢复轮询（刷新或切换筛选后由首次加载结果驱动）。
-   * 会作废在途请求，避免旧筛选的响应覆盖新列表。
-   */
+  function start() {
+    if (disposed) return
+    clearTimer()
+    void tick()
+  }
+
+  function stop() {
+    ticket += 1
+    clearTimer()
+    setActive(false)
+  }
+
   function resume(data: T) {
     if (disposed) return
     ticket += 1
     schedule(options.interval(data))
   }
 
-  /** 立即拉取一次并进入轮询。 */
-  function start() {
-    disposed = false
-    clearTimer()
-    void tick()
-  }
-
-  /** 停止轮询并丢弃在途响应。 */
-  function stop() {
+  function dispose() {
     disposed = true
-    ticket += 1
-    clearTimer()
-    active.value = false
+    stop()
   }
 
-  onBeforeUnmount(stop)
-  return { active, start, stop, resume }
+  return { start, stop, resume, dispose, isActive: () => active }
+}
+
+/**
+ * Vue 组合式轮询：数据驱动间隔、卸载自动销毁。
+ * 组件内需要「关闭后重新打开继续轮询」时用 stop/resume，不要依赖重新创建。
+ */
+export function usePolling<T>(options: PollingOptions<T>) {
+  const active = ref(false)
+  const poller = createPoller<T>({
+    ...options,
+    onActiveChange: (value) => {
+      active.value = value
+    },
+  })
+  onBeforeUnmount(poller.dispose)
+  return { active, start: poller.start, stop: poller.stop, resume: poller.resume }
 }

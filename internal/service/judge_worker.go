@@ -68,7 +68,7 @@ func NewJudgeQueue(db *gorm.DB, store *filestore.Store, cipher *crypto.Cipher, e
 func (q *JudgeQueue) Start() error {
 	var err error
 	q.startOnce.Do(func() {
-		if err = q.RecoverTesting(context.Background()); err != nil {
+		if err = q.recoverStartup(context.Background()); err != nil {
 			return
 		}
 		for i := 0; i < q.workers; i++ {
@@ -77,9 +77,18 @@ func (q *JudgeQueue) Start() error {
 		}
 		q.wg.Add(1)
 		go q.orphanWatch()
-		q.Wake()
 	})
 	return err
+}
+
+// recoverStartup 把残留 TESTING 恢复为 QUEUED，并按 Worker 数唤醒，
+// 避免恢复出多个任务时只有一个 Worker 工作、其余等待巡检定时器。
+func (q *JudgeQueue) recoverStartup(ctx context.Context) error {
+	if err := q.RecoverTesting(ctx); err != nil {
+		return err
+	}
+	q.wakeMany(q.workers)
+	return nil
 }
 
 // Shutdown 取消全部 Worker（在途任务保留 TESTING，不写超时终态）。
@@ -91,10 +100,16 @@ func (q *JudgeQueue) Shutdown() {
 func (q *JudgeQueue) Wait() { q.wg.Wait() }
 
 // Wake 非阻塞唤醒一个空闲 Worker；缓冲容量等于 Worker 数，批量入队不会退化成串行。
-func (q *JudgeQueue) Wake() {
-	select {
-	case q.wake <- struct{}{}:
-	default:
+func (q *JudgeQueue) Wake() { q.wakeMany(1) }
+
+// wakeMany 唤醒至多 n 个 Worker（受缓冲容量限制，超出部分由巡检兜底）。
+func (q *JudgeQueue) wakeMany(n int) {
+	for i := 0; i < n; i++ {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+			return
+		}
 	}
 }
 
@@ -141,7 +156,7 @@ func (q *JudgeQueue) orphanWatch() {
 		case <-q.ctx.Done():
 			return
 		case <-ticker.C:
-			affected, err := q.ResetOrphans(q.ctx)
+			affected, err := q.handleOrphans(q.ctx)
 			if err != nil {
 				if q.ctx.Err() == nil {
 					slog.Error("重置卡死评测任务失败", "error", err)
@@ -150,7 +165,6 @@ func (q *JudgeQueue) orphanWatch() {
 			}
 			if affected > 0 {
 				slog.Warn("已重置卡死的评测任务", "count", affected)
-				q.Wake()
 			}
 		}
 	}
@@ -187,6 +201,18 @@ func (q *JudgeQueue) RecoverTesting(ctx context.Context) error {
 	return q.db.WithContext(ctx).Exec(`UPDATE submissions
 		SET test_status = ?, queued_at = COALESCE(queued_at, NOW()), updated_at = NOW()
 		WHERE test_status = ?`, model.TestStatusQueued, model.TestStatusTesting).Error
+}
+
+// handleOrphans 重置卡死任务并按恢复数量唤醒多个 Worker。
+func (q *JudgeQueue) handleOrphans(ctx context.Context) (int64, error) {
+	affected, err := q.ResetOrphans(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if affected > 0 {
+		q.wakeMany(int(affected))
+	}
+	return affected, nil
 }
 
 // ResetOrphans 重置卡死任务并递增 run_seq，使旧 Worker 的写回必然 RowsAffected == 0。

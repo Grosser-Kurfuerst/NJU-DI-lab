@@ -34,6 +34,19 @@ const totalScore = computed(() => {
   return items.reduce((sum, item) => sum + item.score, 0)
 })
 
+// 未产生有效成绩时只显示占位符，绝不展示 0/0。
+const scoreMain = computed(() => {
+  const current = result.value
+  if (!current || current.valid_run_seq === null) return '-'
+  return `${current.auto_score}`
+})
+
+const scoreTotal = computed(() => {
+  const current = result.value
+  if (!current || current.valid_run_seq === null) return ''
+  return `/ ${totalScore.value}`
+})
+
 const passedCount = computed(
   () => (result.value?.validation_results ?? []).filter((item) => item.status === 'PASS').length,
 )
@@ -59,6 +72,17 @@ const items = computed<JudgeCheckItem[]>(() => {
   return onlyFailed.value ? all.filter((item) => item.status !== 'PASS') : all
 })
 
+// 明细仍在评测中时自行轮询（QUEUED 3s / TESTING 1s），完成后自动停止；
+// 关闭弹窗只 stop，不销毁调度器，重新打开时 load 会 resume。
+const polling = usePolling<JudgeResult>({
+  fetcher: () => getJudgeResult(props.submissionId as number),
+  interval: (data) => (isPendingStatus(data.test_status) ? pollingInterval(data.test_status) : null),
+  onData: (data) => {
+    result.value = data
+    emit('refreshed', data)
+  },
+})
+
 async function load() {
   if (props.submissionId === null) return
   loading.value = true
@@ -78,16 +102,6 @@ async function load() {
     if (props.submissionId === target) loading.value = false
   }
 }
-
-// 明细仍在评测中时自行轮询（QUEUED 3s / TESTING 1s），完成后自动停止。
-const polling = usePolling<JudgeResult>({
-  fetcher: () => getJudgeResult(props.submissionId as number),
-  interval: (data) => (isPendingStatus(data.test_status) ? pollingInterval(data.test_status) : null),
-  onData: (data) => {
-    result.value = data
-    emit('refreshed', data)
-  },
-})
 
 // 换提交或重新打开时重新拉取，避免展示上一次的明细。
 watch(
@@ -120,8 +134,8 @@ defineExpose({ reload: load })
         <div class="score-head">
           <div>
             <div class="score-value tabular">
-              {{ result.auto_score }}
-              <span class="score-total tabular">/ {{ totalScore }}</span>
+              {{ scoreMain }}
+              <span v-if="scoreTotal" class="score-total tabular">{{ scoreTotal }}</span>
             </div>
             <div class="score-meta">
               {{ statusLabel[result.test_status] ?? result.test_status }} · run_seq {{ result.run_seq }}
@@ -143,7 +157,7 @@ defineExpose({ reload: load })
           :title="`系统级错误：${result.last_error}`"
         />
         <el-alert
-          v-else-if="validHint"
+          v-if="validHint"
           class="modal-tip"
           type="warning"
           :closable="false"

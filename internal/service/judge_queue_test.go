@@ -265,6 +265,75 @@ func TestJudgeOfflineCsvIsolationBetweenGroups(t *testing.T) {
 	}
 }
 
+// TestJudgeStartupRecoveryWakesAllWorkers 验证启动恢复按 Worker 数批量唤醒。
+func TestJudgeStartupRecoveryWakesAllWorkers(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	const tasks = 3
+	for i := 0; i < tasks; i++ {
+		sub := e.submitOffline(t, exp.ID, "")
+		if _, err := e.svc.RunJudge(e.ctx, e.userID, false, sub.ID); err != nil {
+			t.Fatalf("入队失败: %v", err)
+		}
+	}
+	// 模拟崩溃前已被领取但未写回的任务。
+	for i := 0; i < tasks; i++ {
+		if _, ok, err := e.queue.claimOne(e.ctx); err != nil || !ok {
+			t.Fatalf("领取失败: %v/%v", ok, err)
+		}
+	}
+	// 清空领取阶段的唤醒信号，单独观察启动恢复的唤醒数量。
+	drainWake(e.queue)
+	if err := e.queue.recoverStartup(e.ctx); err != nil {
+		t.Fatalf("启动恢复失败: %v", err)
+	}
+	if got := len(e.queue.wake); got != e.queue.workers {
+		t.Fatalf("启动恢复应按 Worker 数唤醒（%d），实际 %d", e.queue.workers, got)
+	}
+}
+
+// TestJudgeOrphanResetWakesManyWorkers 验证批量孤儿恢复按恢复数量唤醒多个 Worker。
+func TestJudgeOrphanResetWakesManyWorkers(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	const tasks = 3
+	ids := make([]int64, 0, tasks)
+	for i := 0; i < tasks; i++ {
+		sub := e.submitOffline(t, exp.ID, "")
+		ids = append(ids, sub.ID)
+		if _, err := e.svc.RunJudge(e.ctx, e.userID, false, sub.ID); err != nil {
+			t.Fatalf("入队失败: %v", err)
+		}
+	}
+	for i := 0; i < tasks; i++ {
+		if _, ok, err := e.queue.claimOne(e.ctx); err != nil || !ok {
+			t.Fatalf("领取失败: %v/%v", ok, err)
+		}
+	}
+	drainWake(e.queue)
+	for _, id := range ids {
+		e.backdateStarted(t, id, 61)
+	}
+	affected, err := e.queue.handleOrphans(e.ctx)
+	if err != nil || affected != tasks {
+		t.Fatalf("应重置 %d 个孤儿任务，实际 %d/%v", tasks, affected, err)
+	}
+	if got := len(e.queue.wake); got != tasks {
+		t.Fatalf("孤儿恢复应按恢复数量唤醒（%d），实际 %d", tasks, got)
+	}
+}
+
+// drainWake 清空唤醒信号，便于单独断言。
+func drainWake(q *JudgeQueue) {
+	for {
+		select {
+		case <-q.wake:
+		default:
+			return
+		}
+	}
+}
+
 // TestJudgeQueueWakesAllIdleWorkers 验证批量入队的唤醒信号不会合并成一个信号。
 func TestJudgeQueueWakesAllIdleWorkers(t *testing.T) {
 	e := newJudgeEnv(t)

@@ -15,6 +15,7 @@ import {
   pingView,
   sameCredentials,
 } from '../src/utils/clickHousePing.ts'
+import { createPoller } from '../src/composables/usePolling.ts'
 import {
   isJudgeTerminal,
   isPendingStatus,
@@ -203,6 +204,111 @@ const reviewed = { test_status: 'PASSED', auto_score: 30, valid_run_seq: 2, grad
 check('批阅固化分与最新评测分分开标注', scoreView(reviewed).note.includes('批阅固化 28'))
 const latest = { test_status: 'PARTIAL_PASSED', auto_score: 20, valid_run_seq: 3, graded_auto_score: null, reviewed_at: null }
 check('最新重测分标注来源', scoreView(latest).main === '20' && scoreView(latest).note === '最新评测')
+
+console.log('轮询生命周期（假时钟驱动真实调度器）')
+function fakeClock() {
+  let now = 0
+  let nextId = 1
+  const timers = new Map()
+  const clock = {
+    scheduled: [],
+    api: {
+      setTimeout(callback, ms) {
+        const id = nextId++
+        clock.scheduled.push(ms)
+        timers.set(id, { at: now + ms, callback, ms })
+        return id
+      },
+      clearTimeout(id) {
+        timers.delete(id)
+      },
+    },
+    pending() {
+      return timers.size
+    },
+    advance(ms) {
+      const target = now + ms
+      for (;;) {
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.at <= target)
+          .sort((a, b) => a[1].at - b[1].at)[0]
+        if (!due) break
+        const [id, timer] = due
+        timers.delete(id)
+        now = timer.at
+        timer.callback()
+      }
+      now = target
+    },
+  }
+  return clock
+}
+
+async function flush() {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+{
+  const clock = fakeClock()
+  const responses = ['QUEUED', 'TESTING', 'PASSED']
+  const seen = []
+  let fetches = 0
+  const poller = createPoller(
+    {
+      fetcher: async () => {
+        fetches += 1
+        return { status: responses[Math.min(fetches - 1, responses.length - 1)] }
+      },
+      interval: (data) => pollingInterval(data.status),
+      onData: (data) => seen.push(data.status),
+    },
+    clock.api,
+  )
+  poller.start()
+  await flush()
+  check('start 立即拉取一次', fetches === 1 && seen[0] === 'QUEUED')
+  check('QUEUED 排程 3s', clock.scheduled[0] === 3000 && poller.isActive())
+  clock.advance(3000)
+  await flush()
+  check('TESTING 排程 1s', clock.scheduled[1] === 1000 && seen[1] === 'TESTING')
+  clock.advance(1000)
+  await flush()
+  check('终态停止轮询', seen[2] === 'PASSED' && clock.pending() === 0 && !poller.isActive())
+
+  poller.stop()
+  check('stop 后无残留定时器', clock.pending() === 0)
+
+  poller.resume({ status: 'TESTING' })
+  check('resume 按 TESTING 恢复 1s 轮询', clock.pending() === 1 && poller.isActive())
+  clock.advance(1000)
+  await flush()
+  check('resume 后继续拉取', fetches === 4)
+  poller.stop()
+
+  let resolveStale = null
+  const stalePoller = createPoller(
+    {
+      fetcher: () => new Promise((resolve) => {
+        resolveStale = resolve
+      }),
+      interval: () => 1000,
+      onData: () => {
+        throw new Error('过期响应不应回调')
+      },
+    },
+    clock.api,
+  )
+  stalePoller.start()
+  stalePoller.stop()
+  resolveStale({ status: 'TESTING' })
+  await flush()
+  check('stop 后丢弃在途响应', clock.pending() === 0 && !stalePoller.isActive())
+
+  stalePoller.dispose()
+  stalePoller.resume({ status: 'QUEUED' })
+  stalePoller.start()
+  check('dispose 后不可恢复', clock.pending() === 0 && !stalePoller.isActive())
+}
 
 if (failures > 0) {
   console.error(`\n${failures} 项校验失败`)
