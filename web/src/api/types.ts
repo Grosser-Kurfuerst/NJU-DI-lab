@@ -283,6 +283,12 @@ export interface TestUnit {
   updated_at: string
 }
 
+export interface ClickHouseCredentials {
+  database: string
+  username: string
+  password: string
+}
+
 export interface ClickHousePingRequest {
   database: string
   username: string

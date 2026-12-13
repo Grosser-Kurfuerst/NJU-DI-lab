@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "verify:m3-ui": "node scripts/verify-m3-ui.mjs"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

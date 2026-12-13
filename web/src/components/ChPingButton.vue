@@ -1,34 +1,48 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from 'vue'
+import { computed, onUnmounted, reactive, ref } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { Connection } from '@element-plus/icons-vue'
 import { pingClickHouse } from '@/api/judge'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
-import type { ClickHousePingResult } from '@/api/types'
+import { buildPingRequest, isStaleResponse, pingView } from '@/utils/clickHousePing'
+import type { ClickHouseCredentials, ClickHousePingResult } from '@/api/types'
 
 const props = withDefaults(
   defineProps<{
     experimentId?: number
-    defaultDatabase?: string
-    defaultUsername?: string
+    /** 共享凭据：传入时由父组件持有并双向同步，未传入时组件内部维护。 */
+    credentials?: ClickHouseCredentials
     compact?: boolean
   }>(),
-  { defaultDatabase: 'default', defaultUsername: 'default', compact: false },
+  { compact: false },
 )
 
 const emit = defineEmits<{
-  /** 预检通过后回传凭据，供提交表单复用。 */
-  (e: 'passed', value: { database: string; username: string; password: string }): void
+  'update:credentials': [ClickHouseCredentials]
 }>()
 
-const database = ref(props.defaultDatabase)
-const username = ref(props.defaultUsername)
-const password = ref('')
+// MyEnv 入口不传 credentials，使用组件内部状态；SubmitDialog 入口与提交表单共享同一份对象。
+const localCredentials = reactive<ClickHouseCredentials>({
+  database: 'default',
+  username: 'default',
+  password: '',
+})
+
+const current = computed<ClickHouseCredentials>(() => props.credentials ?? localCredentials)
+
 const result = ref<ClickHousePingResult | null>(null)
 const pinging = ref(false)
 const cooldown = ref(0)
 let cooldownTimer: number | undefined
+
+function updateCredential(field: keyof ClickHouseCredentials, value: string) {
+  const next: ClickHouseCredentials = { ...current.value, [field]: value }
+  if (props.credentials) emit('update:credentials', next)
+  else Object.assign(localCredentials, next)
+  // 凭据一旦变化，之前的预检结论立即失效，避免展示过期成功状态。
+  result.value = null
+}
 
 function startCooldown(seconds: number) {
   cooldown.value = seconds
@@ -61,35 +75,32 @@ const stageLabel = computed(() => {
   }
 })
 
-const missingHint = computed(() => {
-  const missing = result.value?.missing_tables ?? []
-  if (missing.length === 0) return ''
-  return `缺失 ${missing.length} 张表：${missing.join('、')}`
-})
+const view = computed(() => pingView(result.value))
+const missingTables = computed(() => result.value?.missing_tables ?? [])
+const resultState = computed(() => view.value.state)
 
 async function ping() {
   if (pinging.value || cooldown.value > 0) return
-  if (!database.value.trim() || !username.value.trim()) {
+  const snapshot: ClickHouseCredentials = { ...current.value }
+  if (!snapshot.database.trim() || !snapshot.username.trim()) {
     ElMessage.error('请填写 ClickHouse 数据库名与用户名')
     return
   }
   pinging.value = true
   result.value = null
   try {
-    result.value = await pingClickHouse({
-      database: database.value.trim(),
-      username: username.value.trim(),
-      password: password.value,
-      experiment_id: props.experimentId,
-    })
-    if (result.value.ok) {
-      ElMessage.success(result.value.stage === 'TABLES' ? '预检通过，表名核对完成' : '预检通过，ClickHouse 可访问')
-      emit('passed', {
-        database: database.value.trim(),
-        username: username.value.trim(),
-        password: password.value,
-      })
+    const response = await pingClickHouse(buildPingRequest(props.experimentId, snapshot))
+    // 等待期间学生改过凭据时丢弃旧响应，绝不覆盖当前输入。
+    if (isStaleResponse(snapshot, current.value)) return
+    result.value = response
+    if (!response.ok) return
+    if (pingView(response).state === 'warn') {
+      ElMessage.warning(
+        `预检通过但缺少 ${response.missing_tables!.length} 张预期表（命中 ${response.matched_count}/${response.total_expected}）`,
+      )
+      return
     }
+    ElMessage.success(response.stage === 'TABLES' ? '预检通过，表名核对完成' : '预检通过，ClickHouse 可访问')
   } catch (error) {
     if (isForbiddenHandled(error)) return
     if (axios.isAxiosError(error) && error.response?.status === 429) {
@@ -110,23 +121,40 @@ onUnmounted(() => window.clearInterval(cooldownTimer))
 <template>
   <div class="ch-ping" :class="{ compact }">
     <div class="ch-ping-form">
-      <el-input v-model="database" placeholder="ClickHouse 数据库" class="ch-input" />
-      <el-input v-model="username" placeholder="用户名" class="ch-input" />
-      <el-input v-model="password" type="password" show-password placeholder="密码" class="ch-input" />
+      <el-input
+        :model-value="current.database"
+        placeholder="ClickHouse 数据库"
+        class="ch-input"
+        @update:model-value="updateCredential('database', $event)"
+      />
+      <el-input
+        :model-value="current.username"
+        placeholder="用户名"
+        class="ch-input"
+        @update:model-value="updateCredential('username', $event)"
+      />
+      <el-input
+        :model-value="current.password"
+        type="password"
+        show-password
+        placeholder="密码"
+        class="ch-input"
+        @update:model-value="updateCredential('password', $event)"
+      />
       <el-button type="primary" plain :icon="Connection" :loading="pinging" :disabled="cooldown > 0" @click="ping">
         {{ buttonText }}
       </el-button>
     </div>
 
-    <div v-if="result" class="ch-ping-result" :class="result.ok ? 'ok' : 'bad'">
+    <div v-if="result" class="ch-ping-result" :class="resultState">
       <div class="ch-ping-head">
-        <span class="ch-ping-stage">{{ result.ok ? '预检通过' : '预检失败' }} · {{ stageLabel }}</span>
+        <span class="ch-ping-stage">{{ view.title }} · {{ stageLabel }}</span>
         <span v-if="result.version" class="ch-ping-meta mono">v{{ result.version }}</span>
         <span v-if="result.stage === 'TABLES'" class="ch-ping-meta">
           命中 {{ result.matched_count }}/{{ result.total_expected }} 张预期表
         </span>
       </div>
-      <p v-if="missingHint" class="ch-ping-line">{{ missingHint }}</p>
+      <p v-if="missingTables.length" class="ch-ping-line warn-line">{{ view.missingText }}</p>
       <p v-if="result.message" class="ch-ping-line mono">{{ result.message }}</p>
       <p v-if="result.hint" class="ch-ping-line hint">{{ result.hint }}</p>
     </div>
@@ -168,6 +196,11 @@ onUnmounted(() => window.clearInterval(cooldownTimer))
   background: #f0fdf4;
 }
 
+.ch-ping-result.warn {
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+
 .ch-ping-result.bad {
   border-color: #fecaca;
   background: #fef2f2;
@@ -194,6 +227,10 @@ onUnmounted(() => window.clearInterval(cooldownTimer))
   margin: 2px 0 0;
   color: var(--ink-secondary);
   word-break: break-all;
+}
+
+.ch-ping-line.warn-line {
+  color: #b45309;
 }
 
 .ch-ping-line.hint {

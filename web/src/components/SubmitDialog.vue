@@ -5,7 +5,14 @@ import { UploadFilled } from '@element-plus/icons-vue'
 import { submitExperiment } from '@/api/submission'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import ChPingButton from '@/components/ChPingButton.vue'
-import type { ExperimentDetail, SubmissionSpec } from '@/api/types'
+import {
+  checkCodeFile,
+  checkOfflineFile,
+  checkReportFile,
+  checkWatermarkFile,
+  type FileCheck,
+} from '@/utils/submissionUpload'
+import type { ClickHouseCredentials, ExperimentDetail, SubmissionSpec } from '@/api/types'
 
 const props = defineProps<{ modelValue: boolean; experiment: ExperimentDetail }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; submitted: [number] }>()
@@ -25,14 +32,18 @@ const supportsOffline = computed(
   () => !pureManual.value && (spec.value?.eval_mode === 'OFFLINE' || spec.value?.eval_mode === 'BOTH'),
 )
 
+// 在线提交的 ClickHouse 凭据由本组件持有，预检组件通过 v-model 共用同一份对象。
+const chCredentials = reactive<ClickHouseCredentials>({
+  database: 'default',
+  username: 'default',
+  password: '',
+})
+
 const form = reactive({
   mode: 'OFFLINE' as 'ONLINE' | 'OFFLINE',
   report: null as File | null,
   code: null as File | null,
   watermark: null as File | null,
-  chDatabase: 'default',
-  chUsername: 'default',
-  chPassword: '',
 })
 
 const offlineFiles = reactive<Record<string, File | null>>({})
@@ -47,7 +58,9 @@ watch(
     form.report = null
     form.code = null
     form.watermark = null
-    form.chPassword = ''
+    chCredentials.database = 'default'
+    chCredentials.username = 'default'
+    chCredentials.password = ''
     progress.value = 0
     for (const slot of spec.value?.offline_slots ?? []) {
       offlineFiles[slot.slot_key] = null
@@ -61,7 +74,7 @@ const offlineActive = computed(() => form.mode === 'OFFLINE' && supportsOffline.
 const canSubmit = computed(() => {
   if (!form.report || !form.code) return false
   if (spec.value?.requires_watermark && !form.watermark) return false
-  if (onlineActive.value && (!form.chDatabase.trim() || !form.chUsername.trim())) return false
+  if (onlineActive.value && (!chCredentials.database.trim() || !chCredentials.username.trim())) return false
   if (offlineActive.value) {
     for (const slot of spec.value?.offline_slots ?? []) {
       if (slot.required && !offlineFiles[slot.slot_key]) return false
@@ -70,14 +83,47 @@ const canSubmit = computed(() => {
   return true
 })
 
+function reject(check: FileCheck) {
+  if (!check.ok && check.message) ElMessage.error(check.message)
+}
+
 function pickFile(field: 'report' | 'code' | 'watermark', event: Event) {
   const input = event.target as HTMLInputElement
-  form[field] = input.files?.[0] || null
+  const file = input.files?.[0] || null
+  form[field] = null
+  if (input) input.value = ''
+  if (!file) return
+  const check =
+    field === 'report'
+      ? checkReportFile(spec.value, file)
+      : field === 'code'
+        ? checkCodeFile(spec.value, file)
+        : checkWatermarkFile(spec.value, file)
+  if (!check.ok) {
+    reject(check)
+    return
+  }
+  form[field] = file
+}
+
+function offlineTotalBytes() {
+  return Object.values(offlineFiles).reduce((sum, file) => sum + (file?.size ?? 0), 0)
 }
 
 function pickOffline(slotKey: string, event: Event) {
   const input = event.target as HTMLInputElement
-  offlineFiles[slotKey] = input.files?.[0] || null
+  const file = input.files?.[0] || null
+  if (input) input.value = ''
+  const previous = offlineFiles[slotKey]
+  offlineFiles[slotKey] = null
+  if (!file) return
+  const totalWithoutPrevious = offlineTotalBytes() - (previous?.size ?? 0)
+  const check = checkOfflineFile(spec.value, file, totalWithoutPrevious)
+  if (!check.ok) {
+    reject(check)
+    return
+  }
+  offlineFiles[slotKey] = file
 }
 
 function fileSizeHint(file: File | null, maxMB: number) {
@@ -105,9 +151,9 @@ async function submit() {
         report: form.report!,
         code: form.code!,
         watermark: form.watermark,
-        chDatabase: form.chDatabase,
-        chUsername: form.chUsername,
-        chPassword: form.chPassword,
+        chDatabase: chCredentials.database,
+        chUsername: chCredentials.username,
+        chPassword: chCredentials.password,
         offlineCSV: offlineActive.value ? offlineCSV : {},
       },
       (percent) => (progress.value = percent),
@@ -180,24 +226,11 @@ async function submit() {
           </el-form-item>
 
           <template v-if="onlineActive">
-            <el-form-item label="ClickHouse 连接信息">
-              <div class="ch-form">
-                <el-input v-model="form.chDatabase" placeholder="数据库名" />
-                <el-input v-model="form.chUsername" placeholder="用户名" />
-                <el-input v-model="form.chPassword" type="password" show-password placeholder="密码" />
-              </div>
-            </el-form-item>
+            <!-- 凭据只保留这一套输入，预检与正式提交共用同一份对象。 -->
             <ChPingButton
               :experiment-id="experiment.id"
-              :default-database="form.chDatabase"
-              :default-username="form.chUsername"
-              @passed="
-                (credentials) => {
-                  form.chDatabase = credentials.database
-                  form.chUsername = credentials.username
-                  form.chPassword = credentials.password
-                }
-              "
+              :credentials="chCredentials"
+              @update:credentials="(next) => Object.assign(chCredentials, next)"
             />
           </template>
 
@@ -290,13 +323,6 @@ async function submit() {
   color: var(--ink-muted);
 }
 
-.ch-form {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  gap: 8px;
-  width: 100%;
-}
-
 .slot-columns {
   margin-top: 6px;
   font-size: 12px;
@@ -312,8 +338,7 @@ async function submit() {
 }
 
 @media (max-width: 768px) {
-  .file-grid,
-  .ch-form {
+  .file-grid {
     grid-template-columns: 1fr;
   }
 }
