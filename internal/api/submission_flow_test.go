@@ -618,8 +618,15 @@ func TestSubmitAfterDeadlineReturns40303(t *testing.T) {
 	}
 }
 
+// storedCHAuth 是测试侧独立声明的凭据持久化格式，用于校验实际写入的 JSON 字段。
+type storedCHAuth struct {
+	Database string `json:"database"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
 // decryptCHAuth 解密提交中保存的 ClickHouse 凭据，用于回归断言。
-func (e *testEnv) decryptCHAuth(t *testing.T, submissionID int64) service.CHCredential {
+func (e *testEnv) decryptCHAuth(t *testing.T, submissionID int64) storedCHAuth {
 	t.Helper()
 	var sub model.Submission
 	if err := e.db.First(&sub, submissionID).Error; err != nil {
@@ -632,7 +639,7 @@ func (e *testEnv) decryptCHAuth(t *testing.T, submissionID int64) service.CHCred
 	if err != nil {
 		t.Fatalf("解密凭据失败: %v", err)
 	}
-	var credential service.CHCredential
+	var credential storedCHAuth
 	if err := json.Unmarshal([]byte(plain), &credential); err != nil {
 		t.Fatalf("解析凭据失败: %v", err)
 	}

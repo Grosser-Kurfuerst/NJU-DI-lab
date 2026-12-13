@@ -95,6 +95,7 @@ func finalScoresTx(db *gorm.DB, experimentIDs []int64, userID int64,
 	if err := db.
 		Select("id", "experiment_id", "graded_auto_score", "manual_score", "bonus_score", "member_snapshot", "reviewed_at").
 		Where("experiment_id IN ? AND is_final = TRUE AND reviewed_at IS NOT NULL", experimentIDs).
+		Order("id ASC").
 		Find(&finals).Error; err != nil {
 		return nil, err
 	}

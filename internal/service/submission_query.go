@@ -123,8 +123,6 @@ func (s *SubmissionService) SubmissionFile(ctx context.Context, userID int64, st
 	}
 }
 
-// finalScores 按实验取当前正式且已批阅版本，折算该学生的个人最终成绩。
-// 与成绩导出复用同一 finalScoreForStudent 口径；未批阅的实验不出现在结果中。
 // submitterNames 批量读取提交人姓名（避免 N+1）。
 func (s *SubmissionService) submitterNames(ctx context.Context, submissions []model.Submission) (map[int64]string, error) {
 	ids := make([]int64, 0, len(submissions))
@@ -178,7 +176,7 @@ func (s *SubmissionService) scoreCaps(ctx context.Context, ids []int64) (map[int
 	return caps, nil
 }
 
-// toSubmissionDTO 转换为视图（个人最终成绩由 finalScores 统一折算）。
+// toSubmissionDTO 转换为视图；个人最终成绩由调用方按 finalScoresTx 结果填充。
 func toSubmissionDTO(sub *model.Submission, submitterName string) SubmissionDTO {
 	results := sub.ValidationResults
 	if results == nil {

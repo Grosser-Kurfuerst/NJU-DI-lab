@@ -73,9 +73,8 @@ func SubmissionCodeFormat(filename string) (string, [][]byte, bool) {
 	}
 }
 
-// CHCredential 是写入/读取 ch_auth_params_enc 的凭据结构，
-// 供提交加密、集成测试与后续评测策略复用。
-type CHCredential struct {
+// chCredentialPayload 是写入和读取 ch_auth_params_enc 的凭据结构。
+type chCredentialPayload struct {
 	Database string `json:"database"`
 	Username string `json:"username"`
 	Password string `json:"password"`
@@ -408,7 +407,7 @@ func inspectOfflineCSVFile(slotKey string, saved *filestore.Saved) (csvInspectio
 
 func (s *SubmissionService) encryptCHAuth(up *SubmissionUpload) (string, error) {
 	// 数据库名与用户名已在 HTTP 入口规范化，密码保持原始值。
-	body, err := json.Marshal(CHCredential{
+	body, err := json.Marshal(chCredentialPayload{
 		Database: up.CHDatabase,
 		Username: up.CHUsername,
 		Password: up.CHPassword,
