@@ -115,16 +115,16 @@ func (e *poolEnv) onlineUpload(t *testing.T) *SubmissionUpload {
 		return saved
 	}
 	return &SubmissionUpload{
-		UsedEvalMode: model.EvalModeOnline,
-		CHDatabase:   "di_lab",
-		CHUsername:   "default",
-		CHPassword:   "secret",
-		Report:       save("%PDF-1.4\nreport", ".pdf"),
-		ReportName:   "报告.pdf",
-		Code:         save("PK\x03\x04code", ".zip"),
-		CodeName:     "code.zip",
-		Watermark:    save("wm-a\n", ".txt"),
-		OfflineCSV:   map[string]*filestore.Saved{},
+		UsedEvalMode:   model.EvalModeOnline,
+		CHDatabase:     "di_lab",
+		CHUsername:     "default",
+		CHPassword:     "secret",
+		Report:         save("%PDF-1.4\nreport", ".pdf"),
+		ReportName:     "报告.pdf",
+		Code:           save("PK\x03\x04code", ".zip"),
+		CodeName:       "code.zip",
+		Watermark:      save("wm-a\n", ".txt"),
+		OfflineCSV:     map[string]*filestore.Saved{},
 		OfflineCSVName: map[string]string{},
 	}
 }
