@@ -99,13 +99,17 @@ func evalSetEquals(a Assertion, rows []Row) AssertionResult {
 			}
 		}
 	}
-
-	tolerance := toleranceOf(a.Tolerance)
 	for _, want := range a.ExpectedRows {
 		if len(want) != len(a.Columns) {
 			return failf("期望行列数 %d 与比对列数 %d 不一致", len(want), len(a.Columns))
 		}
 	}
+	// 多重集完全匹配要求两侧行数相等，提前失败可省去整轮增广匹配。
+	if len(rows) != len(a.ExpectedRows) {
+		return failf("结果行数 %d 与期望行数 %d 不一致", len(rows), len(a.ExpectedRows))
+	}
+
+	tolerance := toleranceOf(a.Tolerance)
 	// 无序多重集必须允许重分配：容差下贪心匹配会受结果行顺序影响，
 	// 因此用二分图增广路径（Kuhn 算法）求最大匹配，再核对是否全覆盖。
 	matchOf := make([]int, len(rows))
@@ -137,14 +141,20 @@ func evalSetEquals(a Assertion, rows []Row) AssertionResult {
 		}
 	}
 
-	extra := make([]string, 0, len(rows))
+	const maxExtraSamples = 3
+	extraCount := 0
+	extra := make([]string, 0, maxExtraSamples)
 	for i, row := range rows {
-		if matchOf[i] < 0 {
+		if matchOf[i] >= 0 {
+			continue
+		}
+		extraCount++
+		if len(extra) < maxExtraSamples {
 			extra = append(extra, describeRow(a.Columns, row))
 		}
 	}
-	if len(extra) > 0 {
-		return failf("结果存在 %d 行多余数据：%s", len(extra), strings.Join(extra, "；"))
+	if extraCount > 0 {
+		return failf("结果存在 %d 行多余数据：%s", extraCount, strings.Join(extra, "；"))
 	}
 	return passed()
 }
@@ -158,52 +168,97 @@ func rowMatches(columns []string, want []any, actual Row, tolerance float64) boo
 	return true
 }
 
-// cellEqual 按“期望类型决定比较语义”的规则比对单个单元格。
-func cellEqual(expected, actual any, tolerance float64) bool {
-	ok, _ := compareValues(expected, actual, tolerance)
-	return ok
+// cellIssueKind 是单元格不相等的原因类别，用于延迟构造诊断文本。
+type cellIssueKind int
+
+const (
+	issueExpectedNull cellIssueKind = iota
+	issueNotString
+	issueStringMismatch
+	issueBadExpectation
+	issueNotNumeric
+	issueOutOfTolerance
+)
+
+// cellIssue 描述一次单元格比较失败，仅在需要诊断时才格式化为字符串。
+type cellIssue struct {
+	kind      cellIssueKind
+	expected  any
+	actual    any
+	wantNum   float64
+	gotNum    float64
+	tolerance float64
 }
 
-// compareValues 返回是否相等与失败原因；字符串断言严格精确相等，数值断言按容差比较，
-// 期望值与实际值同为 NULL 时视为相等（NULL 与空串严格区分）。
-func compareValues(expected, actual any, tolerance float64) (bool, string) {
+// describe 输出与既有断言诊断一致的文本。
+func (m cellIssue) describe() string {
+	switch m.kind {
+	case issueExpectedNull:
+		return fmt.Sprintf("期望 NULL，实际为 %s", describeCell(m.actual))
+	case issueNotString:
+		return fmt.Sprintf("期望字符串 %s，实际为 %s（字符串断言不做数值换算）",
+			strconv.Quote(m.expected.(string)), describeCell(m.actual))
+	case issueStringMismatch:
+		return fmt.Sprintf("期望字符串 %s，实际为 %s",
+			strconv.Quote(m.expected.(string)), strconv.Quote(m.actual.(string)))
+	case issueBadExpectation:
+		return fmt.Sprintf("期望值 %s 既不是数值也不是字符串", describeCell(m.expected))
+	case issueNotNumeric:
+		return fmt.Sprintf("期望数值 %v，实际为 %s（不是合法数值）", m.wantNum, describeCell(m.actual))
+	default:
+		return fmt.Sprintf("期望数值 %v（容差 %v），实际为 %v", m.wantNum, m.tolerance, m.gotNum)
+	}
+}
+
+// compareCellValues 是唯一的单元格比较规则：字符串严格相等、数值按容差、NULL 只匹配 NULL。
+// 成功时不产生任何字符串分配与格式化开销，失败时返回可延迟格式化的原因。
+func compareCellValues(expected, actual any, tolerance float64) (bool, cellIssue) {
 	if expected == nil {
 		if actual == nil {
-			return true, ""
+			return true, cellIssue{}
 		}
-		return false, fmt.Sprintf("期望 NULL，实际为 %s", describeCell(actual))
+		return false, cellIssue{kind: issueExpectedNull, actual: actual}
 	}
 	if want, isString := expected.(string); isString {
 		got, actualIsString := actual.(string)
-		switch {
-		case !actualIsString:
-			return false, fmt.Sprintf("期望字符串 %s，实际为 %s（字符串断言不做数值换算）",
-				strconv.Quote(want), describeCell(actual))
-		case got != want:
-			return false, fmt.Sprintf("期望字符串 %s，实际为 %s", strconv.Quote(want), strconv.Quote(got))
+		if !actualIsString {
+			return false, cellIssue{kind: issueNotString, expected: expected, actual: actual}
 		}
-		return true, ""
+		if got != want {
+			return false, cellIssue{kind: issueStringMismatch, expected: expected, actual: actual}
+		}
+		return true, cellIssue{}
 	}
 	wantNum, ok := toNumber(expected)
 	if !ok {
-		return false, fmt.Sprintf("期望值 %s 既不是数值也不是字符串", describeCell(expected))
+		return false, cellIssue{kind: issueBadExpectation, expected: expected}
 	}
 	gotNum, ok := toNumber(actual)
 	if !ok {
-		return false, fmt.Sprintf("期望数值 %v，实际为 %s（不是合法数值）", wantNum, describeCell(actual))
+		return false, cellIssue{kind: issueNotNumeric, expected: expected, actual: actual, wantNum: wantNum}
 	}
 	if math.Abs(wantNum-gotNum) > tolerance {
-		return false, fmt.Sprintf("期望数值 %v（容差 %v），实际为 %v", wantNum, tolerance, gotNum)
+		return false, cellIssue{
+			kind: issueOutOfTolerance, expected: expected, actual: actual,
+			wantNum: wantNum, gotNum: gotNum, tolerance: tolerance,
+		}
 	}
-	return true, ""
+	return true, cellIssue{}
 }
 
+// cellEqual 仅做布尔比较，匹配过程不构造任何诊断文本。
+func cellEqual(expected, actual any, tolerance float64) bool {
+	ok, _ := compareCellValues(expected, actual, tolerance)
+	return ok
+}
+
+// compareCell 在失败时才格式化诊断，供 eq 等单值断言使用。
 func compareCell(label string, expected, actual any, tolerance float64) AssertionResult {
-	ok, reason := compareValues(expected, actual, tolerance)
+	ok, issue := compareCellValues(expected, actual, tolerance)
 	if ok {
 		return passed()
 	}
-	return failf("%s %s", label, reason)
+	return failf("%s %s", label, issue.describe())
 }
 
 // firstColumnValue 取首行指定列的原始值，区分缺列与空结果集。

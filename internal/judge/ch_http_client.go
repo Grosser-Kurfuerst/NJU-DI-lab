@@ -48,14 +48,19 @@ type Auth struct {
 }
 
 // ClickHouseError 描述受控查询的失败阶段与截断后的诊断原文。
+// 底层错误（连接、读写、context 取消等）通过 Unwrap 保留，便于 errors.Is 判定。
 type ClickHouseError struct {
 	Stage   string
 	Status  int
 	Message string
+	err     error
 }
 
 // Error 实现 error 接口。
 func (e *ClickHouseError) Error() string { return e.Message }
+
+// Unwrap 暴露底层错误，保留 context.Canceled / context.DeadlineExceeded 等错误链。
+func (e *ClickHouseError) Unwrap() error { return e.err }
 
 // ClickHouseClient 是仅走锁定 HTTP 端口的受控只读客户端：
 // 禁用代理与长连接、拒绝 3xx 跳转、限制响应字节数并强制 readonly=1。
@@ -94,7 +99,7 @@ func (c *ClickHouseClient) Query(ctx context.Context, endpoint Endpoint, auth Au
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), strings.NewReader(sql))
 	if err != nil {
-		return nil, &ClickHouseError{Stage: StageConnect, Message: "构造 ClickHouse 请求失败：" + err.Error()}
+		return nil, &ClickHouseError{Stage: StageConnect, Message: "构造 ClickHouse 请求失败：" + err.Error(), err: err}
 	}
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	req.Header.Set("X-ClickHouse-User", auth.Username)
@@ -105,7 +110,7 @@ func (c *ClickHouseClient) Query(ctx context.Context, endpoint Endpoint, auth Au
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, &ClickHouseError{Stage: StageConnect, Message: "无法连接 ClickHouse：" + err.Error()}
+		return nil, &ClickHouseError{Stage: StageConnect, Message: "无法连接 ClickHouse：" + err.Error(), err: err}
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -113,7 +118,10 @@ func (c *ClickHouseClient) Query(ctx context.Context, endpoint Endpoint, auth Au
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, chMaxResponseBytes+1))
 	if err != nil {
-		return nil, &ClickHouseError{Stage: StageConnect, Status: resp.StatusCode, Message: "读取 ClickHouse 响应失败：" + err.Error()}
+		return nil, &ClickHouseError{
+			Stage: StageConnect, Status: resp.StatusCode,
+			Message: "读取 ClickHouse 响应失败：" + err.Error(), err: err,
+		}
 	}
 	if len(body) > chMaxResponseBytes {
 		return nil, &ClickHouseError{

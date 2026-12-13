@@ -189,6 +189,71 @@ func TestClickHouseClientReportsConnectFailure(t *testing.T) {
 	}
 }
 
+func TestClickHouseClientPreservesContextErrors(t *testing.T) {
+	t.Run("已取消返回 context.Canceled", func(t *testing.T) {
+		endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}()
+		defer cancel()
+		_, err := NewClickHouseClient().Query(ctx, endpoint, testAuth(), "SELECT 1", nil)
+		if err == nil {
+			t.Fatal("取消后应返回错误")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("应保留 context.Canceled 错误链，实际 %v", err)
+		}
+	})
+
+	t.Run("超时返回 context.DeadlineExceeded", func(t *testing.T) {
+		endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		_, err := NewClickHouseClient().Query(ctx, endpoint, testAuth(), "SELECT 1", nil)
+		if err == nil {
+			t.Fatal("超时应返回错误")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("应保留 context.DeadlineExceeded 错误链，实际 %v", err)
+		}
+		if chErr := asClickHouseError(err); chErr == nil || chErr.Stage != StageConnect {
+			t.Fatalf("连接/读取阶段的超时应归为 CONNECT，实际 %+v", chErr)
+		}
+	})
+
+	t.Run("取消时预检给出取消提示", func(t *testing.T) {
+		endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}()
+		defer cancel()
+		result := NewPinger(NewClickHouseClient(), 3*time.Second).
+			Ping(ctx, PingRequest{Endpoint: endpoint, Auth: testAuth()})
+		if result.OK || !strings.Contains(result.Hint, "取消") {
+			t.Fatalf("取消应给出取消提示，实际 %+v", result)
+		}
+	})
+}
+
 func TestClickHouseClientHonorsContextDeadline(t *testing.T) {
 	endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, r *http.Request) {
 		select {

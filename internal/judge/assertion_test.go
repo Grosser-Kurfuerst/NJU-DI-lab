@@ -1,6 +1,7 @@
 package judge
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -242,7 +243,7 @@ func TestSetEqualsMultisetSemantics(t *testing.T) {
 				{"table_name": "t", "row_count": int64(1)},
 			},
 			want:     false,
-			contains: "找不到期望行",
+			contains: "行数",
 		},
 		{
 			name: "多余实际行判失败",
@@ -254,7 +255,7 @@ func TestSetEqualsMultisetSemantics(t *testing.T) {
 				{"table_name": "t2", "row_count": int64(2)},
 			},
 			want:     false,
-			contains: "多余数据",
+			contains: "行数",
 		},
 		{
 			name: "前导零字符串不等同数值",
@@ -298,7 +299,7 @@ func TestSetEqualsMultisetSemantics(t *testing.T) {
 			}},
 			rows:     nil,
 			want:     false,
-			contains: "找不到期望行",
+			contains: "行数",
 		},
 		{
 			name:     "缺少期望行",
@@ -444,4 +445,32 @@ func TestDualModeConsistency(t *testing.T) {
 			t.Fatalf("双模非空核验不一致: online=%v offline=%v", online.Passed, offline.Passed)
 		}
 	})
+}
+
+// benchSetEqualsRows 构造单列倒序数据，最终必须完全匹配（覆盖大量候选比较）。
+func benchSetEqualsRows(n int) (Assertion, []Row) {
+	expected := make([][]any, 0, n)
+	for i := n; i >= 1; i-- {
+		expected = append(expected, []any{float64(i)})
+	}
+	rows := make([]Row, 0, n)
+	for i := 1; i <= n; i++ {
+		rows = append(rows, Row{"v": strconv.Itoa(i)})
+	}
+	return Assertion{Op: OpSetEquals, Columns: []string{"v"}, ExpectedRows: expected}, rows
+}
+
+// BenchmarkSetEquals100 与 BenchmarkSetEquals1000 记录无序多重集匹配的内存分配趋势。
+func BenchmarkSetEquals100(b *testing.B)  { benchmarkSetEquals(b, 100) }
+func BenchmarkSetEquals1000(b *testing.B) { benchmarkSetEquals(b, 1000) }
+
+func benchmarkSetEquals(b *testing.B, n int) {
+	assertion, rows := benchSetEqualsRows(n)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if res := EvaluateAssertion(assertion, rows); !res.Passed {
+			b.Fatalf("期望通过，实际失败: %s", res.Message)
+		}
+	}
 }

@@ -13,6 +13,7 @@ const (
 	hintConnect  = "请排查容器内 ClickHouse 是否已启动且配置 listen_host 0.0.0.0"
 	hintReadonly = "若使用自建只读账号，请将 users.xml 中 readonly 设为 2 或改用 default 账号"
 	hintDeadline = "预检超过 3 秒预算，请确认 ClickHouse 负载与网络后重试"
+	hintCanceled = "请求已取消，请重新发起预检"
 )
 
 // PingRequest 是一次同步预检的输入。
@@ -97,17 +98,20 @@ func (p *Pinger) Ping(ctx context.Context, req PingRequest) PingResult {
 // failureResult 把查询错误映射为对应阶段的诊断，并给出可操作提示。
 func failureResult(err error, defaultStage, version string) PingResult {
 	stage := defaultStage
-	hint := ""
 	message := err.Error()
-	chErr := asClickHouseError(err)
-	// 预算耗尽时连接本身未必有问题，不再提示排查 listen_host。
-	if errors.Is(err, context.DeadlineExceeded) || (chErr != nil && strings.Contains(chErr.Message, context.DeadlineExceeded.Error())) {
+	// 取消与超时通过错误链判定，不依赖 Context 错误文本。
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
 		if defaultStage == StageAuth {
+			// 认证探活阶段的超时通常意味着连接迟迟未建立。
 			stage = StageConnect
 		}
 		return PingResult{OK: false, Stage: stage, Version: version, Message: message, Hint: hintDeadline}
+	case errors.Is(err, context.Canceled):
+		return PingResult{OK: false, Stage: stage, Version: version, Message: message, Hint: hintCanceled}
 	}
-	if chErr != nil {
+	hint := ""
+	if chErr := asClickHouseError(err); chErr != nil {
 		if chErr.Stage == StageConnect {
 			stage = StageConnect
 			hint = hintConnect
