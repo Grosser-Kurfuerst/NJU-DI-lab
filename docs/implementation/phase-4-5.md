@@ -59,7 +59,11 @@ njudilab/
 │   ├── service/
 │   │   ├── experiment_service.go            # Update 补齐锁序与规则兼容性复核；Get 附带脱敏 submission_spec
 │   │   ├── testunit_service.go              # TestUnit CRUD、同构校验、不可变快照落库与已绑实验复核
-│   │   ├── submission_service.go            # 双模提交、事务内复核归属/截止、统一 RecomputeFinalSubmissionTx
+│   │   ├── submission_service.go            # SubmissionService 定义、提交事务编排（锁序、归属/截止复核）与残留清扫
+│   │   ├── submission_upload.go             # 提交规格、上传检查（CSV 一次解析）、凭据加密与文件发布
+│   │   ├── submission_query.go              # 提交详情/历史查询、DTO 转换与个人成绩读取
+│   │   ├── submission_final.go              # 统一 RecomputeFinalSubmissionTx、正式版选取与成绩折算
+│   │   ├── submission_group_protector.go    # 提交历史保护器与并集保护器（M3 保护小组不被解锁/解散）
 │   │   ├── review_service.go                # 全量小组进度、set-final、带 run_seq+终态批阅、conflict_resolutions
 │   │   └── grade_export_service.go          # REPEATABLE READ 事务内 course_roster 左连接导出与双归属复核
 │   └── api/

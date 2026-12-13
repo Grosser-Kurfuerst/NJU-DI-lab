@@ -133,6 +133,10 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, gr
 		if err != nil {
 			return err
 		}
+		if txMode != mode {
+			// 实验评测模式在上传期间发生变更：凭据与文件组合已与新模式不匹配，要求重新提交。
+			return response.Conflict(response.CodeOwnershipConflict, "实验评测模式已变更，请刷新后重新提交")
+		}
 		// 用最新规则复核上传内容；文件已在事务外解析，这里不再读文件。
 		if err := verifyUploadContent(inspection, currentSpec, txMode, up); err != nil {
 			return err

@@ -811,3 +811,36 @@ func mustExperimentTestUnitID(t *testing.T, e *submissionEnv, experimentID int64
 	}
 	return row.TestUnitID
 }
+
+// TestGroupSubmissionsExposesCorruptedReviewedScore 验证已批阅但缺固化字段的数据异常会向上暴露，
+// 不会静默回退实时分或被当作 0 分。
+func TestGroupSubmissionsExposesCorruptedReviewedScore(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	created, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewedAt := time.Now()
+	if err := e.db.Model(&model.Submission{}).Where("id = ?", created.ID).Updates(map[string]any{
+		"reviewed_at": reviewedAt, "manual_score": 10.0, "is_final": true,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal([]model.MemberSnapshot{{UserID: e.userID, Weight: 1, Offset: 0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Exec("UPDATE submissions SET member_snapshot = ?::jsonb WHERE id = ?",
+		string(snapshot), created.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = e.subs.GroupSubmissions(e.ctx, e.userID, &exp.ID)
+	if err == nil {
+		t.Fatal("缺少固化客观分时应返回数据异常")
+	}
+	if !strings.Contains(err.Error(), "graded_auto_score") {
+		t.Fatalf("错误信息应指明缺失字段，实际 %q", err.Error())
+	}
+}

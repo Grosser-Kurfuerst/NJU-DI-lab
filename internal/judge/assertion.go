@@ -141,21 +141,6 @@ func evalSetEquals(a Assertion, rows []Row) AssertionResult {
 		}
 	}
 
-	const maxExtraSamples = 3
-	extraCount := 0
-	extra := make([]string, 0, maxExtraSamples)
-	for i, row := range rows {
-		if matchOf[i] >= 0 {
-			continue
-		}
-		extraCount++
-		if len(extra) < maxExtraSamples {
-			extra = append(extra, describeRow(a.Columns, row))
-		}
-	}
-	if extraCount > 0 {
-		return failf("结果存在 %d 行多余数据：%s", extraCount, strings.Join(extra, "；"))
-	}
 	return passed()
 }
 

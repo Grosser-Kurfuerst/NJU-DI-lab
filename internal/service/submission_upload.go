@@ -272,12 +272,7 @@ func inspectUpload(spec *SubmissionSpecDTO, mode string, up *SubmissionUpload) (
 // verifyUploadContent 在事务内按最新规则复核上传内容，复用事务外的解析结果。
 // 覆盖模式与文件组合、必传槽位、必选列与行数上限，不再读取文件。
 func verifyUploadContent(ins *uploadInspection, spec *SubmissionSpecDTO, mode string, up *SubmissionUpload) error {
-	if up.Report == nil {
-		return response.BadRequest("缺少实验报告 PDF")
-	}
-	if up.Code == nil {
-		return response.BadRequest("缺少源码压缩包")
-	}
+	// 报告与源码的存在性已由 inspectUpload 保证，此处只复核规则相关条件。
 	if spec.PureManual {
 		if up.Watermark != nil {
 			return response.BadRequest("纯人工批阅实验不接受水印文件")
@@ -444,6 +439,8 @@ func (s *SubmissionService) publishSubmissionFiles(tx *gorm.DB, dir filestore.Su
 	}
 	// 在线与纯人工提交不发布离线 CSV；离线槽位必须已在规则中声明。
 	if mode == model.EvalModeOffline && !spec.PureManual && len(up.OfflineCSV) > 0 {
+		// 这里的白名单是路径安全兜底：slotKey 参与正式文件路径拼接，
+		// 即使规则复核遗漏也绝不允许客户端自造槽位名落到磁盘。
 		declared := make(map[string]bool, len(spec.OfflineSlots))
 		for _, slot := range spec.OfflineSlots {
 			declared[slot.SlotKey] = true
