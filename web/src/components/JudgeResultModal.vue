@@ -2,6 +2,8 @@
 import { computed, ref, watch } from 'vue'
 import { getJudgeResult } from '@/api/judge'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
+import { usePolling } from '@/composables/usePolling'
+import { isPendingStatus, pollingInterval } from '@/utils/judgePolling'
 import type { JudgeCheckItem, JudgeResult } from '@/api/types'
 
 const props = defineProps<{ modelValue: boolean; submissionId: number | null }>()
@@ -61,22 +63,42 @@ async function load() {
   if (props.submissionId === null) return
   loading.value = true
   loadError.value = ''
+  const target = props.submissionId
   try {
-    result.value = await getJudgeResult(props.submissionId)
-    emit('refreshed', result.value)
+    const data = await getJudgeResult(target)
+    // 快速切换提交时，旧响应不得覆盖新提交的明细。
+    if (props.submissionId !== target) return
+    result.value = data
+    emit('refreshed', data)
+    polling.resume(data)
   } catch (error) {
+    if (props.submissionId !== target) return
     loadError.value = isForbiddenHandled(error) ? '' : errorMessage(error)
   } finally {
-    loading.value = false
+    if (props.submissionId === target) loading.value = false
   }
 }
+
+// 明细仍在评测中时自行轮询（QUEUED 3s / TESTING 1s），完成后自动停止。
+const polling = usePolling<JudgeResult>({
+  fetcher: () => getJudgeResult(props.submissionId as number),
+  interval: (data) => (isPendingStatus(data.test_status) ? pollingInterval(data.test_status) : null),
+  onData: (data) => {
+    result.value = data
+    emit('refreshed', data)
+  },
+})
 
 // 换提交或重新打开时重新拉取，避免展示上一次的明细。
 watch(
   () => [props.modelValue, props.submissionId] as const,
   ([open]) => {
+    polling.stop()
     if (open) void load()
-    else onlyFailed.value = false
+    else {
+      onlyFailed.value = false
+      result.value = null
+    }
   },
   { immediate: true },
 )

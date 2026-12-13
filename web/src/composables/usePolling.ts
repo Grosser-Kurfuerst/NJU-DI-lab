@@ -52,9 +52,14 @@ export function usePolling<T>(options: PollingOptions<T>) {
     }
   }
 
-  /** 依据已加载的数据恢复轮询（页面刷新后由首次加载结果驱动）。 */
+  /**
+   * 依据已加载的数据恢复轮询（刷新或切换筛选后由首次加载结果驱动）。
+   * 会作废在途请求，避免旧筛选的响应覆盖新列表。
+   */
   function resume(data: T) {
-    if (!disposed) schedule(options.interval(data))
+    if (disposed) return
+    ticket += 1
+    schedule(options.interval(data))
   }
 
   /** 立即拉取一次并进入轮询。 */

@@ -159,8 +159,8 @@ func TestJudgeSystemErrorPreservesValidScore(t *testing.T) {
 	}
 }
 
-// TestJudgeRetestOverwritesValidScore 验证正常完成的重测即使降为 0 分也更新有效成绩。
-func TestJudgeRetestOverwritesValidScore(t *testing.T) {
+// TestJudgeRetestSameSubmissionLowersValidScore 验证同一提交正常完成的重测即使降分也覆盖有效成绩。
+func TestJudgeRetestSameSubmissionLowersValidScore(t *testing.T) {
 	e := newJudgeEnv(t)
 	exp := e.offlineExperiment(t)
 	sub := e.submitOffline(t, exp.ID, tenTablesCSV())
@@ -168,40 +168,61 @@ func TestJudgeRetestOverwritesValidScore(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.runAll(t)
-	if first := e.mustSubmission(t, sub.ID); first.AutoScore != 30 {
-		t.Fatalf("首次评测应为 30 分，实际 %v", first.AutoScore)
+	first := e.mustSubmission(t, sub.ID)
+	if first.AutoScore != 30 || first.ValidRunSeq == nil {
+		t.Fatalf("首次评测应为 30 分有效，实际 %v/%v", first.AutoScore, first.ValidRunSeq)
 	}
 
-	// 重测使用只有 1 张表的 CSV：正常完成应把有效成绩覆盖为 0。
-	second := e.submitOffline(t, exp.ID, "table_name,row_count\npri_cust_contact_info,1\n")
-	claimed := e.enqueueAndClaim(t, second.ID, false)
-	task, err := e.queue.LoadTask(e.ctx, claimed)
-	if err != nil {
-		t.Fatalf("装配任务失败: %v", err)
+	// 管理员收紧规则（分值不变仍兼容）：同一提交重测后不再达标。
+	payload := rulePayload(20)
+	payload.OfflineSlotsAndRules.Rules[0].SQL = "SELECT COUNT(DISTINCT table_name) AS cnt FROM tables_summary"
+	payload.OfflineSlotsAndRules.Rules[0].Assertion = judge.Assertion{
+		Op: judge.OpEq, Column: "cnt", Expected: float64(20)}
+	payload.OnlineRules[0] = payload.OfflineSlotsAndRules.Rules[0]
+	if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{Payload: payload}); err != nil {
+		t.Fatalf("更新规则失败: %v", err)
 	}
-	items, err := judge.EvaluateOfflineCSV(e.ctx, task.Payload.OfflineSlotsAndRules.Slots,
-		task.Payload.OfflineSlotsAndRules.Rules, task.Files, task.OfflineCSV)
-	if err != nil {
-		t.Fatalf("离线评测失败: %v", err)
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, sub.ID); err != nil {
+		t.Fatalf("重测入队失败: %v", err)
 	}
-	total := task.Payload.TotalScore()
-	if err := e.queue.WriteOutcome(e.ctx, judge.Outcome{Claimed: claimed,
-		Results: items, Awarded: 0, Total: total}); err != nil {
-		t.Fatalf("写回失败: %v", err)
+	e.runAll(t)
+
+	stored := e.mustSubmission(t, sub.ID)
+	// 水印仍达标（10 分），规则项因规则收紧为 0 分；总分从 30 降为 10 并覆盖有效成绩。
+	if stored.TestStatus != model.TestStatusPartialPassed || stored.AutoScore != 10 {
+		t.Fatalf("正常完成的重测应覆盖为新的有效成绩，实际 %s/%v", stored.TestStatus, stored.AutoScore)
 	}
-	stored := e.mustSubmission(t, second.ID)
-	if stored.TestStatus != model.TestStatusFailed || stored.ValidRunSeq == nil || *stored.ValidRunSeq != claimed.RunSeq {
-		t.Fatalf("有效 0 分必须记为 FAILED 且写回 valid_run_seq，实际 %s/%v",
-			stored.TestStatus, stored.ValidRunSeq)
+	if stored.ValidRunSeq == nil || *stored.ValidRunSeq != stored.RunSeq {
+		t.Fatalf("重测必须写回新的 valid_run_seq，实际 %v（run_seq %d）", stored.ValidRunSeq, stored.RunSeq)
 	}
-	// 选版仍按最高分：高分旧提交胜出。
+}
+
+// TestFinalVersionKeepsHigherScore 验证低分提交不会取代高分正式版。
+func TestFinalVersionKeepsHigherScore(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	high := e.submitOffline(t, exp.ID, tenTablesCSV())
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, high.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.runAll(t)
+
+	low := e.submitOffline(t, exp.ID, "table_name,row_count\npri_cust_contact_info,1\n")
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, low.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.runAll(t)
+
+	if got := e.mustSubmission(t, low.ID); got.TestStatus != model.TestStatusPartialPassed {
+		t.Fatalf("低分提交只有水印得分，实际 %s/%v", got.TestStatus, got.AutoScore)
+	}
 	var final model.Submission
 	if err := e.db.Where("experiment_id = ? AND group_id = ? AND is_final = TRUE",
 		exp.ID, e.groupID).First(&final).Error; err != nil {
 		t.Fatal(err)
 	}
-	if final.ID != sub.ID {
-		t.Fatalf("有效 30 分应优于有效 0 分，实际正式版 %d", final.ID)
+	if final.ID != high.ID {
+		t.Fatalf("有效 30 分应优于部分得分，实际正式版 %d", final.ID)
 	}
 }
 

@@ -223,6 +223,52 @@ func TestClickHouseProbeClassifiesResults(t *testing.T) {
 	}
 }
 
+// TestStudentQueryFailureDoesNotLeakSQL 验证学生侧 SQL 失败诊断不回显规则 SQL。
+func TestStudentQueryFailureDoesNotLeakSQL(t *testing.T) {
+	rules := []CheckRule{eqRule("missing", "SELECT rows FROM system_parts_secret WHERE db = 1", "rows", float64(1))}
+
+	t.Run("ClickHouse", func(t *testing.T) {
+		_, endpoint := newFakeCH(t, func(sql string) (int, string) {
+			if strings.Contains(sql, "SELECT 1 AS ok") {
+				return http.StatusOK, `{"ok":1}`
+			}
+			return http.StatusInternalServerError,
+				"Code: 60. DB::Exception: Unknown table expression identifier 'system_parts_secret' in scope SELECT rows FROM system_parts_secret WHERE db = 1"
+		})
+		probe := &ClickHouseProbe{Client: NewClickHouseClient(), Endpoint: endpoint, Auth: Auth{Username: "default"}}
+		items, err := probe.Evaluate(context.Background(), rules)
+		if err != nil {
+			t.Fatalf("学生侧缺表不应升级为系统故障: %v", err)
+		}
+		if items[0].Status != StatusFail {
+			t.Fatalf("缺表应判该项失败，实际 %+v", items[0])
+		}
+		if strings.Contains(items[0].Message, "system_parts_secret") || strings.Contains(items[0].Message, "SELECT") {
+			t.Fatalf("诊断泄露了规则 SQL：%q", items[0].Message)
+		}
+		if !strings.Contains(items[0].Message, "60") || !strings.Contains(items[0].Message, "表不存在") {
+			t.Fatalf("诊断应包含错误码与排查提示，实际 %q", items[0].Message)
+		}
+	})
+
+	t.Run("SQLite", func(t *testing.T) {
+		slot := tableSlot("tables_summary", OfflineColumn{Name: "name", Type: "TEXT", Required: true})
+		badRules := []CheckRule{eqRule("missing", "SELECT secret_col FROM tables_summary", "secret_col", "a")}
+		items, err := EvaluateOfflineCSV(context.Background(), []OfflineSlot{slot}, badRules,
+			mapFileStore{"csv_tables_summary.csv": []byte("name\na\n")},
+			map[string]string{"tables_summary": "csv_tables_summary.csv"})
+		if err != nil {
+			t.Fatalf("学生侧缺列不应升级为系统故障: %v", err)
+		}
+		if items[0].Status != StatusFail {
+			t.Fatalf("缺列应判该项失败，实际 %+v", items[0])
+		}
+		if strings.Contains(items[0].Message, "secret_col") {
+			t.Fatalf("诊断泄露了规则列名：%q", items[0].Message)
+		}
+	})
+}
+
 // TestClickHouseProbeSystemErrors 验证连接失败与规则语法错误升级为系统故障。
 func TestClickHouseProbeSystemErrors(t *testing.T) {
 	t.Run("探活失败", func(t *testing.T) {

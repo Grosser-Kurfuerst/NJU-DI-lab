@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
+
+// chErrorCodePattern 提取 ClickHouse 错误文本中的错误码（形如 "Code: 60."）。
+var chErrorCodePattern = regexp.MustCompile(`Code:\s*(\d+)`)
 
 // PerSQLBudget 是单条 SQL 的执行预算。
 const PerSQLBudget = 3 * time.Second
@@ -71,7 +75,7 @@ func (p *ClickHouseProbe) evaluateRule(ctx context.Context, rule *CheckRule) (Ch
 			return item, systemError("检查项 "+rule.CheckID+" 的 SQL 无法执行", err)
 		}
 		item.Status = StatusFail
-		item.Message = "SQL 执行失败：" + err.Error()
+		item.Message = studentQueryFailure(err)
 		return item, nil
 	}
 	res := EvaluateAssertion(rule.Assertion, rows)
@@ -83,6 +87,37 @@ func (p *ClickHouseProbe) evaluateRule(ctx context.Context, rule *CheckRule) (Ch
 	item.Status = StatusPass
 	item.Awarded = rule.Score
 	return item, nil
+}
+
+// studentQueryFailure 生成学生可见的 SQL 失败诊断：只暴露错误类别与 ClickHouse 错误码，
+// 绝不回显响应体原文（ClickHouse 的缺表/缺列报错会内嵌规则 SQL）。
+func studentQueryFailure(err error) string {
+	chErr := asClickHouseError(err)
+	if chErr == nil {
+		return "SQL 执行失败，请检查离线表与列是否与作业要求一致"
+	}
+	code := ""
+	if matched := chErrorCodePattern.FindStringSubmatch(chErr.Message); matched != nil {
+		code = matched[1]
+	}
+	if code == "" {
+		return "SQL 执行失败，请检查离线表与列是否与作业要求一致"
+	}
+	return fmt.Sprintf("SQL 执行失败（ClickHouse 错误码 %s）：%s", code, queryFailureHint(code))
+}
+
+// queryFailureHint 按 ClickHouse 错误码给出学生可执行的排查提示。
+func queryFailureHint(code string) string {
+	switch code {
+	case "60":
+		return "表不存在，请确认作业要求的表已建好"
+	case "47":
+		return "列不存在，请确认表结构与作业要求一致"
+	case "81":
+		return "数据库不存在，请确认 ClickHouse 数据库名"
+	default:
+		return "请检查表与列是否与作业要求一致"
+	}
 }
 
 // systemError 生成可写给学生看的系统级诊断：只保留失败阶段与状态码，

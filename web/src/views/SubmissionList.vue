@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Download, VideoPlay } from '@element-plus/icons-vue'
 import { downloadSubmissionFile, listGroupSubmissions } from '@/api/submission'
-import { getJudgeResult, runJudge } from '@/api/judge'
+import { runJudge } from '@/api/judge'
 import { listExperiments } from '@/api/experiment'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import JudgeResultModal from '@/components/JudgeResultModal.vue'
@@ -18,7 +18,7 @@ import {
   scoreView,
   statusSnapshot,
 } from '@/utils/judgePolling'
-import type { ExperimentSummary, JudgeResult, SubmissionRecord } from '@/api/types'
+import type { ExperimentSummary, SubmissionRecord } from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -134,9 +134,6 @@ function openResult(record: SubmissionRecord) {
   resultVisible.value = true
 }
 
-function onModalRefreshed(_result: JudgeResult) {
-  // 明细刷新后不额外改写列表；列表由轮询统一维护，避免两套状态互相覆盖。
-}
 
 async function download(record: SubmissionRecord, kind: 'report' | 'code') {
   downloadingId.value = record.id
@@ -277,7 +274,6 @@ onMounted(load)
       ref="modal"
       v-model="resultVisible"
       :submission-id="resultSubmissionId"
-      @refreshed="onModalRefreshed"
     />
   </div>
 </template>

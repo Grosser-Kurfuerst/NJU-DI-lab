@@ -78,7 +78,8 @@ func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckR
 				return items, fmt.Errorf("检查项 %s 的 SQL 无法执行：SQL 语法错误", rule.CheckID)
 			}
 			item.Status = StatusFail
-			item.Message = "SQL 执行失败：" + err.Error()
+			// 不回显 SQLite 原始错误（可能包含规则 SQL 中的表名与列名）。
+			item.Message = "SQL 执行失败，请检查离线 CSV 的表与列是否与作业要求一致"
 			items = append(items, item)
 			continue
 		}
