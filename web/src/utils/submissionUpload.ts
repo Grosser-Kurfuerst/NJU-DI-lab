@@ -53,6 +53,25 @@ export function checkWatermarkFile(spec: SubmissionSpec | null, file: UploadCand
   return checkFile('水印文件', file, WATERMARK_EXTENSIONS, spec?.watermark_max_mb)
 }
 
+/** 汇总已选离线文件的字节数（忽略空槽位）。 */
+export function sumSelectedBytes(files: Record<string, UploadCandidate | null | undefined>): number {
+  return Object.values(files).reduce((sum, file) => sum + (file?.size ?? 0), 0)
+}
+
+/**
+ * 校验某个槽位的新文件：先从合计中剔除该槽位的旧文件，再加上新文件。
+ * 调用方不需要（也不应该）先清空旧文件再自行相减，避免重复扣减导致少算。
+ */
+export function checkOfflineReplacement(
+  spec: SubmissionSpec | null,
+  files: Record<string, UploadCandidate | null | undefined>,
+  slotKey: string,
+  file: UploadCandidate,
+): FileCheck {
+  const othersBytes = sumSelectedBytes(files) - (files[slotKey]?.size ?? 0)
+  return checkOfflineFile(spec, file, othersBytes)
+}
+
 /** 离线槽位：仅 .csv，且与已选文件合计不超过 submission_spec.offline_csv_total_max_mb。 */
 export function checkOfflineFile(
   spec: SubmissionSpec | null,

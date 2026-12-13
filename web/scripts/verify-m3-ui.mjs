@@ -7,9 +7,11 @@ import { dirname, join } from 'node:path'
 import {
   checkCodeFile,
   checkOfflineFile,
+  checkOfflineReplacement,
   checkReportFile,
   checkWatermarkFile,
   matchesExtension,
+  sumSelectedBytes,
 } from '../src/utils/submissionUpload.ts'
 import {
   buildPingRequest,
@@ -76,6 +78,38 @@ check('离线合计超 20MB 被拒绝', !checkOfflineFile(spec, file('t2.csv', 1
 check('离线合计仍然合规时通过', checkOfflineFile(spec, file('t2.csv', 1), 2 * 1024 * 1024).ok)
 check('扩展名匹配忽略大小写', matchesExtension('A.CSV', ['.csv']))
 
+console.log('离线槽位替换（不得重复扣减旧文件）')
+const selectedA = { name: 'tables_summary.csv', size: 8 * 1024 * 1024 }
+const selectedB = { name: 'orders.csv', size: 12 * 1024 * 1024 }
+const selection = { tables_summary: selectedA, orders: selectedB }
+check('两个文件合计 20MB', sumSelectedBytes(selection) === 20 * 1024 * 1024)
+check(
+  'A→15MB 后合计 27MB 应被拒绝',
+  !checkOfflineReplacement(spec, selection, 'tables_summary', file('tables_summary.csv', 15)).ok,
+)
+check(
+  'A→15MB 拒绝提示含 20MB 上限',
+  checkOfflineReplacement(spec, selection, 'tables_summary', file('tables_summary.csv', 15)).message?.includes(
+    '20MB',
+  ) === true,
+)
+check(
+  'A→8MB 保持 20MB 应允许',
+  checkOfflineReplacement(spec, selection, 'tables_summary', file('tables_summary.csv', 8)).ok,
+)
+check(
+  'B→13MB 后合计 21MB 应被拒绝',
+  !checkOfflineReplacement(spec, selection, 'orders', file('orders.csv', 13)).ok,
+)
+check(
+  '槽位为空时按其余文件合计判断',
+  checkOfflineReplacement(spec, { orders: selectedB }, 'tables_summary', file('tables_summary.csv', 8)).ok,
+)
+check(
+  '单槽位替换成 20MB 仍在上限内',
+  checkOfflineReplacement(spec, { tables_summary: selectedA }, 'tables_summary', file('tables_summary.csv', 20)).ok,
+)
+
 console.log('预检请求与共享凭据')
 const typed = { database: 'classdb', username: 'reader', password: 'p@ss' }
 const submitRequest = buildPingRequest(42, typed)
@@ -125,7 +159,7 @@ check('SubmitDialog 只挂载一份预检组件', (submitDialog.match(/<ChPingBu
 check('SubmitDialog 与预检共享同一凭据对象', submitDialog.includes(':credentials="chCredentials"'))
 check('SubmitDialog 不再自定义第二套凭据输入', !submitDialog.includes('placeholder="数据库名"'))
 check('SubmitDialog 使用 spec 驱动校验', submitDialog.includes('checkReportFile(spec.value'))
-check('SubmitDialog 离线槽位使用共享校验', submitDialog.includes('checkOfflineFile(spec.value'))
+check('SubmitDialog 离线槽位使用共享替换校验', submitDialog.includes('checkOfflineReplacement(spec.value'))
 check('ChPingButton 通过 model-value 回写共享凭据', chPingButton.includes(':model-value="current.database"'))
 check('ChPingButton 优先使用父组件凭据', chPingButton.includes('props.credentials ?? localCredentials'))
 check('ChPingButton 丢弃过期响应', chPingButton.includes('isStaleResponse(snapshot, current.value)'))
@@ -134,6 +168,11 @@ check(
   /function updateCredential[\s\S]{0,400}?result\.value = null/.test(chPingButton),
 )
 check('ChPingButton 使用共享展示模型', chPingButton.includes('pingView(result.value)'))
+check(
+  '父组件重置共享凭据时清除旧预检结果',
+  /watch\([\s\S]{0,400}?sameCredentials\(next, prev\)[\s\S]{0,120}?result\.value = null/.test(chPingButton),
+)
+check('SubmitDialog 重开弹窗时重置凭据', submitDialog.includes("chCredentials.password = ''"))
 check('MyEnv 入口不传 experiment_id', /<ChPingButton\s*\/>/.test(myEnv))
 check('密码不写入 localStorage', !/localStorage[^\n]*password/i.test(submitDialog + chPingButton))
 check('密码不打印到日志', !/console\.(log|info|debug)[^\n]*password/i.test(submitDialog + chPingButton))

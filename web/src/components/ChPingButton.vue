@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref } from 'vue'
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { Connection } from '@element-plus/icons-vue'
 import { pingClickHouse } from '@/api/judge'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
-import { buildPingRequest, isStaleResponse, pingView } from '@/utils/clickHousePing'
+import { buildPingRequest, isStaleResponse, pingView, sameCredentials } from '@/utils/clickHousePing'
 import type { ClickHouseCredentials, ClickHousePingResult } from '@/api/types'
 
 const props = withDefaults(
@@ -43,6 +43,17 @@ function updateCredential(field: keyof ClickHouseCredentials, value: string) {
   // 凭据一旦变化，之前的预检结论立即失效，避免展示过期成功状态。
   result.value = null
 }
+
+// 父组件（提交弹窗复用实例、重开时重置凭据）修改共享凭据时同样失效旧结果。
+watch(
+  () => ({ ...current.value }),
+  (next, prev) => {
+    if (prev && !sameCredentials(next, prev)) {
+      result.value = null
+    }
+  },
+  { deep: true },
+)
 
 function startCooldown(seconds: number) {
   cooldown.value = seconds

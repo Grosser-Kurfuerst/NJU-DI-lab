@@ -7,7 +7,7 @@ import { errorMessage, isForbiddenHandled } from '@/api/http'
 import ChPingButton from '@/components/ChPingButton.vue'
 import {
   checkCodeFile,
-  checkOfflineFile,
+  checkOfflineReplacement,
   checkReportFile,
   checkWatermarkFile,
   type FileCheck,
@@ -106,19 +106,16 @@ function pickFile(field: 'report' | 'code' | 'watermark', event: Event) {
   form[field] = file
 }
 
-function offlineTotalBytes() {
-  return Object.values(offlineFiles).reduce((sum, file) => sum + (file?.size ?? 0), 0)
-}
-
 function pickOffline(slotKey: string, event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0] || null
   if (input) input.value = ''
-  const previous = offlineFiles[slotKey]
-  offlineFiles[slotKey] = null
-  if (!file) return
-  const totalWithoutPrevious = offlineTotalBytes() - (previous?.size ?? 0)
-  const check = checkOfflineFile(spec.value, file, totalWithoutPrevious)
+  if (!file) {
+    offlineFiles[slotKey] = null
+    return
+  }
+  // 替换校验会把该槽位的旧文件从合计中剔除一次，此处不回写中间态。
+  const check = checkOfflineReplacement(spec.value, offlineFiles, slotKey, file)
   if (!check.ok) {
     reject(check)
     return
