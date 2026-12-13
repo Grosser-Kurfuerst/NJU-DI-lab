@@ -146,7 +146,7 @@ func TestSubmitOfflineCreatesFinalSubmission(t *testing.T) {
 	e := newSubmissionEnv(t)
 	exp := e.offlineExperiment(t)
 
-	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if err != nil {
 		t.Fatalf("提交失败: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestSubmitOnlineEncryptsCredentials(t *testing.T) {
 	up.OfflineCSV = map[string]*filestore.Saved{}
 	up.OfflineCSVName = map[string]string{}
 
-	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, up)
+	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
 	if err != nil {
 		t.Fatalf("在线提交失败: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestSubmitOnlineRequiresClickHouseEndpoint(t *testing.T) {
 	up.OfflineCSV = map[string]*filestore.Saved{}
 	up.OfflineCSVName = map[string]string{}
 
-	_, err := e.subs.Submit(e.ctx, e.userID, exp.ID, up)
+	_, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
 	if appErr := asAppError(t, err, response.CodeEnvNotReady); !strings.Contains(appErr.Message, "尚未开通") {
 		t.Fatalf("无 ClickHouse 端点时应拒绝在线提交，实际 %q", appErr.Message)
 	}
@@ -252,7 +252,7 @@ func TestSubmitPureManualExperimentNeedsOnlyReportAndCode(t *testing.T) {
 	up.Watermark = nil
 	up.OfflineCSV = map[string]*filestore.Saved{}
 	up.OfflineCSVName = map[string]string{}
-	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, up)
+	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
 	if err != nil {
 		t.Fatalf("纯人工实验提交失败: %v", err)
 	}
@@ -276,7 +276,7 @@ func TestSubmitRejections(t *testing.T) {
 	if err := e.db.Model(&model.Experiment{}).Where("id = ?", exp.ID).Update("eval_mode", model.EvalModeOffline).Error; err != nil {
 		t.Fatal(err)
 	}
-	_, err := e.subs.Submit(e.ctx, e.userID, exp.ID, up)
+	_, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
 	if appErr := asAppError(t, err, response.CodeBadRequest); !strings.Contains(appErr.Message, "仅支持离线") {
 		t.Fatalf("应提示模式不允许，实际 %q", appErr.Message)
 	}
@@ -287,7 +287,7 @@ func TestSubmitRejections(t *testing.T) {
 		Updates(map[string]any{"eval_mode": model.EvalModeBoth, "deadline": past}).Error; err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if appErr := asAppError(t, err, response.CodeDeadlineExceeded); !strings.Contains(appErr.Message, "截止") {
 		t.Fatalf("超期应返回 40303，实际 %q", appErr.Message)
 	}
@@ -297,7 +297,7 @@ func TestSubmitRejections(t *testing.T) {
 		Updates(map[string]any{"deadline": nil, "test_unit_id": nil}).Error; err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if appErr := asAppError(t, err, response.CodeBadRequest); !strings.Contains(appErr.Message, "尚未配置自动评测规则") {
 		t.Fatalf("应拒绝草稿实验提交，实际 %q", appErr.Message)
 	}
@@ -322,7 +322,7 @@ func TestSubmitRollbackCleansPublishedFiles(t *testing.T) {
 		_ = e.db.Callback().Update().Remove("test:fail_group_lock")
 	}()
 
-	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if err == nil {
 		t.Fatal("注入故障后提交应失败")
 	}
@@ -346,11 +346,11 @@ func TestSubmitRollbackCleansPublishedFiles(t *testing.T) {
 func TestRecomputeFinalSubmissionPrefersHighestValidScore(t *testing.T) {
 	e := newSubmissionEnv(t)
 	exp := e.offlineExperiment(t)
-	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if err != nil {
 		t.Fatalf("首次提交失败: %v", err)
 	}
-	second, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	second, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if err != nil {
 		t.Fatalf("第二次提交失败: %v", err)
 	}
@@ -411,7 +411,7 @@ func TestRecomputeFinalSubmissionPrefersHighestValidScore(t *testing.T) {
 func TestSubmissionFileAuthorization(t *testing.T) {
 	e := newSubmissionEnv(t)
 	exp := e.offlineExperiment(t)
-	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,11 +445,11 @@ func TestSubmissionFileAuthorization(t *testing.T) {
 func TestGroupSubmissionsReturnsHistory(t *testing.T) {
 	e := newSubmissionEnv(t)
 	exp := e.offlineExperiment(t)
-	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t)); err != nil {
+	if _, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t)); err != nil {
 		t.Fatal(err)
 	}
 	items, err := e.subs.GroupSubmissions(e.ctx, e.userID, &exp.ID)
@@ -484,11 +484,11 @@ func TestGroupSubmissionsReturnsHistory(t *testing.T) {
 func TestGroupSubmissionsUsesReviewedFinalScore(t *testing.T) {
 	e := newSubmissionEnv(t)
 	exp := e.offlineExperiment(t)
-	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t))
+	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.upload(t)); err != nil {
+	if _, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -572,7 +572,7 @@ func TestConcurrentSubmissionsKeepSingleFinal(t *testing.T) {
 	errCh := make(chan error, workers)
 	for i := 0; i < workers; i++ {
 		go func() {
-			_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.upload(t))
+			_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, e.upload(t))
 			errCh <- err
 		}()
 	}

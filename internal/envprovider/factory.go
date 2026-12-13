@@ -28,15 +28,21 @@ func NewEnvFactory(db *gorm.DB) *EnvFactory { return &EnvFactory{db: db} }
 
 // ResolveClickHouseEndpoint 返回托管内网或静态覆盖的 ClickHouse 端点。
 func (f *EnvFactory) ResolveClickHouseEndpoint(ctx context.Context, groupID int64) (*ClickHouseEndpoint, error) {
+	return f.ResolveClickHouseEndpointTx(f.db.WithContext(ctx), groupID)
+}
+
+// ResolveClickHouseEndpointTx 在调用方事务内解析同一条端点规则。
+// 持有行锁的写事务必须走该入口，避免额外申请连接造成连接池饱和与自锁。
+func (f *EnvFactory) ResolveClickHouseEndpointTx(tx *gorm.DB, groupID int64) (*ClickHouseEndpoint, error) {
 	var env model.GroupEnvironment
-	if err := f.db.WithContext(ctx).Where("group_id = ?", groupID).First(&env).Error; err != nil {
+	if err := tx.Where("group_id = ?", groupID).First(&env).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, response.New(response.CodeEnvNotReady, http.StatusNotFound, "本组尚未开通实验环境")
 		}
 		return nil, err
 	}
 	var host model.LabHost
-	if err := f.db.WithContext(ctx).First(&host, env.HostID).Error; err != nil {
+	if err := tx.First(&host, env.HostID).Error; err != nil {
 		return nil, err
 	}
 	if host.Managed {

@@ -175,8 +175,23 @@ func (s *SubmissionService) SubmissionSpec(ctx context.Context, experimentID int
 	return buildSubmissionSpec(exp, unit), nil
 }
 
+// SubmissionGroup 返回本次提交应归属的小组。
+// handler 必须在读取 multipart 之前调用并固定该值，避免上传期间被调组后写入新组。
+func (s *SubmissionService) SubmissionGroup(ctx context.Context, userID int64) (int64, error) {
+	var member model.LabGroupMember
+	err := s.db.WithContext(ctx).Where("user_id = ?", userID).First(&member).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, response.BadRequest("你尚未加入实验小组，无法提交作业")
+	}
+	if err != nil {
+		return 0, err
+	}
+	return member.GroupID, nil
+}
+
 // Submit 执行双模提交：先静态校验上传内容，再在事务内复核动态条件、落盘、锁组并维护正式版。
-func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID int64, up *SubmissionUpload) (*SubmissionDTO, error) {
+// groupID 是上传前固定的目标小组，事务内只复核归属不切换小组。
+func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, groupID int64, up *SubmissionUpload) (*SubmissionDTO, error) {
 	// 已发布文件会被重命名移出临时目录，残留临时文件在此统一清理。
 	defer up.CleanupTemps(s.store)
 	if up.Report == nil {
@@ -233,40 +248,38 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID int
 			return err
 		}
 
-		var member model.LabGroupMember
-		err = tx.Where("user_id = ?", userID).First(&member).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return response.BadRequest("你尚未加入实验小组，无法提交作业")
-		}
-		if err != nil {
-			return err
-		}
+		// 锁定上传前固定的目标小组（全局锁序：experiments → lab_groups）。
 		var group model.LabGroup
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&group, member.GroupID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&group, groupID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return response.NotFound("小组不存在")
+				return response.Conflict(response.CodeOwnershipConflict, "小组成员关系已变更，请刷新后重新提交")
 			}
 			return err
 		}
-		// 拿到组行锁后复核成员归属，避免「读成员 → 锁组」之间被调组导致提交写入已退出的组。
+		// 拿到组行锁后复核提交人仍属于该目标组；被调组或退组一律拒绝，绝不自动改投新组。
 		var stillMember int64
 		if err := tx.Model(&model.LabGroupMember{}).
-			Where("group_id = ? AND user_id = ?", member.GroupID, userID).Count(&stillMember).Error; err != nil {
+			Where("group_id = ? AND user_id = ?", groupID, userID).Count(&stillMember).Error; err != nil {
 			return err
 		}
 		if stillMember == 0 {
-			return response.Conflict(response.CodeOwnershipConflict, "小组成员关系已变更，请刷新后重试")
+			return response.Conflict(response.CodeOwnershipConflict, "小组成员关系已变更，请刷新后重新提交")
 		}
 		// 在线模式必须存在有效 ClickHouse 端点；离线与纯人工允许无托管容器提交。
+		// 复用当前事务连接，避免持锁期间额外申请连接造成连接池饱和。
 		if mode == model.EvalModeOnline && !currentSpec.PureManual {
-			if _, err := s.envs.ResolveClickHouseEndpoint(ctx, member.GroupID); err != nil {
+			if _, err := s.envs.ResolveClickHouseEndpointTx(tx, groupID); err != nil {
 				return err
 			}
 		}
 
+		// 完成锁等待后以同一个 now 复核截止时间并生成 created_at，杜绝等待期间跨截止仍提交。
 		now := time.Now()
+		if err := checkDeadline(&locked, now); err != nil {
+			return err
+		}
 		created = model.Submission{
-			ExperimentID: experimentID, GroupID: member.GroupID, SubmitterID: userID,
+			ExperimentID: experimentID, GroupID: groupID, SubmitterID: userID,
 			UsedEvalMode: mode, TestStatus: model.TestStatusNotTested,
 			CHAuthParamsEnc: chEncrypted,
 			OfflineFiles:    map[string]model.OfflineFile{},
@@ -275,14 +288,14 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID int
 		if err := tx.Create(&created).Error; err != nil {
 			return err
 		}
-		dir = filestore.SubmissionDir{ExpID: experimentID, GroupID: member.GroupID, SubID: created.ID}
-		if err := s.publishSubmissionFiles(tx, dir, &created, up); err != nil {
+		dir = filestore.SubmissionDir{ExpID: experimentID, GroupID: groupID, SubID: created.ID}
+		if err := s.publishSubmissionFiles(tx, dir, &created, mode, currentSpec, up); err != nil {
 			return err
 		}
-		if err := LockGroupTx(tx, member.GroupID); err != nil {
+		if err := LockGroupTx(tx, groupID); err != nil {
 			return err
 		}
-		return RecomputeFinalSubmissionTx(tx, experimentID, member.GroupID)
+		return RecomputeFinalSubmissionTx(tx, experimentID, groupID)
 	})
 	if err != nil {
 		s.store.CleanupSubmission(dir)
@@ -564,8 +577,8 @@ func checkSubmissionOpen(exp *model.Experiment, spec *SubmissionSpecDTO, mode st
 	if exp.AutoMaxScore > 0 && exp.TestUnitID == nil {
 		return response.BadRequest("该实验尚未配置自动评测规则，暂不可提交")
 	}
-	if exp.Deadline != nil && !time.Now().Before(*exp.Deadline) {
-		return response.New(response.CodeDeadlineExceeded, http.StatusForbidden, "已超过实验截止时间")
+	if err := checkDeadline(exp, time.Now()); err != nil {
+		return err
 	}
 	if spec.PureManual {
 		return nil
@@ -583,6 +596,14 @@ func checkSubmissionOpen(exp *model.Experiment, spec *SubmissionSpecDTO, mode st
 	return nil
 }
 
+// checkDeadline 以给定时刻判定是否已过截止时间（now 必须严格早于 deadline）。
+func checkDeadline(exp *model.Experiment, now time.Time) error {
+	if exp.Deadline != nil && !now.Before(*exp.Deadline) {
+		return response.New(response.CodeDeadlineExceeded, http.StatusForbidden, "已超过实验截止时间")
+	}
+	return nil
+}
+
 // validateUploadContent 校验必传文件、水印内容与离线 CSV 槽位。
 func (s *SubmissionService) validateUploadContent(spec *SubmissionSpecDTO, mode string, up *SubmissionUpload) error {
 	if up.Report == nil {
@@ -592,6 +613,12 @@ func (s *SubmissionService) validateUploadContent(spec *SubmissionSpecDTO, mode 
 		return response.BadRequest("缺少源码压缩包")
 	}
 	if spec.PureManual {
+		if up.Watermark != nil {
+			return response.BadRequest("纯人工批阅实验不接受水印文件")
+		}
+		if len(up.OfflineCSV) > 0 {
+			return response.BadRequest("纯人工批阅实验不接受离线 CSV")
+		}
 		return nil
 	}
 	if spec.RequiresWatermark && up.Watermark == nil {
@@ -605,6 +632,9 @@ func (s *SubmissionService) validateUploadContent(spec *SubmissionSpecDTO, mode 
 	if mode == model.EvalModeOnline {
 		if strings.TrimSpace(up.CHDatabase) == "" || strings.TrimSpace(up.CHUsername) == "" {
 			return response.BadRequest("在线评测必须填写 ClickHouse 数据库名与用户名")
+		}
+		if len(up.OfflineCSV) > 0 {
+			return response.BadRequest("在线提交不接受离线 CSV，请改用离线模式提交")
 		}
 		return nil
 	}
@@ -728,9 +758,10 @@ func (s *SubmissionService) encryptCHAuth(up *SubmissionUpload) (string, error) 
 	return s.cipher.Encrypt(string(body))
 }
 
-// publishSubmissionFiles 把上传文件原子移入该提交的独立目录并回写路径。
+// publishSubmissionFiles 按提交模式把允许的文件原子移入该提交的独立目录并回写路径。
+// 纯人工只发布报告与源码；在线模式不发布离线 CSV；离线槽位必须已在规则中声明。
 func (s *SubmissionService) publishSubmissionFiles(tx *gorm.DB, dir filestore.SubmissionDir,
-	sub *model.Submission, up *SubmissionUpload) error {
+	sub *model.Submission, mode string, spec *SubmissionSpecDTO, up *SubmissionUpload) error {
 	publish := func(saved *filestore.Saved, name, pathColumn string, extra map[string]any) error {
 		rel, err := s.store.PublishSubmissionFile(dir, saved, name)
 		if err != nil {
@@ -752,13 +783,24 @@ func (s *SubmissionService) publishSubmissionFiles(tx *gorm.DB, dir filestore.Su
 	}); err != nil {
 		return err
 	}
-	if up.Watermark != nil {
+	if up.Watermark != nil && !spec.PureManual {
 		if err := publish(up.Watermark, "watermark.txt", "watermark_path", nil); err != nil {
 			return err
 		}
 	}
+	slotKeys := make(map[string]bool, len(spec.OfflineSlots))
+	for _, slot := range spec.OfflineSlots {
+		slotKeys[slot.SlotKey] = true
+	}
 	offlineFiles := make(map[string]model.OfflineFile, len(up.OfflineCSV))
+	if mode != model.EvalModeOffline || spec.PureManual {
+		return nil
+	}
 	for slotKey, saved := range up.OfflineCSV {
+		// 只允许规则声明的槽位参与正式文件路径，杜绝客户端自造槽位名。
+		if !slotKeys[slotKey] {
+			return response.BadRequest("上传了规则未声明的离线槽位：" + slotKey)
+		}
 		rel, err := s.store.PublishSubmissionFile(dir, saved, "csv_"+slotKey+".csv")
 		if err != nil {
 			return err

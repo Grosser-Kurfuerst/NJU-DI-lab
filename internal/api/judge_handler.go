@@ -47,6 +47,12 @@ func (h *JudgeHandler) submit(c *gin.Context) {
 		return
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, service.MaxSubmissionBodyBytes)
+	// 上传前固定目标小组：上传期间被调组或退组时事务内会拒绝，绝不改投新组。
+	groupID, err := h.subs.SubmissionGroup(c.Request.Context(), user.ID)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
 	// 提前校验实验可见性（归档/不存在直接 404），详细规则校验在服务层事务内完成。
 	if _, err := h.subs.SubmissionSpec(c.Request.Context(), experimentID); err != nil {
 		response.Fail(c, err)
@@ -84,7 +90,7 @@ func (h *JudgeHandler) submit(c *gin.Context) {
 			return
 		}
 	}
-	dto, err := h.subs.Submit(c.Request.Context(), user.ID, experimentID, up)
+	dto, err := h.subs.Submit(c.Request.Context(), user.ID, experimentID, groupID, up)
 	if err != nil {
 		response.Fail(c, err)
 		return

@@ -158,6 +158,11 @@ func (s *EnvService) ResolveClickHouseEndpoint(ctx context.Context, groupID int6
 	return s.factory.ResolveClickHouseEndpoint(ctx, groupID)
 }
 
+// ResolveClickHouseEndpointTx 在调用方事务内解析端点，供持有行锁的写事务复用同一连接。
+func (s *EnvService) ResolveClickHouseEndpointTx(tx *gorm.DB, groupID int64) (*envprovider.ClickHouseEndpoint, error) {
+	return s.factory.ResolveClickHouseEndpointTx(tx, groupID)
+}
+
 func (s *EnvService) memberGroup(ctx context.Context, uid int64) (*model.LabGroup, error) {
 	var member model.LabGroupMember
 	err := s.db.WithContext(ctx).Where("user_id = ?", uid).First(&member).Error
