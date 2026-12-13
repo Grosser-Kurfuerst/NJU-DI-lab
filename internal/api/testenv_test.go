@@ -41,6 +41,7 @@ type testEnv struct {
 	adminHostSvc  *service.AdminHostService
 	testUnitSvc   *service.TestUnitService
 	judgeSvc      *service.JudgeService
+	queue         *service.JudgeQueue
 	submissionSvc *service.SubmissionService
 	cipher        *crypto.Cipher
 	envRuntime    *fakeEnvRuntime
@@ -80,10 +81,19 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	certRoot := t.TempDir()
 	adminHostSvc := service.NewAdminHostService(db, cipher, envRuntime, gateway, certRoot, 5*time.Second)
 	testUnitSvc := service.NewTestUnitService(db)
-	judgeSvc := service.NewJudgeService(db, envSvc, judge.NewPinger(judge.NewClickHouseClient(), 3*time.Second))
+	queue := service.NewJudgeQueue(db, store, cipher, envSvc, 2)
+	judgeSvc := service.NewJudgeService(db, envSvc,
+		judge.NewPinger(judge.NewClickHouseClient(), 3*time.Second), queue)
 	prober := probe.NewProber("127.0.0.1:1", "127.0.0.1:1", time.Hour)
 	prober.Start()
-	t.Cleanup(prober.Stop)
+	t.Cleanup(func() {
+		queue.Shutdown()
+		queue.Wait()
+		prober.Stop()
+	})
+	if err := queue.Start(); err != nil {
+		t.Fatalf("启动评测队列失败: %v", err)
+	}
 	return &testEnv{
 		db: db,
 		router: api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc,
@@ -98,6 +108,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 		adminHostSvc:  adminHostSvc,
 		testUnitSvc:   testUnitSvc,
 		judgeSvc:      judgeSvc,
+		queue:         queue,
 		submissionSvc: submissionSvc,
 		cipher:        cipher,
 		envRuntime:    envRuntime,

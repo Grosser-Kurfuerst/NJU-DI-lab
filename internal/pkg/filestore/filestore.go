@@ -165,6 +165,22 @@ func (s *Store) Open(relPath string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
+// OpenRead 按受控相对路径返回只读句柄，供评测期流式读取提交文件。
+func (s *Store) OpenRead(relPath string) (io.ReadCloser, error) {
+	abs, err := s.absPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrFileNotFound
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
 // ContentDisposition 生成兼容中文文件名的 Content-Disposition 值。
 func ContentDisposition(filename string, inline bool) string {
 	kind := "attachment"

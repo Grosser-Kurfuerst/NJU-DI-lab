@@ -30,6 +30,8 @@ type submissionEnv struct {
 	units   *TestUnitService
 	exps    *ExperimentService
 	store   *filestore.Store
+	cipher  *crypto.Cipher
+	envs    *EnvService
 	ctx     context.Context
 	groupID int64
 	userID  int64
@@ -66,8 +68,10 @@ func newSubmissionEnv(t *testing.T) *submissionEnv {
 	subs := NewSubmissionService(db, store, cipher, envs)
 	return &submissionEnv{
 		db: db, subs: subs, units: NewTestUnitService(db),
-		exps:  NewExperimentService(db, store, subs, 1<<20, 2<<20),
-		store: store, ctx: context.Background(),
+		exps:   NewExperimentService(db, store, subs, 1<<20, 2<<20),
+		store:  store,
+		cipher: cipher, envs: envs,
+		ctx:     context.Background(),
 		groupID: group.ID, userID: user.ID,
 	}
 }

@@ -11,30 +11,32 @@ import (
 
 // 业务错误码。
 const (
-	CodeBadRequest          = 40001
-	CodeRosterMismatch      = 40002
-	CodeFileFormat          = 40003
-	CodeImportRows          = 40004
-	CodeUnauthorized        = 40101
-	CodeForbidden           = 40301
-	CodeNotFound            = 40401
-	CodeGroupFull           = 40901
-	CodeGroupLocked         = 40902
-	CodeOwnershipConflict   = 40903
-	CodeStudentIDTaken      = 40904
-	CodeLastAdmin           = 40905
-	CodeGroupNotEmpty       = 40906
-	CodeHostFull            = 40907
-	CodePortVersionConflict = 40908
-	CodeFileTooLarge        = 41301
-	CodeStaticReadOnly      = 40302
-	CodeDeadlineExceeded    = 40303
-	CodeEnvNotReady         = 40402
-	CodeGatewayRolledBack   = 50002
-	CodeGatewayUnconfirmed  = 50003
-	CodeRateLimited         = 42901
-	CodeNotImplemented      = 50101
-	CodeInternal            = 50000
+	CodeBadRequest           = 40001
+	CodeRosterMismatch       = 40002
+	CodeFileFormat           = 40003
+	CodeImportRows           = 40004
+	CodeTestUnitIncompatible = 40005
+	CodeUnauthorized         = 40101
+	CodeForbidden            = 40301
+	CodeNotFound             = 40401
+	CodeGroupFull            = 40901
+	CodeGroupLocked          = 40902
+	CodeOwnershipConflict    = 40903
+	CodeStudentIDTaken       = 40904
+	CodeLastAdmin            = 40905
+	CodeGroupNotEmpty        = 40906
+	CodeHostFull             = 40907
+	CodePortVersionConflict  = 40908
+	CodeJudgeBusy            = 40909
+	CodeFileTooLarge         = 41301
+	CodeStaticReadOnly       = 40302
+	CodeDeadlineExceeded     = 40303
+	CodeEnvNotReady          = 40402
+	CodeGatewayRolledBack    = 50002
+	CodeGatewayUnconfirmed   = 50003
+	CodeRateLimited          = 42901
+	CodeNotImplemented       = 50101
+	CodeInternal             = 50000
 )
 
 // AppError 是带 HTTP 状态与业务码的可返回错误。

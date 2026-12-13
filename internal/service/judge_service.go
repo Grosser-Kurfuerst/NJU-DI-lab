@@ -25,16 +25,22 @@ type PingInput struct {
 	ExperimentID *int64 `json:"experiment_id"`
 }
 
-// JudgeService 编排 ClickHouse 同步预检；评测执行由 judge 包的策略完成。
+// JudgeWaker 在入队后唤醒 Worker（由队列实现）。
+type JudgeWaker interface {
+	Wake()
+}
+
+// JudgeService 编排 ClickHouse 同步预检、评测入队与结果查询；执行由 judge 包的策略完成。
 type JudgeService struct {
 	db     *gorm.DB
 	envs   *EnvService
 	pinger *judge.Pinger
+	waker  JudgeWaker
 }
 
-// NewJudgeService 构造预检编排服务。
-func NewJudgeService(db *gorm.DB, envs *EnvService, pinger *judge.Pinger) *JudgeService {
-	return &JudgeService{db: db, envs: envs, pinger: pinger}
+// NewJudgeService 构造预检编排服务；waker 为 nil 时入队不唤醒（仅按巡检周期领取）。
+func NewJudgeService(db *gorm.DB, envs *EnvService, pinger *judge.Pinger, waker JudgeWaker) *JudgeService {
+	return &JudgeService{db: db, envs: envs, pinger: pinger, waker: waker}
 }
 
 // PingClickHouse 执行零写入的三阶段预检：连通 → 认证 → 表名比对。

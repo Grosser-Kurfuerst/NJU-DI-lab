@@ -241,6 +241,41 @@ func mapUploadError(err error, label string) error {
 	}
 }
 
+// runJudge 触发（或重测）一次异步评测。
+func (h *JudgeHandler) runJudge(c *gin.Context) {
+	user := middleware.CurrentUser(c)
+	var in struct {
+		SubmissionID int64 `json:"submission_id"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10)
+	if err := c.ShouldBindJSON(&in); err != nil {
+		response.Fail(c, response.BadRequest("请求体格式错误"))
+		return
+	}
+	result, err := h.svc.RunJudge(c.Request.Context(), user.ID, staffOf(user), in.SubmissionID)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, result)
+}
+
+// judgeResult 返回评测状态与逐项诊断。
+func (h *JudgeHandler) judgeResult(c *gin.Context) {
+	user := middleware.CurrentUser(c)
+	submissionID, err := strconv.ParseInt(c.Param("submissionId"), 10, 64)
+	if err != nil || submissionID <= 0 {
+		response.Fail(c, response.BadRequest("提交 ID 不合法"))
+		return
+	}
+	result, err := h.svc.JudgeResult(c.Request.Context(), user.ID, staffOf(user), submissionID)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, result)
+}
+
 // groupSubmissions 返回本组提交历史。
 func (h *JudgeHandler) groupSubmissions(c *gin.Context) {
 	user := middleware.CurrentUser(c)

@@ -99,8 +99,10 @@ func (h *ExperimentHandler) serveFile(c *gin.Context, rel, name string, inline b
 	serveStoredFile(c, h.store, rel, name, inline, contentType)
 }
 
-func isStaff(c *gin.Context) bool {
-	u := middleware.CurrentUser(c)
+func isStaff(c *gin.Context) bool { return staffOf(middleware.CurrentUser(c)) }
+
+// staffOf 判断该用户是否为助教或管理员。
+func staffOf(u *model.User) bool {
 	return u != nil && (u.Role == model.RoleTA || u.Role == model.RoleAdmin)
 }
 

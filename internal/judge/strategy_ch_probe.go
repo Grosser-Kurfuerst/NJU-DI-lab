@@ -1,0 +1,100 @@
+package judge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// PerSQLBudget 是单条 SQL 的执行预算。
+const PerSQLBudget = 3 * time.Second
+
+// ErrTaskTimeout 表示整体 15s 执行预算耗尽（区别于 SYSTEM_ERROR，需按已完成项计分）。
+var ErrTaskTimeout = errors.New("评测整体预算耗尽")
+
+// ClickHouseProbe 是在线评测策略：用受控只读客户端逐条执行规则 SQL。
+type ClickHouseProbe struct {
+	Client   *ClickHouseClient
+	Endpoint Endpoint
+	Auth     Auth
+}
+
+// Evaluate 先探活再逐条执行规则：探活失败、认证失败与规则 SQL 语法错误属系统级故障，
+// 单条超时或学生侧数据问题只影响该项并继续执行。
+func (p *ClickHouseProbe) Evaluate(ctx context.Context, rules []CheckRule) ([]CheckResultItem, error) {
+	if err := p.alive(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ErrTaskTimeout
+		}
+		return nil, fmt.Errorf("ClickHouse 探活失败：%w", err)
+	}
+	items := make([]CheckResultItem, 0, len(rules))
+	for i := range rules {
+		item, err := p.evaluateRule(ctx, &rules[i])
+		if err != nil {
+			return items, err
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+// alive 执行前置 SELECT 1 探活，区分连接/认证故障。
+func (p *ClickHouseProbe) alive(ctx context.Context) error {
+	sqlCtx, cancel := context.WithTimeout(ctx, PerSQLBudget)
+	defer cancel()
+	if _, err := p.Client.Query(sqlCtx, p.Endpoint, p.Auth, "SELECT 1 AS ok", nil); err != nil {
+		return err
+	}
+	return nil
+}
+
+// evaluateRule 执行单条规则并求值断言。
+func (p *ClickHouseProbe) evaluateRule(ctx context.Context, rule *CheckRule) (CheckResultItem, error) {
+	item := CheckResultItem{CheckID: rule.CheckID, Title: rule.Title, Score: rule.Score}
+	sqlCtx, cancel := context.WithTimeout(ctx, PerSQLBudget)
+	defer cancel()
+	rows, err := p.Client.Query(sqlCtx, p.Endpoint, p.Auth, rule.SQL, nil)
+	if err != nil {
+		// 整体预算耗尽优先判定，避免误记成学生侧超时。
+		if ctx.Err() != nil {
+			return item, ErrTaskTimeout
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			item.Status = StatusTimeout
+			item.Message = "单条 SQL 超过 3s 预算"
+			return item, nil
+		}
+		if isSystemLevelQueryError(err) {
+			return item, fmt.Errorf("检查项 %s 的 SQL 无法执行：%w", rule.CheckID, err)
+		}
+		item.Status = StatusFail
+		item.Message = "SQL 执行失败：" + err.Error()
+		return item, nil
+	}
+	res := EvaluateAssertion(rule.Assertion, rows)
+	if !res.Passed {
+		item.Status = StatusFail
+		item.Message = res.Message
+		return item, nil
+	}
+	item.Status = StatusPass
+	item.Awarded = rule.Score
+	return item, nil
+}
+
+// isSystemLevelQueryError 判定系统级故障：连接/认证失败或管理员规则 SQL 语法错误。
+// 学生侧数据问题（缺表、缺列、类型不符等）不属于系统级故障。
+func isSystemLevelQueryError(err error) bool {
+	chErr := asClickHouseError(err)
+	if chErr == nil {
+		return false
+	}
+	if chErr.Stage == StageConnect || chErr.Stage == StageAuth {
+		return true
+	}
+	// ClickHouse 语法错误固定带 "Code: 62."，属管理员规则缺陷。
+	return strings.Contains(chErr.Message, "Code: 62.")
+}

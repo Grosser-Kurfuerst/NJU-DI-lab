@@ -84,9 +84,10 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	envRoutes.POST("/reset", envH.reset)
 	envRoutes.PUT("/ports", envH.updatePorts)
 
-	judgeRoutes := authed.Group("/judge")
-	judgeRoutes.Use(middleware.RequireRoles(model.RoleStudent))
-	judgeRoutes.POST("/ping-clickhouse", judgeH.pingClickHouse)
+	// 预检仍仅限学生；触发评测与查询结果对学生、TA 与管理员开放（服务层按角色校验归属）。
+	authed.POST("/judge/ping-clickhouse", middleware.RequireRoles(model.RoleStudent), judgeH.pingClickHouse)
+	authed.POST("/judge/run", judgeH.runJudge)
+	authed.GET("/judge/result/:submissionId", judgeH.judgeResult)
 
 	authed.POST("/experiments/:id/submit", middleware.RequireRoles(model.RoleStudent), judgeH.submit)
 	authed.GET("/submissions/group", middleware.RequireRoles(model.RoleStudent), judgeH.groupSubmissions)

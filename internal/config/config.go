@@ -35,6 +35,7 @@ type Config struct {
 	MaxManagedGroupNo   int
 	DockerCertRoot      string
 	NjuSSOEnabled       bool
+	JudgeWorkers        int
 }
 
 // Load 从环境变量构建配置并做启动期校验。
@@ -71,6 +72,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	judgeWorkers, err := envInt("JUDGE_WORKERS", 6)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &Config{
 		HTTPAddr:            env("HTTP_ADDR", ":8080"),
 		DBDSN:               strings.TrimSpace(os.Getenv("DB_DSN")),
@@ -91,6 +96,7 @@ func Load() (*Config, error) {
 		MaxManagedGroupNo:   maxManagedGroupNo,
 		DockerCertRoot:      env("DOCKER_CERT_ROOT", "/data/docker-certs"),
 		NjuSSOEnabled:       sso,
+		JudgeWorkers:        judgeWorkers,
 	}
 
 	if cfg.DBDSN == "" {
@@ -119,6 +125,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.MaxManagedGroupNo < 1 || cfg.MaxManagedGroupNo > 250 {
 		return nil, fmt.Errorf("MAX_MANAGED_GROUP_NO 必须在 1~250 之间")
+	}
+	if cfg.JudgeWorkers < 1 || cfg.JudgeWorkers > 32 {
+		return nil, fmt.Errorf("JUDGE_WORKERS 必须在 1~32 之间")
 	}
 	if !strings.HasPrefix(cfg.DockerCertRoot, "/") {
 		return nil, fmt.Errorf("DOCKER_CERT_ROOT 必须是绝对路径")
