@@ -110,6 +110,67 @@ func TestJudgeSystemErrorWhenSnapshotCorrupted(t *testing.T) {
 	}
 }
 
+// TestJudgeSystemErrorWhenCsvReadIOFails 验证 CSV 读取时底层 I/O 故障进入 SYSTEM_ERROR 且保分。
+func TestJudgeSystemErrorWhenCsvReadIOFails(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	sub := e.submitOffline(t, exp.ID, tenTablesCSV())
+	before := e.judgeOnceWithScore(t, sub.ID, 30)
+
+	// 把落盘 CSV 换成同名目录：Open 成功但 Read 返回 EISDIR（真实底层 I/O 故障）。
+	csvPath := filepath.Join(e.store.Root(), before.OfflineFiles["tables_summary"].Path)
+	if err := os.Remove(csvPath); err != nil {
+		t.Fatalf("删除 CSV 文件失败: %v", err)
+	}
+	if err := os.Mkdir(csvPath, 0o750); err != nil {
+		t.Fatalf("创建同名目录失败: %v", err)
+	}
+
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, sub.ID); err != nil {
+		t.Fatalf("重测入队失败: %v", err)
+	}
+	if !e.runPending(t) {
+		t.Fatal("重测任务应被领取")
+	}
+	e.assertValidScorePreserved(t, sub.ID, before)
+	stored := e.mustSubmission(t, sub.ID)
+	for _, leak := range []string{e.store.Root(), "is a directory", "input/output error"} {
+		if strings.Contains(stored.LastError, leak) {
+			t.Fatalf("学生可见诊断泄露了底层信息 %q：%q", leak, stored.LastError)
+		}
+	}
+}
+
+// TestJudgeSystemErrorWhenSnapshotLacksModeRules 验证快照缺少当前模式检查项时保分。
+func TestJudgeSystemErrorWhenSnapshotLacksModeRules(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	e.seedStaticClickHouseEnv(t)
+	fake := newFakeClickHouse(t)
+	e.useFakeClickHouse(t, fake)
+	sub := e.submitOnline(t, exp.ID)
+	before := e.judgeOnceWithScore(t, sub.ID, 30)
+
+	// 只保留水印与离线规则，删掉在线检查项：快照本身仍合法，但与在线提交不匹配。
+	if err := e.db.Exec(
+		"UPDATE test_unit_snapshots SET payload = payload || ?::jsonb WHERE test_unit_id = ? AND version = 1",
+		`{"online_rules": []}`, *before.TestUnitID).Error; err != nil {
+		t.Fatalf("破坏快照失败: %v", err)
+	}
+
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, sub.ID); err != nil {
+		t.Fatalf("重测入队失败: %v", err)
+	}
+	if !e.runPending(t) {
+		t.Fatal("重测任务应被领取")
+	}
+	e.assertValidScorePreserved(t, sub.ID, before)
+	stored := e.mustSubmission(t, sub.ID)
+	if !strings.Contains(stored.LastError, "缺少在线检查项") {
+		t.Fatalf("诊断应指明快照缺少对应模式检查项，实际 %q", stored.LastError)
+	}
+}
+
 // TestJudgeSystemErrorOnWatermarkFileLost 验证水印文件丢失同样进入 SYSTEM_ERROR 并保分。
 func TestJudgeSystemErrorOnWatermarkFileLost(t *testing.T) {
 	e := newJudgeEnv(t)

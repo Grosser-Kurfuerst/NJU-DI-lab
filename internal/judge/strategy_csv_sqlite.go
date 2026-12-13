@@ -168,7 +168,11 @@ func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileSt
 		if errors.Is(err, io.EOF) {
 			return dataErrorf("文件为空")
 		}
-		return dataErrorf("第 1 行解析失败：%v", err)
+		if parseErr := asCSVParseError(err); parseErr != nil {
+			return dataErrorf("第 1 行解析失败：%v", parseErr)
+		}
+		// 底层读取故障（磁盘/文件句柄异常）交回调用方按系统故障处理。
+		return err
 	}
 	index := make(map[string]int, len(header))
 	for i, name := range header {
@@ -191,7 +195,11 @@ func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileSt
 			break
 		}
 		if err != nil {
-			return dataErrorf("第 %d 行解析失败：%v", rowNo+2, err)
+			if parseErr := asCSVParseError(err); parseErr != nil {
+				return dataErrorf("第 %d 行解析失败：%v", rowNo+2, parseErr)
+			}
+			// 底层读取故障交回调用方按系统故障处理，绝不覆盖学生已有成绩。
+			return err
 		}
 		rowNo++
 		if rowNo > slot.MaxRows {
@@ -217,6 +225,15 @@ func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileSt
 		return err
 	}
 	committed = true
+	return nil
+}
+
+// asCSVParseError 识别 CSV 格式错误（学生数据问题）；底层读取故障返回 nil。
+func asCSVParseError(err error) *csv.ParseError {
+	var parseErr *csv.ParseError
+	if errors.As(err, &parseErr) {
+		return parseErr
+	}
 	return nil
 }
 

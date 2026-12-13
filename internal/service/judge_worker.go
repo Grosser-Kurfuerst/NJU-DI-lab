@@ -249,6 +249,12 @@ func (q *JudgeQueue) LoadTask(ctx context.Context, claimed judge.Claimed) (*judg
 			"test_unit_id", *sub.TestUnitID, "version", *sub.TestUnitVersion, "error", err)
 		return nil, errors.New("评测规则快照无效，请联系管理员")
 	}
+	// 快照必须包含当前提交模式对应的检查项（只校验入队固化的快照，不读最新规则替代）。
+	if missing := missingModeRules(&snapshot.Payload, sub.UsedEvalMode); missing != "" {
+		slog.Error("评测规则快照与提交模式不一致", "submission_id", sub.ID,
+			"used_eval_mode", sub.UsedEvalMode, "reason", missing)
+		return nil, errors.New(missing)
+	}
 	task := &judge.Task{
 		Mode:              sub.UsedEvalMode,
 		Payload:           snapshot.Payload,
@@ -283,6 +289,21 @@ func (q *JudgeQueue) LoadTask(ctx context.Context, claimed judge.Claimed) (*judg
 	}
 	task.OfflineCSV = paths
 	return task, nil
+}
+
+// missingModeRules 返回快照缺少当前评测模式检查项时的系统级错误文案。
+func missingModeRules(payload *judge.TestUnitPayload, mode string) string {
+	switch mode {
+	case judge.ModeOnline:
+		if !payload.HasOnlineRules() {
+			return "评测规则快照缺少在线检查项，请联系管理员"
+		}
+	case judge.ModeOffline:
+		if !payload.HasOfflineRules() {
+			return "评测规则快照缺少离线检查项，请联系管理员"
+		}
+	}
+	return ""
 }
 
 // WriteOutcome 实现 judge.TerminalWriter：先锁小组行，再按 run_seq + TESTING 条件写回。

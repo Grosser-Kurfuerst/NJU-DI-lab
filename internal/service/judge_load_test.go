@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -339,15 +340,21 @@ func (m *measure) avg() time.Duration {
 	return total / time.Duration(len(m.values))
 }
 
-// percentile 返回升序取样后的指定分位值。
+// percentile 按最近秩法（nearest-rank）返回分位值：rank = ceil(n*p)，空样本返回 0。
 func (m *measure) percentile(p float64) time.Duration {
 	if len(m.values) == 0 {
 		return 0
 	}
 	sorted := append([]time.Duration(nil), m.values...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	idx := int(float64(len(sorted)-1) * p)
-	return sorted[idx]
+	rank := int(math.Ceil(float64(len(sorted)) * p))
+	if rank < 1 {
+		rank = 1
+	}
+	if rank > len(sorted) {
+		rank = len(sorted)
+	}
+	return sorted[rank-1]
 }
 
 // run 在 Worker 已启动的前提下并发触发 10 组评测，并按 queued_at/started_at/judged_at
@@ -438,6 +445,29 @@ func (e *loadEnv) run(t *testing.T, mode string) loadTimings {
 	timings.p95 = e2e.percentile(0.95)
 	timings.avgE2E = e2e.avg()
 	return timings
+}
+
+// TestLoadPercentileNearestRank 验证 P95 采用最近秩法：10 个样本取最大值，空样本返回 0。
+func TestLoadPercentileNearestRank(t *testing.T) {
+	var empty measure
+	if got := empty.percentile(0.95); got != 0 {
+		t.Fatalf("空样本应返回 0，实际 %v", got)
+	}
+	var single measure
+	single.add(3 * time.Millisecond)
+	if got := single.percentile(0.95); got != 3*time.Millisecond {
+		t.Fatalf("单样本分位应为其本身，实际 %v", got)
+	}
+	var filled measure
+	for i := 1; i <= 10; i++ {
+		filled.add(time.Duration(i) * time.Millisecond)
+	}
+	if got := filled.percentile(0.95); got != 10*time.Millisecond {
+		t.Fatalf("10 个样本的 P95 应取最大 10ms（ceil(10*0.95)-1=9），实际 %v", got)
+	}
+	if got := filled.percentile(0.5); got != 5*time.Millisecond {
+		t.Fatalf("10 个样本的 P50 应取 5ms，实际 %v", got)
+	}
 }
 
 // TestJudgeLoadConcurrentGroups 是 10 组并发压测（在线与离线各一轮）。

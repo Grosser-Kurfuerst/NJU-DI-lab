@@ -137,6 +137,57 @@ func TestOfflineCsvMissingFileIsSystemError(t *testing.T) {
 	}
 }
 
+// failingReader 在读取时返回底层 I/O 错误，用于区分格式错误与读取故障。
+type failingReader struct{ err error }
+
+// Read 直接返回底层错误。
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+// failingReadStore 返回固定底层读取错误的文件源。
+type failingReadStore struct{ err error }
+
+// OpenRead 始终返回会报错的读取器。
+func (s failingReadStore) OpenRead(string) (io.ReadCloser, error) {
+	return io.NopCloser(failingReader{err: s.err}), nil
+}
+
+// TestOfflineCsvReadErrorIsSystemError 验证底层 I/O 故障升级为系统故障，不当成学生零分。
+func TestOfflineCsvReadErrorIsSystemError(t *testing.T) {
+	slot := tableSlot("tables_summary", OfflineColumn{Name: "name", Type: "TEXT", Required: true})
+	rules := []CheckRule{eqRule("r", "SELECT COUNT(*) AS cnt FROM tables_summary", "cnt", float64(1))}
+	ioErr := errors.New("read /data/files/submissions/1/1/1/csv_tables_summary.csv: input/output error")
+	_, err := EvaluateOfflineCSV(context.Background(), []OfflineSlot{slot}, rules,
+		failingReadStore{err: ioErr}, map[string]string{"tables_summary": "csv_tables_summary.csv"})
+	if err == nil || errors.Is(err, ErrTaskTimeout) {
+		t.Fatalf("底层 I/O 故障应返回系统级错误，实际 %v", err)
+	}
+	if strings.Contains(err.Error(), "input/output error") || strings.Contains(err.Error(), "/data/files") {
+		t.Fatalf("学生可见文案不得包含底层错误或服务器路径：%q", err)
+	}
+}
+
+// TestOfflineCsvFormatErrorStaysStudentData 验证 CSV 格式错误仍按学生数据问题处理。
+func TestOfflineCsvFormatErrorStaysStudentData(t *testing.T) {
+	slot := tableSlot("tables_summary", OfflineColumn{Name: "name", Type: "TEXT", Required: true})
+	rules := []CheckRule{
+		eqRule("r", "SELECT COUNT(*) AS cnt FROM tables_summary", "cnt", float64(1)),
+		eqRule("independent", "SELECT 1 AS cnt", "cnt", float64(1)),
+	}
+	// 引号未闭合属于 csv.ParseError。
+	files := mapFileStore{"csv_tables_summary.csv": []byte("name\n\"unclosed\n")}
+	items, err := EvaluateOfflineCSV(context.Background(), []OfflineSlot{slot}, rules, files,
+		map[string]string{"tables_summary": "csv_tables_summary.csv"})
+	if err != nil {
+		t.Fatalf("格式错误不应升级为系统故障: %v", err)
+	}
+	if items[0].Status != StatusFail || !strings.Contains(items[0].Message, "解析失败") {
+		t.Fatalf("引用该表的检查项应失败并给出解析诊断，实际 %+v", items[0])
+	}
+	if items[1].Status != StatusPass {
+		t.Fatalf("不引用该表的检查项必须继续执行，实际 %+v", items[1])
+	}
+}
+
 // TestOfflineCsvTableNameOverlapStaysLocal 验证表名重叠（orders/orders_summary）互不误判。
 func TestOfflineCsvTableNameOverlapStaysLocal(t *testing.T) {
 	slots := []OfflineSlot{
