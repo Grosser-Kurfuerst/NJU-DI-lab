@@ -13,6 +13,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"njudilab/internal/judge"
 	"njudilab/internal/model"
 	"njudilab/internal/pkg/crypto"
 	"njudilab/internal/pkg/filestore"
@@ -378,7 +379,8 @@ func TestRecomputeFinalSubmissionPrefersHighestValidScore(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := e.db.Transaction(func(tx *gorm.DB) error {
-		return RecomputeFinalSubmissionTx(tx, exp.ID, e.groupID)
+		_, err := RecomputeFinalSubmissionTx(tx, exp.ID, e.groupID)
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +401,8 @@ func TestRecomputeFinalSubmissionPrefersHighestValidScore(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := e.db.Transaction(func(tx *gorm.DB) error {
-		return RecomputeFinalSubmissionTx(tx, exp.ID, e.groupID)
+		_, err := RecomputeFinalSubmissionTx(tx, exp.ID, e.groupID)
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -548,18 +551,46 @@ func TestFinalScoreForStudentFormula(t *testing.T) {
 		},
 	}
 	cap := 90.0
-	if got := finalScoreForStudent(sub, 1, &cap); got == nil || *got != 90 {
-		t.Fatalf("封顶后应得 90，实际 %v", got)
+	got, err := finalScoreForStudent(sub, 1, &cap)
+	if err != nil || got == nil || *got != 90 {
+		t.Fatalf("封顶后应得 90，实际 %v/%v", got, err)
 	}
-	if got := finalScoreForStudent(sub, 2, &cap); got == nil || *got != 70 {
-		t.Fatalf("个人系数折算应得 70，实际 %v", got)
+	got, err = finalScoreForStudent(sub, 2, &cap)
+	if err != nil || got == nil || *got != 70 {
+		t.Fatalf("个人系数折算应得 70，实际 %v/%v", got, err)
 	}
-	if got := finalScoreForStudent(sub, 3, nil); got != nil {
-		t.Fatalf("不在快照中的成员应为 null，实际 %v", *got)
+	if got, err := finalScoreForStudent(sub, 3, nil); err != nil || got != nil {
+		t.Fatalf("不在快照中的成员应为 null，实际 %v/%v", got, err)
 	}
-	unreviewed := &model.Submission{}
-	if got := finalScoreForStudent(unreviewed, 1, nil); got != nil {
-		t.Fatalf("未批阅应为 null，实际 %v", *got)
+	if got, err := finalScoreForStudent(&model.Submission{}, 1, nil); err != nil || got != nil {
+		t.Fatalf("未批阅应为 null，实际 %v/%v", got, err)
+	}
+
+	// 已批阅但缺少固化字段必须显式报错，绝不回退实时分或默认 0 分。
+	missingGraded := &model.Submission{
+		AutoScore: 88, ManualScore: &manual, ReviewedAt: &reviewed,
+		MemberSnapshot: []model.MemberSnapshot{{UserID: 1, Weight: 1, Offset: 0}},
+	}
+	if _, err := finalScoreForStudent(missingGraded, 1, nil); err == nil {
+		t.Fatal("缺少固化客观分应返回数据异常")
+	}
+	missingManual := &model.Submission{
+		AutoScore: 88, GradedAutoScore: &graded, ReviewedAt: &reviewed,
+		MemberSnapshot: []model.MemberSnapshot{{UserID: 1, Weight: 1, Offset: 0}},
+	}
+	if _, err := finalScoreForStudent(missingManual, 1, nil); err == nil {
+		t.Fatal("缺少人工分应返回数据异常")
+	}
+	// 固化客观分为 0 时应正常计算。
+	zero := 0.0
+	zeroSub := &model.Submission{
+		AutoScore: 88, GradedAutoScore: &zero, ManualScore: &manual, BonusScore: 0,
+		ReviewedAt:     &reviewed,
+		MemberSnapshot: []model.MemberSnapshot{{UserID: 1, Weight: 1, Offset: 0}},
+	}
+	got, err = finalScoreForStudent(zeroSub, 1, nil)
+	if err != nil || got == nil || *got != 30 {
+		t.Fatalf("固化 0 分应得 30，实际 %v/%v", got, err)
 	}
 }
 
@@ -597,4 +628,186 @@ func TestConcurrentSubmissionsKeepSingleFinal(t *testing.T) {
 	if finals != 1 {
 		t.Fatalf("同一小组同一实验必须只有 1 条正式版，实际 %d", finals)
 	}
+}
+
+// TestSubmitFailsBeforeWriteWhenResponseDataQueryFails 验证响应所需数据在任何写入前读取：
+// 提交人信息查询失败时不得留下提交记录、正式文件或小组锁定。
+func TestSubmitFailsBeforeWriteWhenResponseDataQueryFails(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+
+	// 注入故障：事务提交后不存在响应构造查询，这里验证其唯一前置读取（提交人姓名）失败即整体失败。
+	err := e.db.Callback().Query().Before("gorm:query").Register("test:fail_user_query", func(tx *gorm.DB) {
+		if tx.Statement.Table == "users" {
+			_ = tx.AddError(errors.New("注入的提交人查询失败"))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = e.db.Callback().Query().Remove("test:fail_user_query")
+	}()
+
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+	if err == nil {
+		t.Fatal("注入故障后提交应失败")
+	}
+	if got := e.countSubmissions(t, e.groupID); got != 0 {
+		t.Fatalf("响应数据读取失败不得残留提交记录，实际 %d", got)
+	}
+	e.assertNoTempFiles(t)
+	var group model.LabGroup
+	if err := e.db.First(&group, e.groupID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if group.Locked {
+		t.Fatal("响应数据读取失败不得锁定小组")
+	}
+}
+
+// TestSubmitDoesNotReparseFilesWhileHoldingLocks 验证取得实验行锁后不再解析上传文件：
+// 等待锁期间破坏临时 CSV 内容，提交仍按事务外解析结果成功。
+func TestSubmitDoesNotReparseFilesWhileHoldingLocks(t *testing.T) {
+	e := newSubmissionEnv(t)
+	e.seedStaticClickHouseEnv(t)
+	exp, err := e.exps.Create(e.ctx, ExperimentInput{
+		Category: "阶段四", Title: "在线作业", EvalMode: model.EvalModeOnline,
+		AutoMaxScore: 30, ManualMaxScore: 40,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onlineRules := rulePayload(20)
+	onlineRules.OfflineSlotsAndRules.Rules = nil
+	onlineRules.OfflineSlotsAndRules.Slots = nil
+	unit, err := e.units.Create(e.ctx, TestUnitInput{Payload: onlineRules, Description: "在线规则"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.units.BindExperiment(e.ctx, exp.ID, &unit.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	holdTx, err := e.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	txCtx, err := holdTx.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = txCtx.Rollback()
+	}()
+	if _, err := txCtx.Exec("SELECT id FROM experiments WHERE id = $1 FOR UPDATE", exp.ID); err != nil {
+		t.Fatalf("持有实验行锁失败: %v", err)
+	}
+
+	up := e.upload(t)
+	up.UsedEvalMode = model.EvalModeOnline
+	up.CHDatabase = "di_lab"
+	up.CHUsername = "default"
+	csvPath := up.OfflineCSV["tables_summary"].TempPath
+	up.OfflineCSV = map[string]*filestore.Saved{}
+	up.OfflineCSVName = map[string]string{}
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
+		result <- err
+	}()
+	time.Sleep(250 * time.Millisecond)
+	// 事务外已经解析完成；此处破坏临时文件内容，若持锁阶段重新解析必然失败。
+	if err := os.WriteFile(csvPath, []byte{0x00}, 0o600); err != nil {
+		t.Fatalf("破坏临时文件失败: %v", err)
+	}
+	if _, err := txCtx.Exec("COMMIT"); err != nil {
+		t.Fatalf("释放实验行锁失败: %v", err)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("持锁阶段不应重新解析文件: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("提交在锁释放后未返回")
+	}
+}
+
+// TestSubmitRevalidatesLatestRulesWithoutReparsing 验证取得实验行锁后按最新规则复核：
+// 等待锁期间规则新增必选列（已提交入库），提交必须按最新规则拒绝且不重新解析文件。
+func TestSubmitRevalidatesLatestRulesWithoutReparsing(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	unitID := *mustExperimentTestUnitID(t, e, exp.ID)
+
+	holdTx, err := e.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	txCtx, err := holdTx.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = txCtx.Rollback()
+	}()
+	if _, err := txCtx.Exec("SELECT id FROM experiments WHERE id = $1 FOR UPDATE", exp.ID); err != nil {
+		t.Fatalf("持有实验行锁失败: %v", err)
+	}
+
+	up := e.upload(t)
+	result := make(chan error, 1)
+	go func() {
+		_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
+		result <- err
+	}()
+	time.Sleep(250 * time.Millisecond)
+
+	// 模拟规则更新在提交取得实验行锁之前完成提交（绕过会争用实验锁的服务层校验）。
+	updated := rulePayload(20)
+	updated.OfflineSlotsAndRules.Slots[0].Columns = append(updated.OfflineSlotsAndRules.Slots[0].Columns,
+		judge.OfflineColumn{Name: "extra_required", Type: "TEXT", Required: true})
+	body, err := json.Marshal(updated.OfflineSlotsAndRules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Exec("UPDATE test_units SET offline_slots_and_rules = ?::jsonb, version = version + 1 WHERE id = ?",
+		string(body), unitID).Error; err != nil {
+		t.Fatalf("更新规则失败: %v", err)
+	}
+	if _, err := txCtx.Exec("COMMIT"); err != nil {
+		t.Fatalf("释放实验行锁失败: %v", err)
+	}
+
+	select {
+	case err := <-result:
+		appErr := asAppError(t, err, response.CodeBadRequest)
+		if !strings.Contains(appErr.Message, "缺少必选列") {
+			t.Fatalf("应按最新规则拒绝，实际 %q", appErr.Message)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("提交在锁释放后未返回")
+	}
+	if got := e.countSubmissions(t, e.groupID); got != 0 {
+		t.Fatalf("规则复核失败不得写入提交，实际 %d", got)
+	}
+	e.assertNoTempFiles(t)
+}
+
+// mustExperimentTestUnitID 返回实验绑定的规则单元 ID。
+func mustExperimentTestUnitID(t *testing.T, e *submissionEnv, experimentID int64) *int64 {
+	t.Helper()
+	var row struct {
+		TestUnitID *int64
+	}
+	if err := e.db.Model(&model.Experiment{}).Select("test_unit_id").
+		Where("id = ?", experimentID).Take(&row).Error; err != nil {
+		t.Fatalf("读取实验规则绑定失败: %v", err)
+	}
+	if row.TestUnitID == nil {
+		t.Fatal("实验未绑定规则")
+	}
+	return row.TestUnitID
 }

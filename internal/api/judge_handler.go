@@ -53,8 +53,8 @@ func (h *JudgeHandler) submit(c *gin.Context) {
 		response.Fail(c, err)
 		return
 	}
-	// 提前校验实验可见性（归档/不存在直接 404），详细规则校验在服务层事务内完成。
-	if _, err := h.subs.SubmissionSpec(c.Request.Context(), experimentID); err != nil {
+	// 上传前只做可见性检查（不加载完整规则），详细校验在服务层完成。
+	if err := h.subs.SubmissionAccess(c.Request.Context(), experimentID); err != nil {
 		response.Fail(c, err)
 		return
 	}
