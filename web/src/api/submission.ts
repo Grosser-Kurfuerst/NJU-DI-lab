@@ -1,16 +1,8 @@
 import { get, http } from './http'
+import { buildSubmissionForm, type SubmissionUploadPayload } from '@/utils/submissionForm'
 import type { SubmissionRecord } from './types'
 
-export interface SubmissionUploadPayload {
-  usedEvalMode: 'ONLINE' | 'OFFLINE'
-  report: File
-  code: File
-  watermark?: File | null
-  chDatabase?: string
-  chUsername?: string
-  chPassword?: string
-  offlineCSV: Record<string, File>
-}
+export type { SubmissionUploadPayload } from '@/utils/submissionForm'
 
 /** 双模提交：multipart 流式上传，带进度回调。 */
 export async function submitExperiment(
@@ -18,19 +10,7 @@ export async function submitExperiment(
   payload: SubmissionUploadPayload,
   onProgress?: (percent: number) => void,
 ): Promise<SubmissionRecord> {
-  const form = new FormData()
-  form.append('used_eval_mode', payload.usedEvalMode)
-  form.append('report', payload.report, payload.report.name)
-  form.append('code', payload.code, payload.code.name)
-  if (payload.watermark) form.append('watermark', payload.watermark, payload.watermark.name)
-  if (payload.usedEvalMode === 'ONLINE') {
-    form.append('ch_database', payload.chDatabase || '')
-    form.append('ch_username', payload.chUsername || '')
-    form.append('ch_password', payload.chPassword || '')
-  }
-  for (const [slotKey, file] of Object.entries(payload.offlineCSV)) {
-    form.append(`csv_${slotKey}`, file, file.name)
-  }
+  const form = buildSubmissionForm(payload)
   const { data } = await http.post<{ code: number; data: SubmissionRecord }>(
     `/experiments/${experimentId}/submit`,
     form,

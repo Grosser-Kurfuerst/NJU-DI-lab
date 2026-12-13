@@ -32,6 +32,8 @@ const localCredentials = reactive<ClickHouseCredentials>({
 const current = computed<ClickHouseCredentials>(() => props.credentials ?? localCredentials)
 
 const result = ref<ClickHousePingResult | null>(null)
+// 当前展示结果对应的凭据快照；凭据一旦变化即失效，避免显示过期成功态。
+const resultCredentials = ref<ClickHouseCredentials | null>(null)
 const pinging = ref(false)
 const cooldown = ref(0)
 let cooldownTimer: number | undefined
@@ -40,16 +42,15 @@ function updateCredential(field: keyof ClickHouseCredentials, value: string) {
   const next: ClickHouseCredentials = { ...current.value, [field]: value }
   if (props.credentials) emit('update:credentials', next)
   else Object.assign(localCredentials, next)
-  // 凭据一旦变化，之前的预检结论立即失效，避免展示过期成功状态。
-  result.value = null
 }
 
-// 父组件（提交弹窗复用实例、重开时重置凭据）修改共享凭据时同样失效旧结果。
+// 唯一的凭据变化入口：本地输入与父组件重置（重开弹窗）都会失效旧预检结果。
 watch(
-  () => ({ ...current.value }),
-  (next, prev) => {
-    if (prev && !sameCredentials(next, prev)) {
+  current,
+  (next) => {
+    if (resultCredentials.value && !sameCredentials(next, resultCredentials.value)) {
       result.value = null
+      resultCredentials.value = null
     }
   },
   { deep: true },
@@ -99,11 +100,13 @@ async function ping() {
   }
   pinging.value = true
   result.value = null
+  resultCredentials.value = null
   try {
     const response = await pingClickHouse(buildPingRequest(props.experimentId, snapshot))
     // 等待期间学生改过凭据时丢弃旧响应，绝不覆盖当前输入。
     if (isStaleResponse(snapshot, current.value)) return
     result.value = response
+    resultCredentials.value = snapshot
     if (!response.ok) return
     if (pingView(response).state === 'warn') {
       ElMessage.warning(
