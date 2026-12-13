@@ -92,7 +92,8 @@ func main() {
 	tokens := auth.NewManager(cfg.JWTSecret, cfg.JWTTTLHours)
 	authSvc := service.NewAuthService(db, tokens, auth.NewLocalAuthProvider(db))
 	adminUserSvc := service.NewAdminUserService(db)
-	groupSvc := service.NewGroupService(db, cfg.GroupMaxMembers, service.NewEnvGroupProtector(db))
+	groupSvc := service.NewGroupService(db, cfg.GroupMaxMembers, service.NewUnionGroupProtector(
+		service.NewEnvGroupProtector(db), service.NewSubmissionGroupProtector(db)))
 	store, err := filestore.New(cfg.FileStorageDir)
 	if err != nil {
 		slog.Error("初始化文件存储失败", "error", err)

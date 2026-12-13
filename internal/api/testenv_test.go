@@ -58,7 +58,8 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	tokens := auth.NewManager(strings.Repeat("k", 32), 1)
 	authSvc := service.NewAuthService(db, tokens, auth.NewLocalAuthProvider(db))
 	adminSvc := service.NewAdminUserService(db)
-	groupSvc := service.NewGroupService(db, 4, nil)
+	groupSvc := service.NewGroupService(db, 4, service.NewUnionGroupProtector(
+		service.NewEnvGroupProtector(db), service.NewSubmissionGroupProtector(db)))
 	store, err := filestore.New(t.TempDir())
 	if err != nil {
 		t.Fatalf("初始化测试文件存储失败: %v", err)
