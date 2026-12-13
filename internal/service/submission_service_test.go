@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -666,28 +668,42 @@ func TestSubmitFailsBeforeWriteWhenResponseDataQueryFails(t *testing.T) {
 	}
 }
 
-// TestSubmitDoesNotReparseFilesWhileHoldingLocks 验证取得实验行锁后不再解析上传文件：
-// 等待锁期间破坏临时 CSV 内容，提交仍按事务外解析结果成功。
+// signalOnExperimentLock 注册一次性探针：Submit 发出 experiments ... FOR UPDATE 查询时关闭信号，
+// 用于确定性确认「事务外校验已完成、事务已进入实验行锁等待」，避免依赖 sleep 猜测进度。
+func (e *submissionEnv) signalOnExperimentLock(t *testing.T) (wait func(), cleanup func()) {
+	t.Helper()
+	done := make(chan struct{})
+	var once sync.Once
+	err := e.db.Callback().Query().Before("gorm:query").Register("test:experiment_lock_probe",
+		func(tx *gorm.DB) {
+			// 事务内的第一条 experiments 查询即加锁读取（事务外读取走连接池，不是 *sql.Tx）。
+			if tx.Statement.Table != "experiments" {
+				return
+			}
+			if _, inTx := tx.Statement.ConnPool.(*sql.Tx); !inTx {
+				return
+			}
+			once.Do(func() { close(done) })
+		})
+	if err != nil {
+		t.Fatalf("注册实验行锁探针失败: %v", err)
+	}
+	return func() {
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("提交未进入实验行锁等待阶段")
+			}
+		}, func() {
+			_ = e.db.Callback().Query().Remove("test:experiment_lock_probe")
+		}
+}
+
+// TestSubmitDoesNotReparseFilesWhileHoldingLocks 验证取得实验行锁后不再解析离线 CSV：
+// 等待锁期间把真实参与提交的 CSV 改成非法内容，提交仍按事务外解析结果成功并落盘。
 func TestSubmitDoesNotReparseFilesWhileHoldingLocks(t *testing.T) {
 	e := newSubmissionEnv(t)
-	e.seedStaticClickHouseEnv(t)
-	exp, err := e.exps.Create(e.ctx, ExperimentInput{
-		Category: "阶段四", Title: "在线作业", EvalMode: model.EvalModeOnline,
-		AutoMaxScore: 30, ManualMaxScore: 40,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	onlineRules := rulePayload(20)
-	onlineRules.OfflineSlotsAndRules.Rules = nil
-	onlineRules.OfflineSlotsAndRules.Slots = nil
-	unit, err := e.units.Create(e.ctx, TestUnitInput{Payload: onlineRules, Description: "在线规则"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.units.BindExperiment(e.ctx, exp.ID, &unit.ID); err != nil {
-		t.Fatal(err)
-	}
+	exp := e.offlineExperiment(t)
 
 	holdTx, err := e.db.DB()
 	if err != nil {
@@ -704,27 +720,31 @@ func TestSubmitDoesNotReparseFilesWhileHoldingLocks(t *testing.T) {
 		t.Fatalf("持有实验行锁失败: %v", err)
 	}
 
+	// 真实离线提交：CSV 参与校验与落盘。
 	up := e.upload(t)
-	up.UsedEvalMode = model.EvalModeOnline
-	up.CHDatabase = "di_lab"
-	up.CHUsername = "default"
 	csvPath := up.OfflineCSV["tables_summary"].TempPath
-	up.OfflineCSV = map[string]*filestore.Saved{}
-	up.OfflineCSVName = map[string]string{}
+	if csvPath == "" {
+		t.Fatal("离线提交缺少 CSV 临时文件")
+	}
+	wait, cleanup := e.signalOnExperimentLock(t)
+	defer cleanup()
 
 	result := make(chan error, 1)
 	go func() {
 		_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
 		result <- err
 	}()
-	time.Sleep(250 * time.Millisecond)
-	// 事务外已经解析完成；此处破坏临时文件内容，若持锁阶段重新解析必然失败。
-	if err := os.WriteFile(csvPath, []byte{0x00}, 0o600); err != nil {
-		t.Fatalf("破坏临时文件失败: %v", err)
+
+	// 探针触发即代表事务外 CSV 校验已经完成且已进入行锁等待。
+	wait()
+	// 破坏临时 CSV（NUL 字节 + 非法 UTF-8）：若持锁阶段重新解析/校验必然失败。
+	if err := os.WriteFile(csvPath, []byte{0x00, 0xff, 0xfe}, 0o600); err != nil {
+		t.Fatalf("破坏临时 CSV 失败: %v", err)
 	}
 	if _, err := txCtx.Exec("COMMIT"); err != nil {
 		t.Fatalf("释放实验行锁失败: %v", err)
 	}
+
 	select {
 	case err := <-result:
 		if err != nil {
@@ -733,6 +753,19 @@ func TestSubmitDoesNotReparseFilesWhileHoldingLocks(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("提交在锁释放后未返回")
 	}
+
+	var stored model.Submission
+	if err := e.db.Where("experiment_id = ? AND group_id = ?", exp.ID, e.groupID).First(&stored).Error; err != nil {
+		t.Fatalf("离线提交应成功落库: %v", err)
+	}
+	published := stored.OfflineFiles["tables_summary"]
+	if published.Path == "" {
+		t.Fatalf("离线 CSV 应随提交发布: %+v", stored.OfflineFiles)
+	}
+	if _, _, err := e.store.Open(published.Path); err != nil {
+		t.Fatalf("发布的 CSV 文件应存在: %v", err)
+	}
+	e.assertNoTempFiles(t)
 }
 
 // TestSubmitRevalidatesLatestRulesWithoutReparsing 验证取得实验行锁后按最新规则复核：
@@ -759,11 +792,14 @@ func TestSubmitRevalidatesLatestRulesWithoutReparsing(t *testing.T) {
 
 	up := e.upload(t)
 	result := make(chan error, 1)
+	wait, cleanup := e.signalOnExperimentLock(t)
+	defer cleanup()
 	go func() {
 		_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
 		result <- err
 	}()
-	time.Sleep(250 * time.Millisecond)
+	// 探针触发即代表事务已进入实验行锁等待，此刻提交尚未读取最新规则。
+	wait()
 
 	// 模拟规则更新在提交取得实验行锁之前完成提交（绕过会争用实验锁的服务层校验）。
 	updated := rulePayload(20)
