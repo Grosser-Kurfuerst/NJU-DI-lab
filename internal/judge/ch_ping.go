@@ -68,7 +68,17 @@ func (p *Pinger) Ping(ctx context.Context, req PingRequest) PingResult {
 	if err != nil {
 		return failureResult(err, StageAuth, "")
 	}
-	result := PingResult{OK: true, Stage: StageAuth, Version: firstCellString(rows, "ver")}
+	version := firstCellString(rows, "ver")
+	if strings.TrimSpace(version) == "" {
+		// HTTP 200 但无有效版本行（空响应/{}/null/缺 ver）不能算作认证成功。
+		return PingResult{
+			OK:      false,
+			Stage:   StageAuth,
+			Message: "ClickHouse 版本探测未返回有效结果（响应缺少非空 version 字段）",
+			Hint:    "请确认 ClickHouse 服务版本正常且账号具备查询权限",
+		}
+	}
+	result := PingResult{OK: true, Stage: StageAuth, Version: version}
 	if req.ExpectedTables == nil {
 		return result
 	}

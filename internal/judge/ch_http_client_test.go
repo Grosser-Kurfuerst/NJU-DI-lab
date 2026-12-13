@@ -229,6 +229,65 @@ func TestPingerStagesAndCooldown(t *testing.T) {
 		}
 	})
 
+	t.Run("版本响应无效时判定失败", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"空响应", ""},
+			{"空对象", "{}\n"},
+			{"null", "null\n"},
+			{"缺少 ver 字段", "{\"uptime\":\"1\"}\n"},
+			{"ver 为空串", "{\"ver\":\"  \"}\n"},
+			{"ver 非字符串", "{\"ver\":123}\n"},
+		}
+		for _, tc := range cases {
+			endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			})
+			result := NewPinger(NewClickHouseClient(), 3*time.Second).
+				Ping(context.Background(), PingRequest{Endpoint: endpoint, Auth: testAuth()})
+			if result.OK || result.Stage != StageAuth {
+				t.Fatalf("%s 应判定 AUTH 阶段失败，实际 %+v", tc.name, result)
+			}
+			if !strings.Contains(result.Message, "版本探测") {
+				t.Fatalf("%s 应给出明确诊断，实际 %q", tc.name, result.Message)
+			}
+		}
+	})
+
+	t.Run("授权版本响应通过", func(t *testing.T) {
+		endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "{\"ver\":\"ClickHouse 23.8.1.1\"}\n")
+		})
+		result := NewPinger(NewClickHouseClient(), 3*time.Second).
+			Ping(context.Background(), PingRequest{Endpoint: endpoint, Auth: testAuth()})
+		if !result.OK || result.Version != "ClickHouse 23.8.1.1" {
+			t.Fatalf("合法版本应通过: %+v", result)
+		}
+	})
+
+	t.Run("查表结果为空仍属合法业务结果", func(t *testing.T) {
+		endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "version()") {
+				_, _ = io.WriteString(w, "{\"ver\":\"23.8.1.1\"}\n")
+				return
+			}
+			// 表名查询返回空结果集：库中没有任何表。
+		})
+		result := NewPinger(NewClickHouseClient(), 3*time.Second).Ping(context.Background(), PingRequest{
+			Endpoint: endpoint, Auth: testAuth(),
+			ExpectedTables: []string{"pri_cust_contact_info"},
+		})
+		if !result.OK || result.Stage != StageTables {
+			t.Fatalf("空表结果应通过且停在 TABLES 阶段: %+v", result)
+		}
+		if result.MatchedCount != 0 || len(result.MissingTables) != 1 {
+			t.Fatalf("空表结果应报告缺失表: %+v", result)
+		}
+	})
+
 	t.Run("比对预期表名", func(t *testing.T) {
 		endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
