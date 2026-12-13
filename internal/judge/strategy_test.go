@@ -136,6 +136,9 @@ func TestOfflineCsvSyntaxErrorIsSystemError(t *testing.T) {
 	if err == nil || errors.Is(err, ErrTaskTimeout) {
 		t.Fatalf("规则 SQL 语法错误应返回系统级错误，实际 %v", err)
 	}
+	if strings.Contains(err.Error(), "SELEC") {
+		t.Fatalf("系统级诊断不得泄露规则 SQL：%v", err)
+	}
 }
 
 // TestOfflineCsvRespectsTaskCancellation 验证整体预算耗尽返回 ErrTaskTimeout。
@@ -243,6 +246,9 @@ func TestClickHouseProbeSystemErrors(t *testing.T) {
 		_, err := probe.Evaluate(context.Background(), []CheckRule{eqRule("bad", "SELEC 1", "cnt", float64(1))})
 		if err == nil {
 			t.Fatal("管理员规则 SQL 语法错误应返回系统级错误")
+		}
+		if strings.Contains(err.Error(), "SELEC") {
+			t.Fatalf("系统级诊断不得泄露规则 SQL：%v", err)
 		}
 	})
 }

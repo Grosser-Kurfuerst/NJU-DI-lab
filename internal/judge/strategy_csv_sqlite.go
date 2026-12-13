@@ -74,7 +74,8 @@ func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckR
 				continue
 			}
 			if isSQLiteSyntaxError(err) {
-				return items, fmt.Errorf("检查项 %s 的 SQL 无法执行：%w", rule.CheckID, err)
+				// 诊断只暴露检查项 ID，不回显规则 SQL 原文。
+				return items, fmt.Errorf("检查项 %s 的 SQL 无法执行：SQL 语法错误", rule.CheckID)
 			}
 			item.Status = StatusFail
 			item.Message = "SQL 执行失败：" + err.Error()

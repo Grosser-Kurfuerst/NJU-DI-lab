@@ -28,7 +28,7 @@ func (p *ClickHouseProbe) Evaluate(ctx context.Context, rules []CheckRule) ([]Ch
 		if ctx.Err() != nil {
 			return nil, ErrTaskTimeout
 		}
-		return nil, fmt.Errorf("ClickHouse 探活失败：%w", err)
+		return nil, systemError("ClickHouse 探活失败", err)
 	}
 	items := make([]CheckResultItem, 0, len(rules))
 	for i := range rules {
@@ -68,7 +68,7 @@ func (p *ClickHouseProbe) evaluateRule(ctx context.Context, rule *CheckRule) (Ch
 			return item, nil
 		}
 		if isSystemLevelQueryError(err) {
-			return item, fmt.Errorf("检查项 %s 的 SQL 无法执行：%w", rule.CheckID, err)
+			return item, systemError("检查项 "+rule.CheckID+" 的 SQL 无法执行", err)
 		}
 		item.Status = StatusFail
 		item.Message = "SQL 执行失败：" + err.Error()
@@ -83,6 +83,19 @@ func (p *ClickHouseProbe) evaluateRule(ctx context.Context, rule *CheckRule) (Ch
 	item.Status = StatusPass
 	item.Awarded = rule.Score
 	return item, nil
+}
+
+// systemError 生成可写给学生看的系统级诊断：只保留失败阶段与状态码，
+// 绝不包含规则 SQL、连接凭据等敏感内容（详细原因由运维排查）。
+func systemError(label string, err error) error {
+	chErr := asClickHouseError(err)
+	if chErr == nil {
+		return fmt.Errorf("%s", label)
+	}
+	if chErr.Stage == StageConnect || chErr.Stage == StageAuth {
+		return fmt.Errorf("%s：ClickHouse %s 阶段失败", label, chErr.Stage)
+	}
+	return fmt.Errorf("%s：SQL 语法错误（HTTP %d）", label, chErr.Status)
 }
 
 // isSystemLevelQueryError 判定系统级故障：连接/认证失败或管理员规则 SQL 语法错误。

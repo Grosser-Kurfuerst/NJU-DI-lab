@@ -1,7 +1,9 @@
 package service
 
 import (
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,6 +64,42 @@ func TestRunJudgeRejectsDuplicateWhileQueued(t *testing.T) {
 	}
 	_, err = e.svc.RunJudge(e.ctx, e.userID, false, sub.ID)
 	asAppError(t, err, response.CodeJudgeBusy)
+}
+
+// TestRunJudgeConcurrentTrigger 验证并发触发只入队一次，其余返回 40909。
+func TestRunJudgeConcurrentTrigger(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	sub := e.submitOffline(t, exp.ID, "")
+
+	const callers = 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	success := 0
+	busy := 0
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := e.svc.RunJudge(e.ctx, e.userID, false, sub.ID)
+			mu.Lock()
+			defer mu.Unlock()
+			var appErr *response.AppError
+			switch {
+			case err == nil:
+				success++
+			case errors.As(err, &appErr) && appErr.Code == response.CodeJudgeBusy:
+				busy++
+			}
+		}()
+	}
+	wg.Wait()
+	if success != 1 || busy != callers-1 {
+		t.Fatalf("并发触发应只成功 1 次、其余 40909，实际成功 %d 忙碌 %d", success, busy)
+	}
+	if stored := e.mustSubmission(t, sub.ID); stored.RunSeq != 1 {
+		t.Fatalf("并发触发只能推进一次 run_seq，实际 %d", stored.RunSeq)
+	}
 }
 
 // TestRunJudgeAuthorizationAndDeadline 验证非本组 40301、超期 40303，且助教可代触发。
