@@ -14,22 +14,17 @@ import (
 // RecomputeFinalSubmissionTx 在已持小组行锁的事务内选出唯一正式计分版本，返回胜出提交 ID。
 // 已手动指定或已批阅的正式版永不被自动覆盖；重测中或重测报错时保留上一次有效评测分。
 func RecomputeFinalSubmissionTx(tx *gorm.DB, experimentID, groupID int64) (int64, error) {
-	var pinned int64
-	err := tx.Model(&model.Submission{}).
+	// 一次查询同时完成「是否存在受保护正式版」与「取其 ID」。
+	var protected model.Submission
+	err := tx.Select("id").
 		Where("experiment_id = ? AND group_id = ? AND is_final = TRUE AND (final_manual_selected = TRUE OR reviewed_at IS NOT NULL)",
-			experimentID, groupID).Count(&pinned).Error
-	if err != nil {
-		return 0, err
+			experimentID, groupID).
+		Take(&protected).Error
+	if err == nil {
+		return protected.ID, nil
 	}
-	if pinned > 0 {
-		// 已有受保护的正式版：直接返回它，避免额外查询。
-		var current model.Submission
-		err := tx.Select("id").Where("experiment_id = ? AND group_id = ? AND is_final = TRUE",
-			experimentID, groupID).First(&current).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return 0, err
-		}
-		return current.ID, nil
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, err
 	}
 
 	var exp model.Experiment
@@ -46,13 +41,14 @@ func RecomputeFinalSubmissionTx(tx *gorm.DB, experimentID, groupID int64) (int64
 		return q
 	}
 
+	// 选版只需要提交 ID，避免加载完整 Submission（含 JSONB 明细）。
 	var winner model.Submission
-	err = beforeDeadline(tx.Where("experiment_id = ? AND group_id = ? AND valid_run_seq IS NOT NULL",
+	err = beforeDeadline(tx.Select("id").Where("experiment_id = ? AND group_id = ? AND valid_run_seq IS NOT NULL",
 		experimentID, groupID)).
-		Order("auto_score DESC, valid_judged_at DESC, id DESC").First(&winner).Error
+		Order("auto_score DESC, valid_judged_at DESC, id DESC").Take(&winner).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		err = beforeDeadline(tx.Where("experiment_id = ? AND group_id = ?", experimentID, groupID)).
-			Order("created_at DESC, id DESC").First(&winner).Error
+		err = beforeDeadline(tx.Select("id").Where("experiment_id = ? AND group_id = ?", experimentID, groupID)).
+			Order("created_at DESC, id DESC").Take(&winner).Error
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return 0, nil
