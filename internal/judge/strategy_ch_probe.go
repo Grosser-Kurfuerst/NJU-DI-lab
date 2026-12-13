@@ -12,6 +12,9 @@ import (
 // chErrorCodePattern 提取 ClickHouse 错误文本中的错误码（形如 "Code: 60."）。
 var chErrorCodePattern = regexp.MustCompile(`Code:\s*(\d+)`)
 
+// chTimeoutErrorCode 是 ClickHouse 服务端执行超时（TIMEOUT_EXCEEDED）错误码。
+const chTimeoutErrorCode = "159"
+
 // PerSQLBudget 是单条 SQL 的执行预算。
 const PerSQLBudget = 3 * time.Second
 
@@ -60,13 +63,14 @@ func (p *ClickHouseProbe) evaluateRule(ctx context.Context, rule *CheckRule) (Ch
 	item := CheckResultItem{CheckID: rule.CheckID, Title: rule.Title, Score: rule.Score}
 	sqlCtx, cancel := context.WithTimeout(ctx, PerSQLBudget)
 	defer cancel()
-	rows, err := p.Client.Query(sqlCtx, p.Endpoint, p.Auth, rule.SQL, nil)
+	rows, err := p.Client.Query(sqlCtx, p.Endpoint, p.Auth, rule.SQL, p.queryParams())
 	if err != nil {
 		// 整体预算耗尽优先判定，避免误记成学生侧超时。
 		if ctx.Err() != nil {
 			return item, ErrTaskTimeout
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		// 客户端 ctx 超时与服务端 max_execution_time 超时（Code 159）统一记 TIMEOUT。
+		if errors.Is(err, context.DeadlineExceeded) || chErrorCode(err) == chTimeoutErrorCode {
 			item.Status = StatusTimeout
 			item.Message = "单条 SQL 超过 3s 预算"
 			return item, nil
@@ -89,6 +93,26 @@ func (p *ClickHouseProbe) evaluateRule(ctx context.Context, rule *CheckRule) (Ch
 	return item, nil
 }
 
+// queryParams 绑定内置模板参数 {db:String}，取学生填写的 ClickHouse 数据库名。
+func (p *ClickHouseProbe) queryParams() map[string]string {
+	if p.Auth.Database == "" {
+		return nil
+	}
+	return map[string]string{"db": p.Auth.Database}
+}
+
+// chErrorCode 提取 ClickHouse 错误码，非 ClickHouse 错误返回空串。
+func chErrorCode(err error) string {
+	chErr := asClickHouseError(err)
+	if chErr == nil {
+		return ""
+	}
+	if matched := chErrorCodePattern.FindStringSubmatch(chErr.Message); matched != nil {
+		return matched[1]
+	}
+	return ""
+}
+
 // studentQueryFailure 生成学生可见的 SQL 失败诊断：只暴露错误类别与 ClickHouse 错误码，
 // 绝不回显响应体原文（ClickHouse 的缺表/缺列报错会内嵌规则 SQL）。
 func studentQueryFailure(err error) string {
@@ -96,10 +120,7 @@ func studentQueryFailure(err error) string {
 	if chErr == nil {
 		return "SQL 执行失败，请检查离线表与列是否与作业要求一致"
 	}
-	code := ""
-	if matched := chErrorCodePattern.FindStringSubmatch(chErr.Message); matched != nil {
-		code = matched[1]
-	}
+	code := chErrorCode(err)
 	if code == "" {
 		return "SQL 执行失败，请检查离线表与列是否与作业要求一致"
 	}

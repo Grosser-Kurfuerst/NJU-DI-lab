@@ -126,6 +126,69 @@ func TestOfflineCsvMissingRequiredSlot(t *testing.T) {
 	}
 }
 
+// TestOfflineCsvMissingFileIsSystemError 验证 CSV 文件丢失属系统故障而非学生零分。
+func TestOfflineCsvMissingFileIsSystemError(t *testing.T) {
+	slot := tableSlot("tables_summary", OfflineColumn{Name: "name", Type: "TEXT", Required: true})
+	rules := []CheckRule{eqRule("r", "SELECT COUNT(*) AS cnt FROM tables_summary", "cnt", float64(1))}
+	_, err := EvaluateOfflineCSV(context.Background(), []OfflineSlot{slot}, rules,
+		mapFileStore{}, map[string]string{"tables_summary": "csv_tables_summary.csv"})
+	if err == nil || errors.Is(err, ErrTaskTimeout) {
+		t.Fatalf("文件读取失败应返回系统级错误，实际 %v", err)
+	}
+}
+
+// TestOfflineCsvTableNameOverlapStaysLocal 验证表名重叠（orders/orders_summary）互不误判。
+func TestOfflineCsvTableNameOverlapStaysLocal(t *testing.T) {
+	slots := []OfflineSlot{
+		{SlotKey: "orders", Filename: "orders.csv", TableName: "orders", Required: true, MaxRows: 10,
+			Columns: []OfflineColumn{{Name: "id", Type: "TEXT", Required: true}}},
+		{SlotKey: "orders_summary", Filename: "orders_summary.csv", TableName: "orders_summary",
+			Required: true, MaxRows: 10,
+			Columns: []OfflineColumn{{Name: "total", Type: "INTEGER", Required: true}}},
+	}
+	// orders 缺必选列 id（导入失败），orders_summary 正常。
+	files := mapFileStore{
+		"orders.csv":         []byte("wrong\nx\n"),
+		"orders_summary.csv": []byte("total\n7\n"),
+	}
+	rules := []CheckRule{
+		eqRule("orders_rule", "SELECT COUNT(*) AS cnt FROM orders", "cnt", float64(1)),
+		eqRule("summary_rule", "SELECT total AS cnt FROM orders_summary", "cnt", float64(7)),
+	}
+	items, err := EvaluateOfflineCSV(context.Background(), slots, rules, files,
+		map[string]string{"orders": "orders.csv", "orders_summary": "orders_summary.csv"})
+	if err != nil {
+		t.Fatalf("学生数据问题不应升级为系统故障: %v", err)
+	}
+	if items[0].Status != StatusFail || !strings.Contains(items[0].Message, "缺少必选列") {
+		t.Fatalf("orders 应因缺列失败并给出诊断，实际 %+v", items[0])
+	}
+	if items[1].Status != StatusPass {
+		t.Fatalf("orders_summary 不应被 orders 的失败牵连，实际 %+v", items[1])
+	}
+}
+
+// TestOfflineCsvAcceptsQuotedBOMHeaderAndCaseInsensitiveRefs 验证 BOM+引号表头与大小写引用。
+func TestOfflineCsvAcceptsQuotedBOMHeaderAndCaseInsensitiveRefs(t *testing.T) {
+	slot := tableSlot("tables_summary",
+		OfflineColumn{Name: "table_name", Type: "TEXT", Required: true},
+		OfflineColumn{Name: "row_count", Type: "INTEGER", Required: true})
+	content := "\ufeff\"table_name\",\"row_count\"\n\"pri\",\"5\"\n"
+	files := mapFileStore{"csv_tables_summary.csv": []byte(content)}
+	rules := []CheckRule{
+		eqRule("rows", "SELECT row_count AS cnt FROM TABLES_SUMMARY WHERE TABLE_NAME = 'pri'",
+			"cnt", float64(5)),
+	}
+	items, err := EvaluateOfflineCSV(context.Background(), []OfflineSlot{slot}, rules, files,
+		map[string]string{"tables_summary": "csv_tables_summary.csv"})
+	if err != nil {
+		t.Fatalf("离线评测失败: %v", err)
+	}
+	if items[0].Status != StatusPass {
+		t.Fatalf("BOM 与引号表头应正确解析、表名大小写引用应可用，实际 %+v", items[0])
+	}
+}
+
 // TestOfflineCsvSyntaxErrorIsSystemError 验证管理员 SQL 语法错误升级为系统故障。
 func TestOfflineCsvSyntaxErrorIsSystemError(t *testing.T) {
 	slot := tableSlot("tables_summary", OfflineColumn{Name: "name", Type: "TEXT", Required: true})
@@ -160,6 +223,7 @@ type fakeCH struct {
 	server  *httptest.Server
 	mu      sync.Mutex
 	queries []string
+	params  []url.Values
 	respond func(sql string) (int, string)
 }
 
@@ -172,6 +236,7 @@ func newFakeCH(t *testing.T, respond func(sql string) (int, string)) (*fakeCH, E
 		sqlText := string(body)
 		fake.mu.Lock()
 		fake.queries = append(fake.queries, sqlText)
+		fake.params = append(fake.params, r.URL.Query())
 		respond := fake.respond
 		fake.mu.Unlock()
 		status, out := respond(sqlText)
@@ -267,6 +332,64 @@ func TestStudentQueryFailureDoesNotLeakSQL(t *testing.T) {
 			t.Fatalf("诊断泄露了规则列名：%q", items[0].Message)
 		}
 	})
+}
+
+// TestClickHouseProbeBindsDatabaseParam 验证内置模板 {db:String} 通过 param_db 绑定数据库名。
+func TestClickHouseProbeBindsDatabaseParam(t *testing.T) {
+	fake, endpoint := newFakeCH(t, func(sql string) (int, string) {
+		return http.StatusOK, `{"cnt":"10"}`
+	})
+	probe := &ClickHouseProbe{Client: NewClickHouseClient(), Endpoint: endpoint,
+		Auth: Auth{Database: "di_lab", Username: "default", Password: "secret"}}
+	rule := eqRule("by_db", "SELECT count() AS cnt FROM system.parts WHERE database = {db:String}", "cnt", float64(10))
+	if _, err := probe.Evaluate(context.Background(), []CheckRule{rule}); err != nil {
+		t.Fatalf("评测失败: %v", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.params) < 2 {
+		t.Fatalf("探活与规则各应发起一次请求，实际 %d", len(fake.params))
+	}
+	ruleParams := fake.params[1]
+	if got := ruleParams.Get("param_db"); got != "di_lab" {
+		t.Fatalf("规则 SQL 必须绑定 param_db=di_lab，实际 %q（全部参数 %v）", got, ruleParams)
+	}
+	for _, key := range []string{"readonly", "max_execution_time", "max_result_rows", "default_format"} {
+		if ruleParams.Get(key) == "" {
+			t.Fatalf("请求必须携带 %s 参数，实际 %v", key, ruleParams)
+		}
+	}
+	if ruleParams.Get("readonly") != "1" {
+		t.Fatalf("必须强制 readonly=1，实际 %q", ruleParams.Get("readonly"))
+	}
+}
+
+// TestClickHouseProbeServerTimeoutIsTimeout 验证服务端 Code 159 映射为 TIMEOUT 并继续后续项。
+func TestClickHouseProbeServerTimeoutIsTimeout(t *testing.T) {
+	_, endpoint := newFakeCH(t, func(sql string) (int, string) {
+		if strings.Contains(sql, "SELECT 1 AS ok") {
+			return http.StatusOK, `{"ok":1}`
+		}
+		if strings.Contains(sql, "slow_query") {
+			return http.StatusInternalServerError,
+				"Code: 159. DB::Exception: Timeout exceeded: elapsed 3.0 seconds, max: 3."
+		}
+		return http.StatusOK, `{"cnt":"10"}`
+	})
+	probe := &ClickHouseProbe{Client: NewClickHouseClient(), Endpoint: endpoint, Auth: Auth{Username: "default"}}
+	items, err := probe.Evaluate(context.Background(), []CheckRule{
+		eqRule("slow", "SELECT count() AS cnt FROM slow_query", "cnt", float64(10)),
+		eqRule("fast", "SELECT count() AS cnt FROM fast_query", "cnt", float64(10)),
+	})
+	if err != nil {
+		t.Fatalf("单条服务端超时不应升级为系统故障: %v", err)
+	}
+	if items[0].Status != StatusTimeout || items[0].Awarded != 0 {
+		t.Fatalf("Code 159 应记 TIMEOUT 且 0 分，实际 %+v", items[0])
+	}
+	if items[1].Status != StatusPass {
+		t.Fatalf("超时后其余检查项应继续执行，实际 %+v", items[1])
+	}
 }
 
 // TestClickHouseProbeSystemErrors 验证连接失败与规则语法错误升级为系统故障。

@@ -1,27 +1,46 @@
 package judge
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 
 	_ "modernc.org/sqlite"
 )
 
-// slotFailure 是某个离线槽位导入失败的原因，用于把诊断归到引用该表的检查项。
-type slotFailure struct {
-	Table   string
-	Message string
+// studentDataError 标记学生数据问题（CSV 格式/类型/缺列/超行数）：
+// 只让受影响的检查项失败，不影响其余检查项，也不升级为系统故障。
+type studentDataError struct{ message string }
+
+// Error 实现 error 接口。
+func (e *studentDataError) Error() string { return e.message }
+
+// dataErrorf 构造学生数据问题。
+func dataErrorf(format string, args ...any) error {
+	return &studentDataError{message: fmt.Sprintf(format, args...)}
 }
 
+// asStudentDataError 判断错误是否为学生数据问题。
+func asStudentDataError(err error) (*studentDataError, bool) {
+	var dataErr *studentDataError
+	ok := errors.As(err, &dataErr)
+	return dataErr, ok
+}
+
+// sqliteMissingTablePattern 匹配 SQLite 的缺表报错。
+var sqliteMissingTablePattern = regexp.MustCompile(`no such table: ([^\s]+)`)
+
 // EvaluateOfflineCSV 在每任务独立的内存 SQLite 中导入 CSV，再逐条求值断言。
-// 槽位结构错误（缺列/超行数/类型不符）只让引用该表的检查项失败，其余检查项继续执行；
-// 内存库初始化失败与管理员 SQL 语法错误属系统级故障。
+// 学生数据问题（缺列/超行数/类型不符）只让引用缺失表的检查项失败，其余检查项继续执行；
+// 文件丢失、SQLite 基础设施故障与管理员 SQL 语法错误升级为系统级故障。
 func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckRule,
 	files FileStore, paths map[string]string) ([]CheckResultItem, error) {
 	db, err := sql.Open("sqlite", ":memory:")
@@ -32,14 +51,14 @@ func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckR
 	db.SetMaxOpenConns(1)
 	defer db.Close()
 
-	failures := make([]slotFailure, 0, len(slots))
+	// failures 记录无法导入的槽位原因；查询失败时按 SQLite 报出的缺表名回填诊断。
+	failures := make(map[string]string, len(slots))
 	for i := range slots {
 		slot := &slots[i]
 		relPath, ok := paths[slot.SlotKey]
 		if !ok {
 			if slot.Required {
-				failures = append(failures, slotFailure{Table: slot.TableName,
-					Message: fmt.Sprintf("缺少必传离线 CSV（%s）", slot.SlotKey)})
+				failures[strings.ToLower(slot.TableName)] = fmt.Sprintf("缺少必传离线 CSV（%s）", slot.SlotKey)
 			}
 			continue
 		}
@@ -47,8 +66,13 @@ func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckR
 			if ctx.Err() != nil {
 				return nil, ErrTaskTimeout
 			}
-			failures = append(failures, slotFailure{Table: slot.TableName,
-				Message: fmt.Sprintf("离线 CSV（%s）导入失败：%v", slot.SlotKey, err)})
+			dataErr, isData := asStudentDataError(err)
+			if !isData {
+				// 文件丢失、读取失败、建表/导入事务失败都属基础设施故障。
+				return nil, fmt.Errorf("离线 CSV（%s）处理失败：%w", slot.SlotKey, err)
+			}
+			failures[strings.ToLower(slot.TableName)] =
+				fmt.Sprintf("离线 CSV（%s）导入失败：%v", slot.SlotKey, dataErr)
 		}
 	}
 
@@ -56,12 +80,6 @@ func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckR
 	for i := range rules {
 		rule := &rules[i]
 		item := CheckResultItem{CheckID: rule.CheckID, Title: rule.Title, Score: rule.Score}
-		if reason, bad := failingSlot(rule.SQL, failures); bad {
-			item.Status = StatusFail
-			item.Message = reason
-			items = append(items, item)
-			continue
-		}
 		rows, err := queryRows(ctx, db, rule.SQL)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -78,8 +96,7 @@ func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckR
 				return items, fmt.Errorf("检查项 %s 的 SQL 无法执行：SQL 语法错误", rule.CheckID)
 			}
 			item.Status = StatusFail
-			// 不回显 SQLite 原始错误（可能包含规则 SQL 中的表名与列名）。
-			item.Message = "SQL 执行失败，请检查离线 CSV 的表与列是否与作业要求一致"
+			item.Message = offlineQueryFailure(err, failures)
 			items = append(items, item)
 			continue
 		}
@@ -97,17 +114,23 @@ func EvaluateOfflineCSV(ctx context.Context, slots []OfflineSlot, rules []CheckR
 	return items, nil
 }
 
-// failingSlot 返回引用该表名的检查项应使用的失败诊断。
-func failingSlot(sqlText string, failures []slotFailure) (string, bool) {
-	for _, failure := range failures {
-		if strings.Contains(sqlText, failure.Table) {
-			return failure.Message, true
+// offlineQueryFailure 用 SQLite 的实际执行结果定位问题槽位，不做规则 SQL 文本推断。
+func offlineQueryFailure(err error, failures map[string]string) string {
+	if matched := sqliteMissingTablePattern.FindStringSubmatch(err.Error()); matched != nil {
+		table := strings.ToLower(matched[1])
+		if dot := strings.LastIndex(table, "."); dot >= 0 {
+			table = table[dot+1:]
 		}
+		if reason, ok := failures[table]; ok {
+			return reason
+		}
+		return "查询失败：引用的离线表不存在，请确认离线 CSV 槽位是否齐全"
 	}
-	return "", false
+	return "查询失败：离线 CSV 的表头与规则要求的表/列不一致"
 }
 
-// importSlot 建表并用独立事务参数化导入 CSV，提交后才允许查询。
+// importSlot 在同一事务内建表并参数化导入 CSV，提交后才允许查询。
+// 任一行失败都会回滚，绝不残留空表。
 func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileStore, relPath string) error {
 	rc, err := files.OpenRead(relPath)
 	if err != nil {
@@ -115,10 +138,6 @@ func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileSt
 	}
 	defer rc.Close()
 
-	ddl := "CREATE TABLE " + slot.TableName + " (" + columnDefinitions(slot.Columns) + ")"
-	if _, err := db.ExecContext(ctx, ddl); err != nil {
-		return err
-	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -129,31 +148,35 @@ func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileSt
 			_ = tx.Rollback()
 		}
 	}()
+	ddl := "CREATE TABLE " + slot.TableName + " (" + columnDefinitions(slot.Columns) + ")"
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("建表失败：%w", err)
+	}
 	stmt, err := tx.PrepareContext(ctx, insertStatement(slot))
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 
-	reader := csv.NewReader(rc)
+	reader := csv.NewReader(stripBOM(rc))
 	reader.FieldsPerRecord = -1
 	header, err := reader.Read()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
-			return errors.New("文件为空")
+			return dataErrorf("文件为空")
 		}
-		return fmt.Errorf("解析失败：%w", err)
+		return dataErrorf("第 1 行解析失败：%v", err)
 	}
 	index := make(map[string]int, len(header))
 	for i, name := range header {
-		trimmed := strings.TrimSpace(strings.TrimPrefix(name, "\ufeff"))
+		trimmed := strings.TrimSpace(name)
 		if _, dup := index[trimmed]; !dup {
 			index[trimmed] = i
 		}
 	}
 	for _, column := range slot.Columns {
 		if _, ok := index[column.Name]; column.Required && !ok {
-			return fmt.Errorf("缺少必选列 %s", column.Name)
+			return dataErrorf("缺少必选列 %s", column.Name)
 		}
 	}
 
@@ -165,11 +188,11 @@ func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileSt
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("第 %d 行解析失败：%w", rowNo+2, err)
+			return dataErrorf("第 %d 行解析失败：%v", rowNo+2, err)
 		}
 		rowNo++
 		if rowNo > slot.MaxRows {
-			return fmt.Errorf("超过 %d 行上限", slot.MaxRows)
+			return dataErrorf("超过 %d 行上限", slot.MaxRows)
 		}
 		for i := range slot.Columns {
 			column := &slot.Columns[i]
@@ -179,7 +202,7 @@ func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileSt
 			}
 			value, err := convertCell(raw, column.Type)
 			if err != nil {
-				return fmt.Errorf("第 %d 行第 %d 列（%s）%v", rowNo+1, i+1, column.Name, err)
+				return dataErrorf("第 %d 行第 %d 列（%s）%v", rowNo+1, i+1, column.Name, err)
 			}
 			values[i] = value
 		}
@@ -192,6 +215,15 @@ func importSlot(ctx context.Context, db *sql.DB, slot *OfflineSlot, files FileSt
 	}
 	committed = true
 	return nil
+}
+
+// stripBOM 在 CSV 解析前剥离 UTF-8 BOM，与上传期校验口径一致。
+func stripBOM(r io.Reader) io.Reader {
+	reader := bufio.NewReader(r)
+	if head, err := reader.Peek(3); err == nil && bytes.Equal(head, []byte{0xEF, 0xBB, 0xBF}) {
+		_, _ = reader.Discard(3)
+	}
+	return reader
 }
 
 // columnDefinitions 生成建表列定义。

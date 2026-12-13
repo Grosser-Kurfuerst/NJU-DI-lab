@@ -5,7 +5,6 @@ import (
 	"math"
 	"regexp"
 	"strconv"
-	"strings"
 )
 
 // DefaultTolerance 是数值断言的默认容差。
@@ -66,10 +65,10 @@ func evalRange(a Assertion, rows []Row) AssertionResult {
 	}
 	tolerance := toleranceOf(a.Tolerance)
 	if a.Min != nil && got < *a.Min-tolerance {
-		return failf("列 %q 实际值 %v 小于下界 %v", a.Column, got, *a.Min)
+		return failf("列 %q 实际值 %v 小于下界", a.Column, got)
 	}
 	if a.Max != nil && got > *a.Max+tolerance {
-		return failf("列 %q 实际值 %v 大于上界 %v", a.Column, got, *a.Max)
+		return failf("列 %q 实际值 %v 大于上界", a.Column, got)
 	}
 	return passed()
 }
@@ -80,7 +79,7 @@ func evalNotEmpty(a Assertion, rows []Row) AssertionResult {
 		required = *a.MinRows
 	}
 	if len(rows) < required {
-		return failf("结果行数 %d 少于要求的 %d 行", len(rows), required)
+		return failf("结果行数 %d 少于规则要求", len(rows))
 	}
 	return passed()
 }
@@ -106,7 +105,7 @@ func evalSetEquals(a Assertion, rows []Row) AssertionResult {
 	}
 	// 多重集完全匹配要求两侧行数相等，提前失败可省去整轮增广匹配。
 	if len(rows) != len(a.ExpectedRows) {
-		return failf("结果行数 %d 与期望行数 %d 不一致", len(rows), len(a.ExpectedRows))
+		return failf("结果行数 %d 与期望行数不一致", len(rows))
 	}
 
 	tolerance := toleranceOf(a.Tolerance)
@@ -132,12 +131,12 @@ func evalSetEquals(a Assertion, rows []Row) AssertionResult {
 		}
 		return false
 	}
-	for expectIdx, want := range a.ExpectedRows {
+	for expectIdx := range a.ExpectedRows {
 		for i := range visited {
 			visited[i] = false
 		}
 		if !assign(expectIdx) {
-			return failf("结果中找不到期望行 %s 的可匹配实际行（数值容差 %v）", describeCells(want), tolerance)
+			return failf("结果中找不到期望行对应的实际行（数值容差 %v，实际 %d 行）", tolerance, len(rows))
 		}
 	}
 
@@ -181,17 +180,15 @@ func (m cellIssue) describe() string {
 	case issueExpectedNull:
 		return fmt.Sprintf("期望 NULL，实际为 %s", describeCell(m.actual))
 	case issueNotString:
-		return fmt.Sprintf("期望字符串 %s，实际为 %s（字符串断言不做数值换算）",
-			strconv.Quote(m.expected.(string)), describeCell(m.actual))
+		return fmt.Sprintf("期望字符串类型，实际为 %s（字符串断言不做数值换算）", describeCell(m.actual))
 	case issueStringMismatch:
-		return fmt.Sprintf("期望字符串 %s，实际为 %s",
-			strconv.Quote(m.expected.(string)), strconv.Quote(m.actual.(string)))
+		return fmt.Sprintf("字符串与期望不一致，实际为 %s", strconv.Quote(m.actual.(string)))
 	case issueBadExpectation:
-		return fmt.Sprintf("期望值 %s 既不是数值也不是字符串", describeCell(m.expected))
+		return "规则期望值类型不受支持"
 	case issueNotNumeric:
-		return fmt.Sprintf("期望数值 %v，实际为 %s（不是合法数值）", m.wantNum, describeCell(m.actual))
+		return fmt.Sprintf("期望为数值，实际为 %s（不是合法数值）", describeCell(m.actual))
 	default:
-		return fmt.Sprintf("期望数值 %v（容差 %v），实际为 %v", m.wantNum, m.tolerance, m.gotNum)
+		return fmt.Sprintf("数值与期望不一致（数值容差 %v），实际为 %v", m.tolerance, m.gotNum)
 	}
 }
 
@@ -315,22 +312,6 @@ func describeCell(v any) string {
 	default:
 		return fmt.Sprintf("%v", x)
 	}
-}
-
-func describeCells(values []any) string {
-	parts := make([]string, 0, len(values))
-	for _, v := range values {
-		parts = append(parts, describeCell(v))
-	}
-	return "(" + strings.Join(parts, ", ") + ")"
-}
-
-func describeRow(columns []string, row Row) string {
-	values := make([]any, 0, len(columns))
-	for _, column := range columns {
-		values = append(values, row[column])
-	}
-	return describeCells(values)
 }
 
 func toleranceOf(t *float64) float64 {

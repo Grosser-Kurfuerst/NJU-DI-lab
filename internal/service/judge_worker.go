@@ -215,6 +215,12 @@ func (q *JudgeQueue) LoadTask(ctx context.Context, claimed judge.Claimed) (*judg
 		First(&snapshot).Error; err != nil {
 		return nil, fmt.Errorf("读取评测规则快照失败：%w", err)
 	}
+	// 快照损坏（含空规则）必须按系统故障处理，绝不当成有效零分。
+	if err := snapshot.Payload.Validate(); err != nil {
+		slog.Error("评测规则快照校验失败", "submission_id", sub.ID,
+			"test_unit_id", *sub.TestUnitID, "version", *sub.TestUnitVersion, "error", err)
+		return nil, errors.New("评测规则快照无效，请联系管理员")
+	}
 	task := &judge.Task{
 		Mode:              sub.UsedEvalMode,
 		Payload:           snapshot.Payload,
