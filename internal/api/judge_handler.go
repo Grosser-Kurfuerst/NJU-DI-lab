@@ -130,6 +130,9 @@ func (h *JudgeHandler) consumeSubmissionPart(part *multipart.Part, up *service.S
 		if up.Report != nil {
 			return response.BadRequest("实验报告重复上传")
 		}
+		if err := requireExtension(part.FileName(), "实验报告", ".pdf"); err != nil {
+			return err
+		}
 		saved, err := h.store.SaveTemp(part, service.MaxSubmissionReportBytes, ".pdf", [][]byte{[]byte("%PDF-")})
 		if err != nil {
 			return mapUploadError(err, "实验报告 PDF")
@@ -154,6 +157,9 @@ func (h *JudgeHandler) consumeSubmissionPart(part *multipart.Part, up *service.S
 		if up.Watermark != nil {
 			return response.BadRequest("水印文件重复上传")
 		}
+		if err := requireExtension(part.FileName(), "水印文件", ".txt"); err != nil {
+			return err
+		}
 		saved, err := h.store.SaveTemp(part, service.MaxSubmissionWatermarkBytes, ".txt", nil)
 		if err != nil {
 			return mapUploadError(err, "水印文件")
@@ -169,6 +175,9 @@ func (h *JudgeHandler) consumeSubmissionPart(part *multipart.Part, up *service.S
 		}
 		if _, dup := up.OfflineCSV[slotKey]; dup {
 			return response.BadRequest("离线槽位 " + slotKey + " 重复上传")
+		}
+		if err := requireExtension(part.FileName(), "离线 CSV", ".csv"); err != nil {
+			return err
 		}
 		saved, err := h.store.SaveTemp(part, service.MaxOfflineCSVTotalBytes, ".csv", nil)
 		if err != nil {
@@ -186,10 +195,27 @@ func (h *JudgeHandler) consumeSubmissionPart(part *multipart.Part, up *service.S
 	return nil
 }
 
-// readPartText 读取短文本字段并限制长度。
+// requireExtension 校验上传文件扩展名（忽略大小写），只接受白名单后缀。
+func requireExtension(filename, label string, allowed ...string) error {
+	lower := strings.ToLower(filename)
+	for _, ext := range allowed {
+		if strings.HasSuffix(lower, ext) {
+			return nil
+		}
+	}
+	return response.New(response.CodeFileFormat, http.StatusBadRequest,
+		label+"仅支持 "+strings.Join(allowed, "/")+" 格式")
+}
+
+// readPartText 读取短文本字段并限制长度；读取阶段的请求体超限统一映射为 413。
 func readPartText(part *multipart.Part, maxBytes int64) (string, error) {
 	body, err := io.ReadAll(io.LimitReader(part, maxBytes+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return "", response.New(response.CodeFileTooLarge, http.StatusRequestEntityTooLarge,
+				"上传内容超过 210MB 上限")
+		}
 		return "", response.BadRequest("读取上传字段失败")
 	}
 	if int64(len(body)) > maxBytes {

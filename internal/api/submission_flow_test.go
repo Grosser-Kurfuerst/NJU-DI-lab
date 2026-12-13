@@ -322,6 +322,50 @@ func TestSubmitValidationErrors(t *testing.T) {
 			wantHTTP: http.StatusBadRequest, wantCode: 40001,
 		},
 		{
+			name:   "报告扩展名非 PDF",
+			fields: map[string]string{"used_eval_mode": model.EvalModeOffline},
+			files: []submissionFile{
+				{field: "report", name: "报告.dat", content: []byte("%PDF-1.4\nbody")},
+				{field: "code", name: "code.zip", content: []byte{'P', 'K', 3, 4}},
+				{field: "watermark", name: "wm.txt", content: []byte("wm-a\n")},
+				{field: "csv_tables_summary", name: "t.csv", content: []byte("table_name,row_count\na,1\n")},
+			},
+			wantHTTP: http.StatusBadRequest, wantCode: 40003,
+		},
+		{
+			name:   "CSV 扩展名非 csv",
+			fields: map[string]string{"used_eval_mode": model.EvalModeOffline},
+			files: []submissionFile{
+				{field: "report", name: "报告.pdf", content: []byte("%PDF-1.4\nbody")},
+				{field: "code", name: "code.zip", content: []byte{'P', 'K', 3, 4}},
+				{field: "watermark", name: "wm.txt", content: []byte("wm-a\n")},
+				{field: "csv_tables_summary", name: "tables_summary.dat", content: []byte("table_name,row_count\na,1\n")},
+			},
+			wantHTTP: http.StatusBadRequest, wantCode: 40003,
+		},
+		{
+			name:   "水印扩展名非 txt",
+			fields: map[string]string{"used_eval_mode": model.EvalModeOffline},
+			files: []submissionFile{
+				{field: "report", name: "报告.pdf", content: []byte("%PDF-1.4\nbody")},
+				{field: "code", name: "code.zip", content: []byte{'P', 'K', 3, 4}},
+				{field: "watermark", name: "wm.dat", content: []byte("wm-a\n")},
+				{field: "csv_tables_summary", name: "t.csv", content: []byte("table_name,row_count\na,1\n")},
+			},
+			wantHTTP: http.StatusBadRequest, wantCode: 40003,
+		},
+		{
+			name:   "在线模式提交离线 CSV",
+			fields: map[string]string{"used_eval_mode": model.EvalModeOnline, "ch_database": "di_lab", "ch_username": "default"},
+			files: []submissionFile{
+				{field: "report", name: "报告.pdf", content: []byte("%PDF-1.4\nbody")},
+				{field: "code", name: "code.zip", content: []byte{'P', 'K', 3, 4}},
+				{field: "watermark", name: "wm.txt", content: []byte("wm-a\n")},
+				{field: "csv_tables_summary", name: "t.csv", content: []byte("table_name,row_count\na,1\n")},
+			},
+			wantHTTP: http.StatusBadRequest, wantCode: 40001,
+		},
+		{
 			name:   "在线模式缺凭据",
 			fields: map[string]string{"used_eval_mode": model.EvalModeOnline},
 			files: []submissionFile{
@@ -356,6 +400,65 @@ func TestSubmitValidationErrors(t *testing.T) {
 	if rec, _ := e.submitMultipart(t, submitPath, taToken,
 		map[string]string{"used_eval_mode": model.EvalModeOffline}, offlineSubmissionFiles()); rec.Code != http.StatusForbidden {
 		t.Fatalf("助教提交应 403，得到 %d", rec.Code)
+	}
+}
+
+// TestSubmitRejectsOversizedReport 验证超过 50MB 的报告被拒绝为 413/41301。
+func TestSubmitRejectsOversizedReport(t *testing.T) {
+	e := newTestEnv(t)
+	token, _ := seedStudentGroup(t, e, 1)
+	adminToken := e.login(t, seedAdminUser(t, e), "adminpass")
+	exp := e.seedBoundExperiment(t, adminToken, model.EvalModeBoth, 30)
+
+	oversized := append([]byte("%PDF-1.4\n"), bytes.Repeat([]byte("A"), (50<<20)+1024)...)
+	files := []submissionFile{
+		{field: "report", name: "big.pdf", content: oversized},
+		{field: "code", name: "code.zip", content: []byte{'P', 'K', 3, 4}},
+	}
+	rec, resp := e.submitMultipart(t, fmt.Sprintf("/api/experiments/%d/submit", exp.ID), token,
+		map[string]string{"used_eval_mode": model.EvalModeOffline}, files)
+	if rec.Code != http.StatusRequestEntityTooLarge || resp.Code != 41301 {
+		t.Fatalf("超过 50MB 的报告应 413/41301，得到 %d/%d", rec.Code, resp.Code)
+	}
+	var count int64
+	if err := e.db.Model(&model.Submission{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("超限提交不应写入记录，实际 %d", count)
+	}
+}
+
+// TestSubmitPureManualRejectsExtraFiles 验证纯人工实验只接受报告与源码。
+func TestSubmitPureManualRejectsExtraFiles(t *testing.T) {
+	e := newTestEnv(t)
+	token, _ := seedStudentGroup(t, e, 1)
+	adminToken := e.login(t, seedAdminUser(t, e), "adminpass")
+	exp := e.createExperiment(t, adminToken, map[string]any{
+		"category": "阶段四", "title": "纯人工", "eval_mode": model.EvalModeBoth,
+		"auto_max_score": 0, "manual_max_score": 100,
+	})
+	submitPath := fmt.Sprintf("/api/experiments/%d/submit", exp.ID)
+	base := []submissionFile{
+		{field: "report", name: "报告.pdf", content: []byte("%PDF-1.4\nbody")},
+		{field: "code", name: "code.zip", content: []byte{'P', 'K', 3, 4}},
+	}
+	withCSV := append(append([]submissionFile{}, base...),
+		submissionFile{field: "csv_tables_summary", name: "t.csv", content: []byte("a\n1\n")})
+	if rec, resp := e.submitMultipart(t, submitPath, token, nil, withCSV); rec.Code != http.StatusBadRequest || resp.Code != 40001 {
+		t.Fatalf("纯人工提交携带 CSV 应 400/40001，得到 %d/%d", rec.Code, resp.Code)
+	}
+	withWatermark := append(append([]submissionFile{}, base...),
+		submissionFile{field: "watermark", name: "wm.txt", content: []byte("wm-a\n")})
+	if rec, resp := e.submitMultipart(t, submitPath, token, nil, withWatermark); rec.Code != http.StatusBadRequest || resp.Code != 40001 {
+		t.Fatalf("纯人工提交携带水印应 400/40001，得到 %d/%d", rec.Code, resp.Code)
+	}
+	var count int64
+	if err := e.db.Model(&model.Submission{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("非法组合不应写入记录，实际 %d", count)
 	}
 }
 
