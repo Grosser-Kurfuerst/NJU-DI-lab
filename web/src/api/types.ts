@@ -333,6 +333,38 @@ export interface SubmissionOfflineFile {
   size: number
 }
 
+export interface JudgeRunResult {
+  submission_id: number
+  run_seq: number
+  test_status: 'QUEUED'
+}
+
+export interface JudgeCheckItem {
+  check_id: string
+  title: string
+  score: number
+  awarded: number
+  status: 'PASS' | 'FAIL' | 'TIMEOUT'
+  message: string
+}
+
+export interface JudgeResult {
+  submission_id: number
+  experiment_id: number
+  group_id: number
+  used_eval_mode: 'ONLINE' | 'OFFLINE'
+  test_status: 'NOT_TESTED' | 'QUEUED' | 'TESTING' | 'PASSED' | 'PARTIAL_PASSED' | 'FAILED' | 'SYSTEM_ERROR'
+  run_seq: number
+  valid_run_seq: number | null
+  last_error: string
+  auto_score: number
+  graded_auto_score: number | null
+  validation_results: JudgeCheckItem[]
+  queued_at: string | null
+  started_at: string | null
+  judged_at: string | null
+}
+
 export interface SubmissionRecord {
   id: number
   experiment_id: number
@@ -353,7 +385,7 @@ export interface SubmissionRecord {
   auto_score: number
   graded_auto_score: number | null
   graded_run_seq: number | null
-  validation_results: unknown[]
+  validation_results: JudgeCheckItem[]
   manual_score: number | null
   bonus_score: number
   review_comment: string

@@ -2,6 +2,7 @@ package service
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -205,6 +206,63 @@ func waitStatus(t *testing.T, e *judgeEnv, submissionID int64, want string, time
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("提交 %d 未进入 %s", submissionID, want)
+}
+
+// TestJudgeOfflineCsvIsolationBetweenGroups 验证两组同名表不同数据互不串数据。
+func TestJudgeOfflineCsvIsolationBetweenGroups(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	e.startQueue(t)
+
+	// 第一组：10 张表 → 规则 20 分通过。
+	full := e.submitOffline(t, exp.ID, tenTablesCSV())
+	// 第二组：同名表但只有 1 行。
+	otherUser := model.User{
+		StudentID: "3003", RealName: "王五", Username: "小王", PasswordHash: strPtr("hash"),
+		AuthSource: model.AuthSourceLocal, Role: model.RoleStudent, AuthVersion: 1,
+		CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}
+	if err := e.db.Create(&otherUser).Error; err != nil {
+		t.Fatal(err)
+	}
+	otherGroup := model.LabGroup{GroupNo: 2, Name: "第二组", ExpectedWatermarks: []string{"wm-a"}}
+	if err := e.db.Create(&otherGroup).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Create(&model.LabGroupMember{GroupID: otherGroup.ID, UserID: otherUser.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	up := e.upload(t)
+	e.store.RemoveTemp(up.OfflineCSV["tables_summary"].TempPath)
+	saved, err := e.store.SaveTemp(strings.NewReader(
+		"table_name,row_count\npri_cust_contact_info,1\n"), 1<<20, ".csv", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up.OfflineCSV["tables_summary"] = saved
+	sparse, err := e.subs.Submit(e.ctx, otherUser.ID, exp.ID, otherGroup.ID, up)
+	if err != nil {
+		t.Fatalf("第二组提交失败: %v", err)
+	}
+
+	for _, id := range []int64{full.ID, sparse.ID} {
+		if _, err := e.svc.RunJudge(e.ctx, e.userID, false, id); err != nil {
+			// 第二组提交归属其他小组，用 staff 绕过归属校验。
+			if _, staffErr := e.svc.RunJudge(e.ctx, e.userID, true, id); staffErr != nil {
+				t.Fatalf("入队失败: %v", staffErr)
+			}
+		}
+	}
+	e.waitAllTerminal(t, []int64{full.ID, sparse.ID}, 20*time.Second)
+
+	fullStored := e.mustSubmission(t, full.ID)
+	sparseStored := e.mustSubmission(t, sparse.ID)
+	if fullStored.AutoScore != 30 || fullStored.TestStatus != model.TestStatusPassed {
+		t.Fatalf("第一组应满分通过，实际 %v/%s", fullStored.AutoScore, fullStored.TestStatus)
+	}
+	if sparseStored.AutoScore != 10 || sparseStored.TestStatus != model.TestStatusPartialPassed {
+		t.Fatalf("第二组只有水印得分，实际 %v/%s", sparseStored.AutoScore, sparseStored.TestStatus)
+	}
 }
 
 // TestJudgeQueueWakesAllIdleWorkers 验证批量入队的唤醒信号不会合并成一个信号。

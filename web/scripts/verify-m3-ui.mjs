@@ -15,6 +15,17 @@ import {
   pingView,
   sameCredentials,
 } from '../src/utils/clickHousePing.ts'
+import {
+  isJudgeTerminal,
+  isPendingStatus,
+  isPureManualExperiment,
+  judgeActionLabel,
+  listPollingInterval,
+  newlyFinished,
+  pollingInterval,
+  scoreView,
+  statusSnapshot,
+} from '../src/utils/judgePolling.ts'
 
 let failures = 0
 function check(name, condition, detail) {
@@ -146,6 +157,52 @@ const badView = pingView({ ok: false, stage: 'AUTH', matched_count: 0, total_exp
 check('全部匹配为成功态', okView.state === 'ok' && okView.title === '预检通过')
 check('缺表为警告态并列出表名', warnView.state === 'warn' && warnView.missingText.includes('dm_v_tr_etc_mx'))
 check('连接/认证失败为错误态', badView.state === 'bad' && badView.title === '预检失败')
+
+console.log('评测轮询间隔与过期响应')
+check('QUEUED 每 3s 轮询', pollingInterval('QUEUED') === 3000)
+check('TESTING 每 1s 轮询', pollingInterval('TESTING') === 1000)
+check('终态停止轮询', pollingInterval('PASSED') === null && pollingInterval('NOT_TESTED') === null)
+check('列表按最紧间隔轮询', listPollingInterval([{ test_status: 'QUEUED' }, { test_status: 'TESTING' }]) === 1000)
+check('无在途任务时停止轮询', listPollingInterval([{ test_status: 'FAILED' }]) === null)
+check('在途状态判定', isPendingStatus('QUEUED') && isPendingStatus('TESTING') && !isPendingStatus('PASSED'))
+check('终态判定', isJudgeTerminal('FAILED') && isJudgeTerminal('SYSTEM_ERROR') && !isJudgeTerminal('TESTING'))
+const before = statusSnapshot([{ id: 1, test_status: 'TESTING' }, { id: 2, test_status: 'TESTING' }])
+check(
+  '完成后识别刚结束的提交',
+  JSON.stringify(newlyFinished(before, [
+    { id: 1, test_status: 'PASSED' },
+    { id: 2, test_status: 'TESTING' },
+  ])) === '[1]',
+)
+
+console.log('测试/重测操作可用性')
+check('未测试显示开始测试', judgeActionLabel('NOT_TESTED') === '开始测试')
+check('终态显示重新测试', judgeActionLabel('FAILED') === '重新测试')
+check('排队与评测中不可触发', judgeActionLabel('QUEUED') === null && judgeActionLabel('TESTING') === null)
+check(
+  '纯人工实验不提供自动评测',
+  isPureManualExperiment({ auto_max_score: 0, test_unit_id: null }) &&
+    !isPureManualExperiment({ auto_max_score: 30, test_unit_id: 1 }),
+)
+
+console.log('客观分口径（未评测/有效零分/历史有效成绩/最新分/批阅固化分）')
+const unreviewed = { test_status: 'NOT_TESTED', auto_score: 0, valid_run_seq: null, graded_auto_score: null, reviewed_at: null }
+check('未评测显示未评测', scoreView(unreviewed).main === '-' && scoreView(unreviewed).note === '未评测')
+const zero = { test_status: 'FAILED', auto_score: 0, valid_run_seq: 1, graded_auto_score: null, reviewed_at: null }
+check('有效零分单独标注', scoreView(zero).note === '有效零分' && scoreView(zero).main === '0')
+const retesting = { test_status: 'QUEUED', auto_score: 30, valid_run_seq: 1, graded_auto_score: null, reviewed_at: null }
+check('重测中显示历史有效成绩', scoreView(retesting).main === '30' && scoreView(retesting).note.includes('重测中'))
+const failedRetest = { test_status: 'SYSTEM_ERROR', auto_score: 30, valid_run_seq: 1, graded_auto_score: null, reviewed_at: null }
+check(
+  '系统异常保留历史有效成绩',
+  scoreView(failedRetest).main === '30' && scoreView(failedRetest).tone === 'danger',
+)
+const noValid = { test_status: 'SYSTEM_ERROR', auto_score: 0, valid_run_seq: null, graded_auto_score: null, reviewed_at: null }
+check('无有效成绩的系统异常不显示 0 分', scoreView(noValid).main === '-' && scoreView(noValid).note.includes('系统异常'))
+const reviewed = { test_status: 'PASSED', auto_score: 30, valid_run_seq: 2, graded_auto_score: 28, reviewed_at: '2026-01-01T00:00:00Z' }
+check('批阅固化分与最新评测分分开标注', scoreView(reviewed).note.includes('批阅固化 28'))
+const latest = { test_status: 'PARTIAL_PASSED', auto_score: 20, valid_run_seq: 3, graded_auto_score: null, reviewed_at: null }
+check('最新重测分标注来源', scoreView(latest).main === '20' && scoreView(latest).note === '最新评测')
 
 if (failures > 0) {
   console.error(`\n${failures} 项校验失败`)

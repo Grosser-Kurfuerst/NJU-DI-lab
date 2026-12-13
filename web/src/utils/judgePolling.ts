@@ -1,0 +1,118 @@
+/** 评测轮询与展示的纯逻辑，便于在无 DOM 环境下直接校验。 */
+
+/** 排队中轮询间隔（毫秒）。 */
+export const QUEUED_POLL_MS = 3000
+
+/** 评测中轮询间隔（毫秒）。 */
+export const TESTING_POLL_MS = 1000
+
+/** 评测终态集合（进入后不再自动轮询）。 */
+const TERMINAL_STATUSES = ['NOT_TESTED', 'PASSED', 'PARTIAL_PASSED', 'FAILED', 'SYSTEM_ERROR']
+
+/** 按评测状态给出轮询间隔；非 QUEUED/TESTING 返回 null 表示停止轮询。 */
+export function pollingInterval(status: string): number | null {
+  if (status === 'QUEUED') return QUEUED_POLL_MS
+  if (status === 'TESTING') return TESTING_POLL_MS
+  return null
+}
+
+/** 单条提交是否仍在评测流程中。 */
+export function isPendingStatus(status: string): boolean {
+  return status === 'QUEUED' || status === 'TESTING'
+}
+
+/** 是否为评测终态（可再次触发测试/重测）。 */
+export function isJudgeTerminal(status: string): boolean {
+  return TERMINAL_STATUSES.includes(status)
+}
+
+/** 列表级轮询间隔：任一提交处于 QUEUED/TESTING 时按其最紧间隔轮询，否则停止。 */
+export function listPollingInterval(records: { test_status: string }[]): number | null {
+  let interval: number | null = null
+  for (const record of records) {
+    const current = pollingInterval(record.test_status)
+    if (current === null) continue
+    if (interval === null || current < interval) interval = current
+  }
+  return interval
+}
+
+/** 对比前后两次状态，返回刚刚进入终态的提交 ID（用于完成后刷新正式版状态）。 */
+export function newlyFinished(
+  before: Record<number, string>,
+  after: { id: number; test_status: string }[],
+): number[] {
+  const finished: number[] = []
+  for (const record of after) {
+    const previous = before[record.id]
+    if (previous !== undefined && isPendingStatus(previous) && !isPendingStatus(record.test_status)) {
+      finished.push(record.id)
+    }
+  }
+  return finished
+}
+
+/** 抓取当前状态快照，供 newlyFinished 对比。 */
+export function statusSnapshot(records: { id: number; test_status: string }[]): Record<number, string> {
+  const snapshot: Record<number, string> = {}
+  for (const record of records) snapshot[record.id] = record.test_status
+  return snapshot
+}
+
+/** 可触发测试/重测的操作文案；排队或评测中返回 null 表示不可操作。 */
+export function judgeActionLabel(status: string): string | null {
+  if (isPendingStatus(status)) return null
+  if (status === 'NOT_TESTED') return '开始测试'
+  return '重新测试'
+}
+
+/** 评分展示所需的提交字段。 */
+export interface ScoreRecord {
+  test_status: string
+  auto_score: number
+  valid_run_seq: number | null
+  graded_auto_score: number | null
+  reviewed_at: string | null
+}
+
+/** 评分展示结果：main 为主分数，note 明确分数来源。 */
+export interface ScoreView {
+  main: string
+  note: string
+  tone: 'muted' | 'normal' | 'warn' | 'danger'
+}
+
+/**
+ * 区分未评测、有效零分、历史有效成绩（重测中/系统异常）、最新重测分与批阅固化分。
+ * 重测中或 SYSTEM_ERROR 时 auto_score 仍是上一次有效成绩，不能当作本次结果展示。
+ */
+export function scoreView(record: ScoreRecord): ScoreView {
+  if (record.valid_run_seq === null) {
+    if (isPendingStatus(record.test_status)) {
+      return { main: '-', note: '评测中，暂无有效成绩', tone: 'warn' }
+    }
+    if (record.test_status === 'SYSTEM_ERROR') {
+      return { main: '-', note: '系统异常，暂无有效成绩', tone: 'danger' }
+    }
+    return { main: '-', note: '未评测', tone: 'muted' }
+  }
+  const main = `${record.auto_score}`
+  if (record.test_status === 'SYSTEM_ERROR') {
+    return { main, note: '历史有效成绩（最新重测系统异常）', tone: 'danger' }
+  }
+  if (isPendingStatus(record.test_status)) {
+    return { main, note: '历史有效成绩（重测中）', tone: 'warn' }
+  }
+  if (record.reviewed_at !== null && record.graded_auto_score !== null) {
+    return { main, note: `最新评测（批阅固化 ${record.graded_auto_score}）`, tone: 'normal' }
+  }
+  if (record.auto_score === 0) {
+    return { main, note: '有效零分', tone: 'warn' }
+  }
+  return { main, note: '最新评测', tone: 'normal' }
+}
+
+/** 判定实验是否为纯人工批阅实验（无自动评测规则）。 */
+export function isPureManualExperiment(experiment: { auto_max_score: number; test_unit_id: number | null }): boolean {
+  return experiment.auto_max_score === 0 && experiment.test_unit_id === null
+}

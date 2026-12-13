@@ -2,11 +2,23 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft, Download } from '@element-plus/icons-vue'
+import { ArrowLeft, Download, VideoPlay } from '@element-plus/icons-vue'
 import { downloadSubmissionFile, listGroupSubmissions } from '@/api/submission'
+import { getJudgeResult, runJudge } from '@/api/judge'
 import { listExperiments } from '@/api/experiment'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
-import type { ExperimentSummary, SubmissionRecord } from '@/api/types'
+import JudgeResultModal from '@/components/JudgeResultModal.vue'
+import { usePolling } from '@/composables/usePolling'
+import {
+  isPendingStatus,
+  isPureManualExperiment,
+  judgeActionLabel,
+  listPollingInterval,
+  newlyFinished,
+  scoreView,
+  statusSnapshot,
+} from '@/utils/judgePolling'
+import type { ExperimentSummary, JudgeResult, SubmissionRecord } from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -15,6 +27,10 @@ const submissions = ref<SubmissionRecord[]>([])
 const experiments = ref<ExperimentSummary[]>([])
 const loading = ref(true)
 const downloadingId = ref<number | null>(null)
+const runningId = ref<number | null>(null)
+const resultVisible = ref(false)
+const resultSubmissionId = ref<number | null>(null)
+const modal = ref<InstanceType<typeof JudgeResultModal> | null>(null)
 
 const experimentFilter = ref<number | null>(
   route.query.experiment_id ? Number(route.query.experiment_id) : null,
@@ -44,6 +60,23 @@ function experimentTitle(id: number) {
   return experimentTitles.value.get(id) ?? `实验 #${id}`
 }
 
+// 评测轮询：QUEUED 3s、TESTING 1s；由列表数据决定是否继续，卸载自动清理。
+const polling = usePolling<SubmissionRecord[]>({
+  fetcher: () => listGroupSubmissions(experimentFilter.value ?? undefined),
+  interval: (records) => listPollingInterval(records),
+  onData: (records) => {
+    const finished = newlyFinished(statusSnapshot(submissions.value), records)
+    submissions.value = records
+    // 评测完成后同步刷新正式版状态：本次列表已含 is_final/auto_score，重开明细即可。
+    if (finished.length > 0 && resultVisible.value && resultSubmissionId.value !== null) {
+      if (finished.includes(resultSubmissionId.value)) void modal.value?.reload()
+    }
+  },
+  onError: (error) => {
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+  },
+})
+
 async function load() {
   loading.value = true
   try {
@@ -53,11 +86,56 @@ async function load() {
     ])
     submissions.value = history
     experiments.value = list
+    // 刷新页面后依据数据恢复轮询（存在 QUEUED/TESTING 才会继续）。
+    polling.resume(history)
   } catch (error) {
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
     loading.value = false
   }
+}
+
+/** 纯人工批阅实验不提供自动评测操作。 */
+const pureManualExperiments = computed(() => {
+  const ids = new Set<number>()
+  for (const experiment of experiments.value) {
+    if (isPureManualExperiment(experiment)) ids.add(experiment.id)
+  }
+  return ids
+})
+
+function canJudge(record: SubmissionRecord) {
+  if (pureManualExperiments.value.has(record.experiment_id)) return false
+  if (judgeActionLabel(record.test_status) === null) return false
+  const experiment = experiments.value.find((item) => item.id === record.experiment_id)
+  return !experiment || experiment.test_unit_id !== null
+}
+
+function actionLabel(record: SubmissionRecord) {
+  return judgeActionLabel(record.test_status) ??
+    (record.test_status === 'QUEUED' ? '排队中' : '评测中')
+}
+
+async function triggerJudge(record: SubmissionRecord) {
+  runningId.value = record.id
+  try {
+    await runJudge(record.id)
+    ElMessage.success('已加入评测队列')
+    await load()
+  } catch (error) {
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+  } finally {
+    runningId.value = null
+  }
+}
+
+function openResult(record: SubmissionRecord) {
+  resultSubmissionId.value = record.id
+  resultVisible.value = true
+}
+
+function onModalRefreshed(_result: JudgeResult) {
+  // 明细刷新后不额外改写列表；列表由轮询统一维护，避免两套状态互相覆盖。
 }
 
 async function download(record: SubmissionRecord, kind: 'report' | 'code') {
@@ -77,9 +155,12 @@ function formatTime(value: string) {
   return new Date(value).toLocaleString('zh-CN', { hour12: false })
 }
 
-function scoreText(record: SubmissionRecord) {
-  if (record.valid_run_seq === null) return '-'
-  return `${record.auto_score}`
+function scoreOf(record: SubmissionRecord) {
+  return scoreView(record)
+}
+
+function pending(record: SubmissionRecord) {
+  return isPendingStatus(record.test_status)
 }
 
 onMounted(load)
@@ -128,18 +209,19 @@ onMounted(load)
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="评测状态" width="150">
+        <el-table-column label="评测状态" width="170">
           <template #default="{ row }">
             <el-tag :type="statusOf(row).type" effect="light" size="small">{{ statusOf(row).label }}</el-tag>
             <div class="sub-meta tabular">run_seq {{ row.run_seq }}</div>
+            <div v-if="pending(row)" class="sub-meta">自动刷新中…</div>
           </template>
         </el-table-column>
-        <el-table-column label="客观分" width="150">
+        <el-table-column label="客观分" width="200">
           <template #default="{ row }">
-            <div class="tabular score-main">{{ scoreText(row) }}</div>
-            <div v-if="row.graded_auto_score !== null" class="sub-meta tabular">
-              批阅固化 {{ row.graded_auto_score }}
+            <div class="tabular score-main" :class="`tone-${scoreOf(row).tone}`">
+              {{ scoreOf(row).main }}
             </div>
+            <div class="sub-meta">{{ scoreOf(row).note }}</div>
           </template>
         </el-table-column>
         <el-table-column label="评阅" width="170">
@@ -166,9 +248,37 @@ onMounted(load)
             <div v-if="row.last_error" class="sub-meta error">{{ row.last_error }}</div>
           </template>
         </el-table-column>
+        <el-table-column label="自动评测" width="170">
+          <template #default="{ row }">
+            <div class="file-cell">
+              <el-button
+                v-if="canJudge(row)"
+                size="small"
+                type="primary"
+                plain
+                :icon="VideoPlay"
+                :loading="runningId === row.id"
+                @click="triggerJudge(row)"
+              >
+                {{ actionLabel(row) }}
+              </el-button>
+              <el-button size="small" plain @click="openResult(row)">评测明细</el-button>
+            </div>
+            <div v-if="!canJudge(row) && pending(row)" class="sub-meta">
+              {{ actionLabel(row) }}
+            </div>
+          </template>
+        </el-table-column>
       </el-table>
       <el-empty v-if="!loading && submissions.length === 0" description="本组还没有提交记录" />
     </div>
+
+    <JudgeResultModal
+      ref="modal"
+      v-model="resultVisible"
+      :submission-id="resultSubmissionId"
+      @refreshed="onModalRefreshed"
+    />
   </div>
 </template>
 
@@ -198,6 +308,19 @@ onMounted(load)
   font-size: 15px;
   font-weight: 650;
   color: var(--ink-primary);
+}
+
+.score-main.tone-muted {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.score-main.tone-warn {
+  color: #b45309;
+}
+
+.score-main.tone-danger {
+  color: #b91c1c;
 }
 
 .muted {
