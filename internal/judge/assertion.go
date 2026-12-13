@@ -179,13 +179,25 @@ func sampleUnmatched(columns []string, rows []Row, matchOf []int) string {
 	return strings.Join(samples, "、")
 }
 
-// describeValues 输出实际值列表（区分 NULL 与空串）。
+// maxDiagnosticCellRunes 限制诊断中单个单元格的长度，避免长文本撑大明细。
+const maxDiagnosticCellRunes = 200
+
+// describeValues 输出实际值列表（区分 NULL 与空串），超长单元格截断。
 func describeValues(values []any) string {
 	parts := make([]string, 0, len(values))
 	for _, value := range values {
-		parts = append(parts, describeCell(value))
+		parts = append(parts, truncateCell(describeCell(value)))
 	}
 	return "(" + strings.Join(parts, ", ") + ")"
+}
+
+// truncateCell 按字符截断过长的诊断单元格。
+func truncateCell(text string) string {
+	runes := []rune(text)
+	if len(runes) <= maxDiagnosticCellRunes {
+		return text
+	}
+	return string(runes[:maxDiagnosticCellRunes]) + "…"
 }
 
 func rowMatches(columns []string, want []any, actual Row, tolerance float64) bool {
