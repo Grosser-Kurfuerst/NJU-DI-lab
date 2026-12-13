@@ -78,9 +78,17 @@ func newSubmissionEnv(t *testing.T) *submissionEnv {
 
 func strPtr(v string) *string { return &v }
 
-// seedStaticClickHouseEnv 为本组写入静态 ClickHouse 端点，供在线提交复核使用。
+// seedStaticClickHouseEnv 为本组写入静态 ClickHouse 端点，供在线提交复核使用（可重复调用）。
 func (e *submissionEnv) seedStaticClickHouseEnv(t *testing.T) {
 	t.Helper()
+	var existing int64
+	if err := e.db.Model(&model.GroupEnvironment{}).Where("group_id = ?", e.groupID).
+		Count(&existing).Error; err != nil {
+		t.Fatalf("检查静态环境失败: %v", err)
+	}
+	if existing > 0 {
+		return
+	}
 	host := model.LabHost{
 		Name: "static-host", IP: "127.0.0.1", PublicIP: "127.0.0.1", DockerPort: 2376,
 		Managed: false, MaxGroups: 10, CPULimitCores: 4, MemoryLimitMB: 4096, Enabled: true,

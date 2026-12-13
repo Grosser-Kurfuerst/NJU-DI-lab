@@ -42,6 +42,28 @@ func TestLoadPhase3Defaults(t *testing.T) {
 	})
 }
 
+func TestJudgeWorkersConfig(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("JUDGE_WORKERS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.JudgeWorkers != 6 {
+		t.Fatalf("JUDGE_WORKERS 默认应为 6，实际 %d", cfg.JudgeWorkers)
+	}
+	t.Setenv("JUDGE_WORKERS", "32")
+	if cfg, err = Load(); err != nil || cfg.JudgeWorkers != 32 {
+		t.Fatalf("JUDGE_WORKERS=32 应生效: %v/%d", err, cfg.JudgeWorkers)
+	}
+	for _, invalid := range []string{"0", "33", "-1", "abc"} {
+		t.Setenv("JUDGE_WORKERS", invalid)
+		if _, err := Load(); err == nil {
+			t.Fatalf("JUDGE_WORKERS=%s 应被拒绝", invalid)
+		}
+	}
+}
+
 func TestLoadRejectsInvalidPhase3Settings(t *testing.T) {
 	cases := []struct {
 		name  string
