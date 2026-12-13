@@ -28,10 +28,16 @@ const (
 	loadWorkers     = 6
 	loadMaxExecTime = 5 * time.Second
 	loadMaxP95      = 15 * time.Second
-	// loadCSVRows 与 loadPayloadSize 让离线样本接近 20MB 上限（约 19MB）。
-	loadCSVRows     = 150000
 	loadPayloadSize = 120
 )
+
+// loadCSVRows 让离线样本接近 20MB 上限（约 19MB）；-race 下按比例缩小以适配插桩开销。
+var loadCSVRows = func() int {
+	if raceInstrumented {
+		return 15000
+	}
+	return 150000
+}()
 
 // loadEnv 是 10 组并发压测夹具。
 type loadEnv struct {
