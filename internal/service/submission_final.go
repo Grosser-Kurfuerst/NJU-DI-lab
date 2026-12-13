@@ -82,23 +82,47 @@ func setFinalSubmissionTx(tx *gorm.DB, experimentID, groupID, winnerID int64) er
 		Updates(map[string]any{"is_final": true, "updated_at": time.Now()}).Error
 }
 
-// reviewedFinalScoreTx 在事务内按该实验已批阅正式版折算学生个人最终成绩，未批阅返回 nil。
-func reviewedFinalScoreTx(tx *gorm.DB, experimentID, userID int64, scoreCap *float64) (*float64, error) {
+// finalScoresTx 查询若干实验的已批阅正式版并折算个人最终成绩，返回 experimentID -> 分数。
+// 提交事务传入 tx，提交历史传入带 Context 的连接；只读取折算需要的列，避免加载 JSONB 明细。
+// 个人成绩归属完全依据 member_snapshot，不按 group_id 限定，保留批阅后调组的正确语义。
+func finalScoresTx(db *gorm.DB, experimentIDs []int64, userID int64,
+	scoreCaps map[int64]*float64) (map[int64]*float64, error) {
+	scores := make(map[int64]*float64, len(experimentIDs))
+	if len(experimentIDs) == 0 {
+		return scores, nil
+	}
 	var finals []model.Submission
-	if err := tx.Select("id", "experiment_id", "auto_score", "graded_auto_score",
-		"manual_score", "bonus_score", "member_snapshot", "reviewed_at").
-		Where("experiment_id = ? AND is_final = TRUE AND reviewed_at IS NOT NULL", experimentID).
+	if err := db.
+		Select("id", "experiment_id", "graded_auto_score", "manual_score", "bonus_score", "member_snapshot", "reviewed_at").
+		Where("experiment_id IN ? AND is_final = TRUE AND reviewed_at IS NOT NULL", experimentIDs).
 		Find(&finals).Error; err != nil {
 		return nil, err
 	}
 	for i := range finals {
-		score, err := finalScoreForStudent(&finals[i], userID, scoreCap)
+		sub := &finals[i]
+		if _, done := scores[sub.ExperimentID]; done {
+			continue
+		}
+		score, err := finalScoreForStudent(sub, userID, scoreCaps[sub.ExperimentID])
 		if err != nil {
 			return nil, err
 		}
 		if score != nil {
-			return score, nil
+			scores[sub.ExperimentID] = score
 		}
+	}
+	return scores, nil
+}
+
+// reviewedFinalScoreTx 是单实验场景的薄包装：在提交事务内取该实验的个人最终成绩。
+func reviewedFinalScoreTx(tx *gorm.DB, experimentID, userID int64, scoreCap *float64) (*float64, error) {
+	scores, err := finalScoresTx(tx, []int64{experimentID}, userID,
+		map[int64]*float64{experimentID: scoreCap})
+	if err != nil {
+		return nil, err
+	}
+	if score, ok := scores[experimentID]; ok {
+		return score, nil
 	}
 	return nil, nil
 }

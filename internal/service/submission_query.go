@@ -60,7 +60,8 @@ func (s *SubmissionService) GroupSubmissions(ctx context.Context, userID int64, 
 	if err := q.Order("id DESC").Find(&submissions).Error; err != nil {
 		return nil, err
 	}
-	scoreCaps, err := s.scoreCaps(ctx, submissions)
+	experimentIDs := distinctExperimentIDs(submissions)
+	scoreCaps, err := s.scoreCaps(ctx, experimentIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -68,8 +69,8 @@ func (s *SubmissionService) GroupSubmissions(ctx context.Context, userID int64, 
 	if err != nil {
 		return nil, err
 	}
-	// 个人最终成绩统一按该实验当前正式且已批阅版本折算，与成绩导出保持同一口径。
-	finalScores, err := s.finalScores(ctx, submissions, userID, scoreCaps)
+	// 个人最终成绩统一按该实验当前正式且已批阅版本折算，与提交响应、成绩导出同一口径。
+	finalScores, err := finalScoresTx(s.db.WithContext(ctx), experimentIDs, userID, scoreCaps)
 	if err != nil {
 		return nil, err
 	}
@@ -124,39 +125,7 @@ func (s *SubmissionService) SubmissionFile(ctx context.Context, userID int64, st
 
 // finalScores 按实验取当前正式且已批阅版本，折算该学生的个人最终成绩。
 // 与成绩导出复用同一 finalScoreForStudent 口径；未批阅的实验不出现在结果中。
-func (s *SubmissionService) finalScores(ctx context.Context, submissions []model.Submission,
-	userID int64, scoreCaps map[int64]*float64) (map[int64]*float64, error) {
-	scores := make(map[int64]*float64, len(submissions))
-	ids := make([]int64, 0, len(submissions))
-	seen := make(map[int64]bool, len(submissions))
-	for i := range submissions {
-		if !seen[submissions[i].ExperimentID] {
-			seen[submissions[i].ExperimentID] = true
-			ids = append(ids, submissions[i].ExperimentID)
-		}
-	}
-	if len(ids) == 0 {
-		return scores, nil
-	}
-	var finals []model.Submission
-	if err := s.db.WithContext(ctx).
-		Where("experiment_id IN ? AND is_final = TRUE AND reviewed_at IS NOT NULL", ids).
-		Find(&finals).Error; err != nil {
-		return nil, err
-	}
-	for i := range finals {
-		sub := &finals[i]
-		score, err := finalScoreForStudent(sub, userID, scoreCaps[sub.ExperimentID])
-		if err != nil {
-			return nil, err
-		}
-		if score != nil {
-			scores[sub.ExperimentID] = score
-		}
-	}
-	return scores, nil
-}
-
+// submitterNames 批量读取提交人姓名（避免 N+1）。
 func (s *SubmissionService) submitterNames(ctx context.Context, submissions []model.Submission) (map[int64]string, error) {
 	ids := make([]int64, 0, len(submissions))
 	seen := make(map[int64]bool, len(submissions))
@@ -180,7 +149,8 @@ func (s *SubmissionService) submitterNames(ctx context.Context, submissions []mo
 	return names, nil
 }
 
-func (s *SubmissionService) scoreCaps(ctx context.Context, submissions []model.Submission) (map[int64]*float64, error) {
+// distinctExperimentIDs 按出现顺序收集去重后的实验 ID。
+func distinctExperimentIDs(submissions []model.Submission) []int64 {
 	ids := make([]int64, 0, len(submissions))
 	seen := make(map[int64]bool, len(submissions))
 	for i := range submissions {
@@ -189,6 +159,11 @@ func (s *SubmissionService) scoreCaps(ctx context.Context, submissions []model.S
 			ids = append(ids, submissions[i].ExperimentID)
 		}
 	}
+	return ids
+}
+
+// scoreCaps 读取若干实验的分数封顶值，供个人成绩折算使用。
+func (s *SubmissionService) scoreCaps(ctx context.Context, ids []int64) (map[int64]*float64, error) {
 	if len(ids) == 0 {
 		return map[int64]*float64{}, nil
 	}

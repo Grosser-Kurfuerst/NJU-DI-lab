@@ -880,3 +880,164 @@ func TestGroupSubmissionsExposesCorruptedReviewedScore(t *testing.T) {
 		t.Fatalf("错误信息应指明缺失字段，实际 %q", err.Error())
 	}
 }
+
+// markReviewedFinal 把指定提交固化为已批阅正式版（模拟 M3-3 批阅结果）。
+func (e *submissionEnv) markReviewedFinal(t *testing.T, submissionID int64, graded, manual, bonus float64) {
+	t.Helper()
+	var sub model.Submission
+	if err := e.db.First(&sub, submissionID).Error; err != nil {
+		t.Fatalf("读取提交失败: %v", err)
+	}
+	snapshot, err := json.Marshal([]model.MemberSnapshot{
+		{UserID: sub.SubmitterID, Weight: 1, Offset: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Submission{}).
+			Where("experiment_id = ? AND group_id = ? AND is_final = TRUE", sub.ExperimentID, sub.GroupID).
+			Update("is_final", false).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Submission{}).Where("id = ?", submissionID).Updates(map[string]any{
+			"is_final": true, "final_manual_selected": true, "reviewed_at": time.Now(),
+			"graded_auto_score": graded, "manual_score": manual, "bonus_score": bonus,
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Exec("UPDATE submissions SET member_snapshot = ?::jsonb WHERE id = ?",
+			string(snapshot), submissionID).Error
+	})
+	if err != nil {
+		t.Fatalf("固化为已批阅正式版失败: %v", err)
+	}
+}
+
+// TestFinalScoresConsistentAcrossSubmitResponseAndHistory 验证提交响应与提交历史使用同一成绩口径，
+// 且多实验之间不会串用封顶值。
+func TestFinalScoresConsistentAcrossSubmitResponseAndHistory(t *testing.T) {
+	e := newSubmissionEnv(t)
+	expA := e.offlineExperiment(t)
+	capA := 90.0
+	if err := e.db.Model(&model.Experiment{}).Where("id = ?", expA.ID).
+		Update("score_cap", capA).Error; err != nil {
+		t.Fatal(err)
+	}
+	unitID := *mustExperimentTestUnitID(t, e, expA.ID)
+	capB := 50.0
+	expB, err := e.exps.Create(e.ctx, ExperimentInput{
+		Category: "阶段四", Title: "作业四", EvalMode: model.EvalModeBoth,
+		AutoMaxScore: 30, ManualMaxScore: 40, ScoreCap: &capB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.units.BindExperiment(e.ctx, expB.ID, &unitID); err != nil {
+		t.Fatal(err)
+	}
+
+	firstA, err := e.subs.Submit(e.ctx, e.userID, expA.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstB, err := e.subs.Submit(e.ctx, e.userID, expB.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 两个实验的固化原始分相同（60+40=100），封顶不同：A 得 90，B 得 50。
+	e.markReviewedFinal(t, firstA.ID, 60, 40, 0)
+	e.markReviewedFinal(t, firstB.ID, 60, 40, 0)
+
+	secondA, err := e.subs.Submit(e.ctx, e.userID, expA.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondA.IsFinal {
+		t.Fatal("已批阅正式版受保护，新提交不应成为正式版")
+	}
+	if secondA.MyFinalScore == nil || *secondA.MyFinalScore != 90 {
+		t.Fatalf("提交响应个人成绩应取已批阅版本并按 A 封顶 90，实际 %v", secondA.MyFinalScore)
+	}
+
+	items, err := e.subs.GroupSubmissions(e.ctx, e.userID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("应有 3 条历史，实际 %d", len(items))
+	}
+	for _, item := range items {
+		want := 90.0
+		if item.ExperimentID == expB.ID {
+			want = 50.0
+		}
+		if item.MyFinalScore == nil || *item.MyFinalScore != want {
+			t.Fatalf("实验 %d 提交 %d 的个人成绩应为 %v，实际 %v",
+				item.ExperimentID, item.ID, want, item.MyFinalScore)
+		}
+	}
+}
+
+// TestFinalScoreFollowsReviewedSnapshotAfterGroupMove 验证批阅后调组仍按原组快照归属成绩。
+func TestFinalScoreFollowsReviewedSnapshotAfterGroupMove(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.markReviewedFinal(t, first.ID, 24, 10, 0) // 34 分
+
+	newGroupID := e.moveMemberToNewGroup(t, e.userID)
+	moved, err := e.subs.Submit(e.ctx, e.userID, exp.ID, newGroupID, e.upload(t))
+	if err != nil {
+		t.Fatalf("调组后提交失败: %v", err)
+	}
+	if moved.MyFinalScore == nil || *moved.MyFinalScore != 34 {
+		t.Fatalf("调组后提交响应应沿用原组已批阅快照 34，实际 %v", moved.MyFinalScore)
+	}
+	items, err := e.subs.GroupSubmissions(e.ctx, e.userID, &exp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].MyFinalScore == nil || *items[0].MyFinalScore != 34 {
+		t.Fatalf("新组历史也应显示原组快照成绩 34: %+v", items)
+	}
+}
+
+// TestSubmitRollsBackWhenFinalScoreQueryFails 验证成绩查询失败时整个提交事务回滚。
+func TestSubmitRollsBackWhenFinalScoreQueryFails(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	first, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.markReviewedFinal(t, first.ID, 20, 10, 0)
+
+	// 注入故障：仅让事务内的「批量已批阅正式版」查询失败（历史查询在事务外不受影响）。
+	if err := e.db.Callback().Query().Before("gorm:query").Register("test:fail_final_score",
+		func(tx *gorm.DB) {
+			if _, ok := tx.Statement.Dest.(*[]model.Submission); !ok {
+				return
+			}
+			if _, inTx := tx.Statement.ConnPool.(*sql.Tx); !inTx {
+				return
+			}
+			_ = tx.AddError(errors.New("注入的成绩查询失败"))
+		}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = e.db.Callback().Query().Remove("test:fail_final_score")
+	}()
+
+	if _, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t)); err == nil {
+		t.Fatal("成绩查询失败时提交应失败")
+	}
+	if got := e.countSubmissions(t, e.groupID); got != 1 {
+		t.Fatalf("成绩查询失败应整体回滚，仅保留历史提交，实际 %d", got)
+	}
+	e.assertNoTempFiles(t)
+}
