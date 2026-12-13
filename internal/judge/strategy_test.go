@@ -143,18 +143,18 @@ type failingReader struct{ err error }
 // Read 直接返回底层错误。
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
-// headerOKThenFailReader 第一次读到合法表头，第二次读取返回底层错误。
+// headerOKThenFailReader 先读到合法表头，随后返回底层错误。
 type headerOKThenFailReader struct {
 	header []byte
 	err    error
-	done   bool
 }
 
-// Read 先吐出表头，再返回底层 I/O 错误。
+// Read 先吐出表头（正确处理短读），再返回底层 I/O 错误。
 func (r *headerOKThenFailReader) Read(p []byte) (int, error) {
-	if !r.done {
-		r.done = true
-		return copy(p, r.header), nil
+	if len(r.header) > 0 {
+		n := copy(p, r.header)
+		r.header = r.header[n:]
+		return n, nil
 	}
 	return 0, r.err
 }
