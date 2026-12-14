@@ -6,7 +6,14 @@ import { usePolling } from '@/composables/usePolling'
 import { isPendingStatus, judgeScoreDisplay, pollingInterval } from '@/utils/judgePolling'
 import type { JudgeCheckItem, JudgeResult } from '@/api/types'
 
-const props = defineProps<{ modelValue: boolean; submissionId: number | null }>()
+const props = defineProps<{
+  modelValue: boolean
+  submissionId: number | null
+  /** 批阅固化明细（批阅页传入，用于与最新评测明细分别查看）。 */
+  gradedResults?: JudgeCheckItem[] | null
+  gradedRunSeq?: number | null
+  gradedAutoScore?: number | null
+}>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; refreshed: [JudgeResult] }>()
 
 const visible = computed({
@@ -18,6 +25,19 @@ const result = ref<JudgeResult | null>(null)
 const loading = ref(false)
 const onlyFailed = ref(false)
 const loadError = ref('')
+const view = ref<'latest' | 'graded'>('latest')
+
+const hasGraded = computed(() => (props.gradedResults?.length ?? 0) > 0)
+const showingGraded = computed(() => view.value === 'graded' && hasGraded.value)
+
+/** 当前视图的明细与分数来源。 */
+const activeItems = computed<JudgeCheckItem[]>(() =>
+  showingGraded.value ? (props.gradedResults ?? []) : (result.value?.validation_results ?? []),
+)
+const activeScore = computed(() =>
+  showingGraded.value ? (props.gradedAutoScore ?? 0) : (result.value?.auto_score ?? 0),
+)
+const activeTotal = computed(() => activeItems.value.reduce((sum, item) => sum + item.score, 0))
 
 const statusLabel: Record<string, string> = {
   NOT_TESTED: '未测试',
@@ -30,18 +50,26 @@ const statusLabel: Record<string, string> = {
 }
 
 // 分数文案统一由 judgeScoreDisplay 计算：未产生有效成绩时只显示占位符。
-const scoreDisplay = computed(() =>
-  result.value
-    ? judgeScoreDisplay(result.value)
-    : { main: '-', total: '' },
-)
+const scoreDisplay = computed(() => {
+  if (showingGraded.value) {
+    return { main: `${activeScore.value}`, total: `/ ${activeTotal.value}` }
+  }
+  return result.value ? judgeScoreDisplay(result.value) : { main: '-', total: '' }
+})
 
-const passedCount = computed(
-  () => (result.value?.validation_results ?? []).filter((item) => item.status === 'PASS').length,
-)
-const failedCount = computed(
-  () => (result.value?.validation_results ?? []).filter((item) => item.status !== 'PASS').length,
-)
+const sourceNote = computed(() => {
+  if (showingGraded.value) {
+    return `批阅固化明细（固化版本 run_seq ${props.gradedRunSeq ?? 0}）`
+  }
+  const current = result.value
+  if (!current) return ''
+  return `最新评测明细（run_seq ${current.run_seq}${
+    current.valid_run_seq !== null ? `，有效版本 ${current.valid_run_seq}` : ''
+  }）`
+})
+
+const passedCount = computed(() => activeItems.value.filter((item) => item.status === 'PASS').length)
+const failedCount = computed(() => activeItems.value.filter((item) => item.status !== 'PASS').length)
 
 // 展示「本次结果」与「上一次有效成绩」的口径差异，避免把历史分当成最新分。
 const validHint = computed(() => {
@@ -56,10 +84,9 @@ const validHint = computed(() => {
   return ''
 })
 
-const items = computed<JudgeCheckItem[]>(() => {
-  const all = result.value?.validation_results ?? []
-  return onlyFailed.value ? all.filter((item) => item.status !== 'PASS') : all
-})
+const items = computed<JudgeCheckItem[]>(() =>
+  onlyFailed.value ? activeItems.value.filter((item) => item.status !== 'PASS') : activeItems.value,
+)
 
 // 明细仍在评测中时自行轮询（QUEUED 3s / TESTING 1s），完成后自动停止；
 // 关闭弹窗只 stop，不销毁调度器，重新打开时 load 会 resume。
@@ -102,6 +129,7 @@ watch(
     else {
       onlyFailed.value = false
       result.value = null
+      view.value = 'latest'
     }
   },
   { immediate: true },
@@ -121,6 +149,10 @@ defineExpose({ reload: load })
         :title="loadError"
       />
       <template v-if="result">
+        <el-radio-group v-if="hasGraded" v-model="view" size="small" class="view-switch">
+          <el-radio-button value="latest">最新评测明细</el-radio-button>
+          <el-radio-button value="graded">批阅固化明细</el-radio-button>
+        </el-radio-group>
         <div class="score-head">
           <div>
             <div class="score-value tabular">
@@ -128,9 +160,11 @@ defineExpose({ reload: load })
               <span v-if="scoreDisplay.total" class="score-total tabular">{{ scoreDisplay.total }}</span>
             </div>
             <div class="score-meta">
-              {{ statusLabel[result.test_status] ?? result.test_status }} · run_seq {{ result.run_seq }}
-              <template v-if="result.valid_run_seq !== null"> · 有效版本 {{ result.valid_run_seq }}</template>
-              · {{ result.used_eval_mode === 'ONLINE' ? '在线评测' : '离线评测' }}
+              {{ sourceNote }}
+              <template v-if="!showingGraded">
+                · {{ statusLabel[result.test_status] ?? result.test_status }}
+                · {{ result.used_eval_mode === 'ONLINE' ? '在线评测' : '离线评测' }}
+              </template>
             </div>
           </div>
           <div class="score-counts">
@@ -140,14 +174,14 @@ defineExpose({ reload: load })
         </div>
 
         <el-alert
-          v-if="result.last_error"
+          v-if="!showingGraded && result.last_error"
           class="modal-tip"
           type="error"
           :closable="false"
           :title="`系统级错误：${result.last_error}`"
         />
         <el-alert
-          v-if="validHint"
+          v-if="!showingGraded && validHint"
           class="modal-tip"
           type="warning"
           :closable="false"
@@ -195,6 +229,10 @@ defineExpose({ reload: load })
 
 <style scoped>
 .modal-tip {
+  margin-bottom: 10px;
+}
+
+.view-switch {
   margin-bottom: 10px;
 }
 

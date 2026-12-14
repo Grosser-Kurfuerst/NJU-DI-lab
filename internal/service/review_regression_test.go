@@ -231,3 +231,62 @@ func TestReviewIncompleteRequestKeepsExistingScores(t *testing.T) {
 func itoaKey(userID int64) string {
 	return fmt.Sprintf("%d", userID)
 }
+
+// TestGradedAndLatestDetailsDivergeAfterRetest 验证批阅后重测得分变化时，
+// 固化明细与实时明细可分别读取且互不影响。
+func TestGradedAndLatestDetailsDivergeAfterRetest(t *testing.T) {
+	e := newReviewEnv(t)
+	exp := e.offlineExperiment(t)
+	submissionID, score := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+	if score != 30 {
+		t.Fatalf("首测应 30 分，实际 %v", score)
+	}
+	if _, err := e.review.Review(e.ctx, e.staffID(), submissionID, reviewInput(1, 10, 0)); err != nil {
+		t.Fatalf("批阅失败: %v", err)
+	}
+
+	// 收紧规则使重测只得水印 10 分（规则项 0 分）。
+	payload := rulePayload(20)
+	payload.OfflineSlotsAndRules.Rules[0].Assertion.Expected = float64(99)
+	payload.OnlineRules[0] = payload.OfflineSlotsAndRules.Rules[0]
+	if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{Payload: payload}); err != nil {
+		t.Fatalf("更新规则失败: %v", err)
+	}
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, submissionID); err != nil {
+		t.Fatal(err)
+	}
+	e.runAll(t)
+
+	progress, err := e.review.Progress(e.ctx, exp.ID, "", "")
+	if err != nil || len(progress.Groups) != 1 {
+		t.Fatalf("读取进度失败: %v %+v", err, progress)
+	}
+	final := progress.Groups[0].FinalSubmission
+	if final == nil {
+		t.Fatal("应有正式版")
+	}
+	// 实时：run_seq 2、有效版本 2、总分 10；固化：run_seq 1、总分 30。
+	if final.RunSeq != 2 || final.ValidRunSeq == nil || *final.ValidRunSeq != 2 || final.AutoScore != 10 {
+		t.Fatalf("实时评测应为 run_seq 2 / 10 分: %+v", final)
+	}
+	if final.GradedRunSeq == nil || *final.GradedRunSeq != 1 ||
+		final.GradedAutoScore == nil || *final.GradedAutoScore != 30 {
+		t.Fatalf("固化应保留 run_seq 1 / 30 分: %+v", final)
+	}
+	if len(final.GradedResults) != 2 || len(final.ValidationResults) != 2 {
+		t.Fatalf("两份明细都应完整: 固化 %d 实时 %d", len(final.GradedResults), len(final.ValidationResults))
+	}
+	gradedRule := final.GradedResults[1]
+	latestRule := final.ValidationResults[1]
+	if gradedRule.Awarded != 20 || gradedRule.Status != "PASS" {
+		t.Fatalf("固化明细应保留原通过项 20 分: %+v", gradedRule)
+	}
+	if latestRule.Awarded != 0 || latestRule.Status != "FAIL" {
+		t.Fatalf("实时明细应反映重测失败: %+v", latestRule)
+	}
+	// 个人成绩仍按固化分：30 + 10 = 40
+	grades, err := e.subs.MyGrades(e.ctx, e.userID, &exp.ID)
+	if err != nil || len(grades) != 1 || grades[0].FinalScore == nil || *grades[0].FinalScore != 40 {
+		t.Fatalf("个人成绩应仍为 40: %v %+v", err, grades)
+	}
+}

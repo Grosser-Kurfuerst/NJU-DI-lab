@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Download, VideoPlay } from '@element-plus/icons-vue'
-import { downloadSubmissionFile, listGroupSubmissions } from '@/api/submission'
+import { downloadSubmissionFile, listGroupSubmissions, listMyGrades } from '@/api/submission'
 import { runJudge } from '@/api/judge'
 import { listExperiments } from '@/api/experiment'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
@@ -18,12 +18,13 @@ import {
   scoreView,
   statusSnapshot,
 } from '@/utils/judgePolling'
-import type { ExperimentSummary, SubmissionRecord } from '@/api/types'
+import type { ExperimentSummary, MyGrade, SubmissionRecord } from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
 
 const submissions = ref<SubmissionRecord[]>([])
+const myGrades = ref<MyGrade[]>([])
 const experiments = ref<ExperimentSummary[]>([])
 const loading = ref(true)
 const downloadingId = ref<number | null>(null)
@@ -80,12 +81,14 @@ const polling = usePolling<SubmissionRecord[]>({
 async function load() {
   loading.value = true
   try {
-    const [history, list] = await Promise.all([
+    const [history, list, grades] = await Promise.all([
       listGroupSubmissions(experimentFilter.value ?? undefined),
       experiments.value.length ? Promise.resolve(experiments.value) : listExperiments(),
+      listMyGrades(experimentFilter.value ?? undefined),
     ])
     submissions.value = history
     experiments.value = list
+    myGrades.value = grades
     // 刷新页面后依据数据恢复轮询（存在 QUEUED/TESTING 才会继续）。
     polling.resume(history)
   } catch (error) {
@@ -160,6 +163,17 @@ function pending(record: SubmissionRecord) {
   return isPendingStatus(record.test_status)
 }
 
+/** 个人成绩按实验索引，独立于本组提交是否已批阅。 */
+const gradeByExperiment = computed(() => {
+  const map = new Map<number, MyGrade>()
+  for (const grade of myGrades.value) map.set(grade.experiment_id, grade)
+  return map
+})
+
+function gradeText(grade: MyGrade) {
+  return grade.final_score === null ? '未评分' : `${grade.final_score}`
+}
+
 onMounted(load)
 </script>
 
@@ -188,6 +202,21 @@ onMounted(load)
           />
         </el-select>
         <el-button :icon="ArrowLeft" @click="router.push('/experiments')">返回实验大厅</el-button>
+      </div>
+    </div>
+
+    <div v-if="myGrades.length > 0" class="surface-card my-grades">
+      <div class="grades-title">我的最终成绩</div>
+      <div v-for="grade in myGrades" :key="grade.experiment_id" class="grade-row">
+        <span class="grade-exp">{{ experimentTitle(grade.experiment_id) }}</span>
+        <span class="tabular grade-score">{{ gradeText(grade) }}</span>
+        <span class="sub-meta">
+          归属第 {{ grade.group_no }} 组（{{ grade.group_name }}）· 提交 #{{ grade.submission_id }}
+        </span>
+        <span class="sub-meta tabular">
+          客观 {{ grade.graded_auto_score ?? '-' }} + 主观 {{ grade.manual_score ?? '-' }} + 加分 {{ grade.bonus_score }}
+        </span>
+        <span v-if="grade.review_comment" class="sub-meta">评语：{{ grade.review_comment }}</span>
       </div>
     </div>
 
@@ -279,6 +308,36 @@ onMounted(load)
 </template>
 
 <style scoped>
+.my-grades {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+
+.grades-title {
+  font-weight: 650;
+  color: var(--ink-primary);
+  margin-bottom: 6px;
+}
+
+.grade-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 4px 0;
+}
+
+.grade-exp {
+  font-weight: 600;
+  min-width: 140px;
+}
+
+.grade-score {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
 .table-wrap {
   padding: 6px;
 }

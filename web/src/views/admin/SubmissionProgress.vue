@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Download, Refresh } from '@element-plus/icons-vue'
 import { exportGrades, getExperimentProgress } from '@/api/review'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
-import { reviewStatusView } from '@/utils/review'
+import { businessCode, conflictSummary, ownershipConflicts, reviewStatusView } from '@/utils/review'
 import type { ExperimentProgress, GroupProgress } from '@/api/types'
 
 const route = useRoute()
@@ -47,7 +47,17 @@ async function download(format: 'csv' | 'xlsx') {
     await exportGrades(experimentId, format)
     ElMessage.success('成绩单导出完成')
   } catch (error) {
-    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+    if (businessCode(error) === 40911) {
+      // 导出被双归属中断：展示具体学生与小组，指引到批阅页裁定。
+      const summary = conflictSummary(ownershipConflicts(error))
+      ElMessageBox.alert(
+        `${errorMessage(error)}\n\n${summary}\n\n请到对应小组的批阅页裁定归属后重新导出。`,
+        '成绩归属冲突',
+        { confirmButtonText: '知道了', customClass: 'conflict-alert' },
+      ).catch(() => undefined)
+    } else if (!isForbiddenHandled(error)) {
+      ElMessage.error(errorMessage(error))
+    }
   } finally {
     exporting.value = null
   }

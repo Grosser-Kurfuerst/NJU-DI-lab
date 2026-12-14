@@ -1,6 +1,6 @@
-import { get, http } from './http'
+import { dispositionFilename, get, http, saveBlobAs } from './http'
 import { buildSubmissionForm, type SubmissionUploadPayload } from '@/utils/submissionForm'
-import type { SubmissionRecord } from './types'
+import type { MyGrade, SubmissionRecord } from './types'
 
 export type { SubmissionUploadPayload } from '@/utils/submissionForm'
 
@@ -25,6 +25,13 @@ export async function submitExperiment(
     },
   )
   return data.data
+}
+
+/** 我的实验维度个人成绩：独立于本组提交历史，批后调组/移出小组仍可见。 */
+export function listMyGrades(experimentId?: number) {
+  return get<MyGrade[]>('/submissions/my-grades', {
+    experiment_id: experimentId ? String(experimentId) : undefined,
+  })
 }
 
 export function listGroupSubmissions(experimentId?: number) {
@@ -53,23 +60,7 @@ export function downloadSubmissionFile(
     })
     .then((response) => {
       const blob: Blob = response.data
-      const disposition = String(response.headers['content-disposition'] || '')
-      const extended = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
-      let filename = fallbackName
-      try {
-        if (extended) filename = decodeURIComponent(extended[1])
-      } catch {
-        // 保留回退文件名。
-      }
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = filename
-      link.style.display = 'none'
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      saveBlobAs(blob, dispositionFilename(response.headers, fallbackName))
       return blob
     })
   return { promise, abort: () => controller.abort() }

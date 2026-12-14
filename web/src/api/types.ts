@@ -365,6 +365,20 @@ export interface JudgeResult {
   judged_at: string | null
 }
 
+export interface MyGrade {
+  experiment_id: number
+  submission_id: number
+  group_id: number
+  group_no: number
+  group_name: string
+  final_score: number | null
+  graded_auto_score: number | null
+  manual_score: number | null
+  bonus_score: number
+  review_comment: string
+  reviewed_at: string | null
+}
+
 export interface MemberSnapshot {
   user_id: number
   student_id: string

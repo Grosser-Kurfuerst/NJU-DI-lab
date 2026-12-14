@@ -16,9 +16,13 @@ import {
   sameCredentials,
 } from '../src/utils/clickHousePing.ts'
 import { createPoller } from '../src/composables/usePolling.ts'
+import { blobBusinessError } from '../src/api/http.ts'
 import {
   businessCode,
+  canSaveReview,
   conflictChoices,
+  conflictSummary,
+  initialReviewForm,
   groupTotalScore,
   ownershipConflicts,
   reviewScoreView,
@@ -378,6 +382,65 @@ const review_pureManual = reviewScoreView(reviewRecord({ test_status: 'NOT_TESTE
 check('纯人工实验可直接批阅且客观分 0', review_pureManual.canReview && review_pureManual.objective === 0)
 const review_reviewedRecord = reviewScoreView(reviewRecord({ reviewed_at: '2026-01-01T00:00:00Z', graded_auto_score: 24 }), false)
 check('固化分与实时分分开返回', review_reviewedRecord.graded === 24 && review_reviewedRecord.objective === 30)
+
+console.log('导出 JSON Blob 业务错误还原')
+{
+  const conflictBlob = new Blob(
+    [JSON.stringify({
+      code: 40911,
+      message: '同一学生在多个小组存在已批阅成绩归属，请先裁定后再导出',
+      details: {
+        conflicts: [
+          { student_id: '20260001', real_name: '张三', previous_group_no: 1, previous_group_id: 10, previous_submission_id: 5 },
+          { student_id: '20260001', real_name: '张三', previous_group_no: 2, previous_group_id: 20, previous_submission_id: 9 },
+        ],
+      },
+    })],
+    { type: 'application/json' },
+  )
+  const restored = await blobBusinessError(conflictBlob)
+  check('409 JSON Blob 还原业务码', restored?.businessCode === 40911)
+  check('保留 message', restored?.message.includes('请先裁定'))
+  check('保留 details.conflicts', restored?.details?.conflicts?.length === 2)
+  check('还原后可提取冲突明细', ownershipConflicts(restored).length === 2)
+  check('CSV Blob 不被误判为业务错误', (await blobBusinessError(new Blob(['a,b'], { type: 'text/csv' }))) === null)
+}
+
+console.log('导出冲突提示文本')
+{
+  const summary = conflictSummary([
+    { student_id: '20260001', real_name: '张三', previous_group_no: 1, previous_group_id: 10, previous_submission_id: 5 },
+    { student_id: '20260001', real_name: '张三', previous_group_no: 2, previous_group_id: 20, previous_submission_id: 9 },
+  ])
+  check('冲突文本含姓名与学号', summary.includes('张三') && summary.includes('20260001'))
+  check('冲突文本含两个小组与提交号', summary.includes('第 1 组') && summary.includes('第 2 组') &&
+    summary.includes('#5') && summary.includes('#9'))
+  check('空冲突返回空串', conflictSummary([]) === '')
+}
+
+console.log('评分草稿与必填校验')
+const draftSource = {
+  manual_score: 24,
+  bonus_score: 2,
+  review_comment: '原始评语',
+  member_adjustments: { '7': { weight: 0.9, offset: 1 } },
+}
+const draft = initialReviewForm(draftSource)
+check(
+  '初始化沿用服务端评分与系数',
+  draft.manualScore === 24 && draft.bonusScore === 2 && draft.reviewComment === '原始评语' &&
+    draft.adjustments['7'].weight === 0.9,
+)
+draft.adjustments['7'].weight = 0.5
+check('初始化拷贝系数不污染源对象', draftSource.member_adjustments['7'].weight === 0.9)
+const emptyDraft = initialReviewForm({
+  manual_score: null, bonus_score: null, review_comment: '', member_adjustments: {},
+})
+check('未批阅时两项分值留空', emptyDraft.manualScore === null && emptyDraft.bonusScore === null)
+check('空分值禁止保存', !canSaveReview({ canReview: true }, null, 0) && !canSaveReview({ canReview: true }, 10, null))
+check('显式 0 分允许保存', canSaveReview({ canReview: true }, 0, 0))
+check('不可批阅状态禁止保存', !canSaveReview({ canReview: false }, 10, 0))
+check('无分数视图禁止保存', !canSaveReview(null, 10, 0))
 
 console.log('小组总评与封顶')
 check('无有效成绩时总评为空', groupTotalScore(null, 10, 5, 100) === null)

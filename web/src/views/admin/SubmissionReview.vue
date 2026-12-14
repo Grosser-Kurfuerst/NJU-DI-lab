@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Download, Refresh, VideoPlay } from '@element-plus/icons-vue'
@@ -14,7 +14,9 @@ import { usePolling } from '@/composables/usePolling'
 import { isPendingStatus, pollingInterval } from '@/utils/judgePolling'
 import {
   businessCode,
+  canSaveReview,
   conflictChoices,
+  initialReviewForm,
   groupTotalScore,
   ownershipConflicts,
   reviewScoreView,
@@ -46,8 +48,9 @@ const conflicts = ref<OwnershipConflict[]>([])
 const conflictMode = ref<'review' | 'set-final'>('review')
 const conflictSubmitting = ref(false)
 
-const manualScore = ref(0)
-const bonusScore = ref(0)
+// 主观分/加分为必填：null 表示尚未填写，禁止保存（显式 0 合法）。
+const manualScore = ref<number | null>(null)
+const bonusScore = ref<number | null>(null)
 const reviewComment = ref('')
 const adjustments = ref<Record<string, MemberAdjustment>>({})
 const showAdjustments = ref(false)
@@ -78,22 +81,31 @@ const groupTotal = computed(() =>
   scoreView.value
     ? groupTotalScore(
         scoreView.value.objective,
-        manualScore.value,
-        bonusScore.value,
+        manualScore.value ?? 0,
+        bonusScore.value ?? 0,
         progress.value?.score_cap ?? null,
       )
     : null,
 )
 
+/** 必填分数齐备且当前状态可批阅时才允许保存。 */
+const canSave = computed(() =>
+  canSaveReview(scoreView.value, manualScore.value, bonusScore.value),
+)
+
 const pdfUrl = computed(() => `/api/submissions/${currentId.value}/report`)
 
-/** 加载实验进度并定位当前提交（支持直接 F5 刷新）。 */
-async function load() {
+/**
+ * 加载实验进度并定位当前提交（支持直接 F5 刷新）。
+ * resetForm 仅在首次进入、主动切换版本与保存成功后为真，
+ * 重测/轮询/40910 刷新一律保留未保存的评分草稿。
+ */
+async function load(options: { resetForm?: boolean } = {}) {
   loading.value = true
   try {
     const result = await getJudgeResult(currentId.value)
     progress.value = await getExperimentProgress(result.experiment_id)
-    syncForm()
+    if (options.resetForm) initForm()
     polling.resume(result)
   } catch (error) {
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
@@ -102,14 +114,15 @@ async function load() {
   }
 }
 
-/** 用当前提交已固化的评分回填表单。 */
-function syncForm() {
+/** 用服务端结果初始化表单（会丢弃当前草稿，只在明确的初始化时机调用）。 */
+function initForm() {
   const record = current.value
   if (!record) return
-  manualScore.value = record.manual_score ?? 0
-  bonusScore.value = record.bonus_score ?? 0
-  reviewComment.value = record.review_comment ?? ''
-  adjustments.value = { ...record.member_adjustments }
+  const draft = initialReviewForm(record)
+  manualScore.value = draft.manualScore
+  bonusScore.value = draft.bonusScore
+  reviewComment.value = draft.reviewComment
+  adjustments.value = draft.adjustments
 }
 
 // 评测轮询：QUEUED 3s / TESTING 1s，终态自动停止；完成后刷新进度以更新正式版。
@@ -118,8 +131,8 @@ const polling = usePolling<JudgeResult>({
   interval: (data) => (isPendingStatus(data.test_status) ? pollingInterval(data.test_status) : null),
   onData: async (data) => {
     if (!isPendingStatus(data.test_status)) {
+      // 只刷新评测数据，绝不覆盖助教未保存的评分草稿。
       progress.value = await getExperimentProgress(data.experiment_id)
-      syncForm()
     }
   },
   onError: (error) => {
@@ -127,10 +140,13 @@ const polling = usePolling<JudgeResult>({
   },
 })
 
+/** 版本切换的唯一加载入口：同步地址但不触发路由重挂载，避免重复请求。 */
 async function switchVersion(id: number) {
+  if (id === currentId.value) return
   currentId.value = id
   polling.stop()
-  await load()
+  window.history.replaceState(null, '', `/admin/submissions/${id}/review`)
+  await load({ resetForm: true })
 }
 
 async function triggerJudge() {
@@ -138,7 +154,7 @@ async function triggerJudge() {
   try {
     await runJudge(currentId.value)
     ElMessage.success('已加入评测队列')
-    await load()
+    await load()  // 保留草稿
   } catch (error) {
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
@@ -162,8 +178,8 @@ async function download(kind: 'report' | 'code') {
 function handleBusinessError(error: unknown, mode: 'review' | 'set-final'): boolean {
   const code = businessCode(error)
   if (code === 40910) {
-    ElMessage.warning('提交版本已更新，请刷新后核对最新成绩')
-    void load()
+    ElMessage.warning('提交版本已更新，请核对最新评测结果后再保存（评分草稿已保留）')
+    void load()  // 只刷新数据，不自动重新提交评分
     return true
   }
   if (code === 40911) {
@@ -184,15 +200,15 @@ async function submitReview(resolutions?: ConflictChoice[]) {
   try {
     await saveReview(record.id, {
       expected_run_seq: record.run_seq,
-      manual_score: manualScore.value,
-      bonus_score: bonusScore.value,
+      manual_score: manualScore.value as number,
+      bonus_score: bonusScore.value as number,
       review_comment: reviewComment.value,
       member_adjustments: adjustments.value,
       conflict_resolutions: resolutions ? toConflictResolutions(resolutions) : undefined,
     })
     ElMessage.success('评分已保存并固化为正式版')
     conflictVisible.value = false
-    await load()
+    await load({ resetForm: true })
   } catch (error) {
     handleBusinessError(error, 'review')
   } finally {
@@ -233,12 +249,7 @@ function updateAdjustment(userId: number, patch: Partial<MemberAdjustment>) {
   adjustments.value = { ...adjustments.value, [String(userId)]: next }
 }
 
-watch(currentId, () => {
-  // 切换版本后地址同步，便于分享与刷新。
-  router.replace(`/admin/submissions/${currentId.value}/review`)
-})
-
-onMounted(load)
+onMounted(() => load({ resetForm: true }))
 </script>
 
 <template>
@@ -321,6 +332,9 @@ onMounted(load)
           <span class="score-k">客观分</span>
           <span class="score-v tabular">{{ scoreView?.objective ?? '—' }}</span>
           <span class="score-note">{{ scoreView?.objectiveNote }}</span>
+          <span class="score-note">
+            当前 run_seq {{ current?.run_seq }} · 有效版本 {{ current?.valid_run_seq ?? '无' }}
+          </span>
         </div>
         <div v-if="scoreView?.graded !== null" class="score-block">
           <span class="score-k">批阅固化客观分</span>
@@ -359,11 +373,14 @@ onMounted(load)
         <el-button
           type="primary"
           :loading="saving"
-          :disabled="!scoreView?.canReview"
+          :disabled="!canSave"
           @click="submitReview()"
         >
           保存评分
         </el-button>
+        <span v-if="manualScore === null || bonusScore === null" class="form-label">
+          请填写主观分与加分（0 分需显式填写）
+        </span>
       </div>
 
       <el-input
@@ -404,7 +421,13 @@ onMounted(load)
       </div>
     </div>
 
-    <JudgeResultModal v-model="resultVisible" :submission-id="currentId" />
+    <JudgeResultModal
+      v-model="resultVisible"
+      :submission-id="currentId"
+      :graded-results="current?.graded_results_snapshot ?? null"
+      :graded-run-seq="current?.graded_run_seq ?? null"
+      :graded-auto-score="current?.graded_auto_score ?? null"
+    />
     <ConflictResolutionDialog
       v-model="conflictVisible"
       :conflicts="conflicts"

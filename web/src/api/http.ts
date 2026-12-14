@@ -62,6 +62,77 @@ export async function del<T>(url: string): Promise<T> {
   return data.data
 }
 
+/** 业务错误（含 blob 响应还原出的错误）附带的业务码与明细。 */
+export interface BusinessError extends Error {
+  businessCode?: number
+  details?: unknown
+}
+
+/** 把 JSON Blob 还原为业务错误；非 JSON 返回 null。 */
+export async function blobBusinessError(blob: Blob): Promise<BusinessError | null> {
+  if (!blob.type.includes('application/json')) return null
+  const parsed = JSON.parse(await blob.text()) as {
+    code: number
+    message: string
+    details?: unknown
+  }
+  const error: BusinessError = new Error(parsed.message)
+  error.businessCode = parsed.code
+  error.details = parsed.details
+  return error
+}
+
+/** 触发浏览器下载并在稍后释放对象 URL。 */
+export function saveBlobAs(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+/** 从 Content-Disposition 解析中文文件名，失败时回退。 */
+export function dispositionFilename(headers: unknown, fallback: string): string {
+  const disposition = String((headers as Record<string, unknown>)?.['content-disposition'] || '')
+  const extended = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
+  if (!extended) return fallback
+  try {
+    return decodeURIComponent(extended[1])
+  } catch {
+    return fallback
+  }
+}
+
+/**
+ * 下载二进制响应：成功与失败分支都还原 JSON 业务错误，
+ * 保证 409/40911 等场景能拿到 code/message/details。
+ */
+export async function downloadBlob(
+  url: string,
+  params: Record<string, unknown>,
+  fallbackName: string,
+): Promise<void> {
+  let response
+  try {
+    response = await http.get(url, { params, responseType: 'blob', timeout: 0 })
+  } catch (error) {
+    const data = (error as { response?: { data?: unknown } })?.response?.data
+    if (data instanceof Blob) {
+      const business = await blobBusinessError(data)
+      if (business) throw business
+    }
+    throw error
+  }
+  const blob: Blob = response.data
+  const business = await blobBusinessError(blob)
+  if (business) throw business
+  saveBlobAs(blob, dispositionFilename(response.headers, fallbackName))
+}
+
 export function isForbiddenHandled(error: unknown): boolean {
   return Boolean((error as { __handled403?: boolean } | null)?.__handled403)
 }

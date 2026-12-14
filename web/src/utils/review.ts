@@ -94,6 +94,43 @@ export function reviewScoreView(record: ReviewSubmissionRecord, pureManual: bool
   }
 }
 
+/** 评分表单草稿。 */
+export interface ReviewFormDraft {
+  manualScore: number | null
+  bonusScore: number | null
+  reviewComment: string
+  adjustments: Record<string, { weight: number; offset: number }>
+}
+
+/** 由服务端提交记录初始化评分表单（未批阅时两项分值留空，需助教显式填写）。 */
+export function initialReviewForm(record: {
+  manual_score: number | null
+  bonus_score: number | null
+  review_comment: string
+  member_adjustments: Record<string, { weight: number; offset: number }>
+}): ReviewFormDraft {
+  // 逐项拷贝系数，避免草稿修改污染服务端记录对象。
+  const adjustments: Record<string, { weight: number; offset: number }> = {}
+  for (const [userId, adjustment] of Object.entries(record.member_adjustments ?? {})) {
+    adjustments[userId] = { weight: adjustment.weight, offset: adjustment.offset }
+  }
+  return {
+    manualScore: record.manual_score,
+    bonusScore: record.bonus_score,
+    reviewComment: record.review_comment ?? '',
+    adjustments,
+  }
+}
+
+/** 必填分值齐备且当前状态可批阅时才允许保存（显式 0 合法，空值禁止）。 */
+export function canSaveReview(
+  view: { canReview: boolean } | null,
+  manualScore: number | null,
+  bonusScore: number | null,
+): boolean {
+  return Boolean(view?.canReview) && manualScore !== null && bonusScore !== null
+}
+
 /** 小组总评：客观分 + 主观分 + 加分，按 score_cap 封顶。 */
 export function groupTotalScore(
   objective: number | null,
@@ -125,6 +162,16 @@ export function toConflictResolutions(choices: ConflictChoice[]): ConflictResolu
     student_id: choice.student_id,
     owner_group_id: choice.owner_group_id,
   }))
+}
+
+/** 把归属冲突汇总为可读文本，供导出失败时提示助教到批阅页裁定。 */
+export function conflictSummary(conflicts: OwnershipConflict[]): string {
+  return conflicts
+    .map(
+      (conflict) =>
+        `${conflict.real_name}（${conflict.student_id}）：第 ${conflict.previous_group_no} 组 · 提交 #${conflict.previous_submission_id}`,
+    )
+    .join('\n')
 }
 
 /** 从 axios 错误中提取业务码（兼容 blob 响应还原出的错误）。 */
