@@ -22,6 +22,7 @@ import {
   canSaveReview,
   conflictChoices,
   conflictSummary,
+  currentMemberAdjustments,
   initialReviewForm,
   groupTotalScore,
   ownershipConflicts,
@@ -444,6 +445,19 @@ check('不可批阅状态禁止保存', !canSaveReview({ canReview: false }, 10,
 check('无分数视图禁止保存', !canSaveReview(null, 10, 0))
 check('加载未就绪禁止保存', !canSaveReview({ canReview: true }, 10, 0, false))
 check('加载就绪且分值齐备允许保存', canSaveReview({ canReview: true }, 10, 0, true))
+
+console.log('成员系数只保留在组成员')
+{
+  const stored = { '7': { weight: 0.9, offset: 1 }, '8': { weight: 1.1, offset: -2 } }
+  const kept = currentMemberAdjustments(stored, [{ user_id: 7 }])
+  check('调离成员的系数被剔除', !('8' in kept))
+  check('在组成员系数原样保留', kept['7'].weight === 0.9 && kept['7'].offset === 1)
+  const all = currentMemberAdjustments(stored, [{ user_id: 7 }, { user_id: 8 }])
+  check('全部在组时全部保留', Object.keys(all).length === 2)
+  check('无可调成员时返回空对象', JSON.stringify(currentMemberAdjustments(stored, [])) === '{}')
+  kept['7'].weight = 0.5
+  check('过滤结果不污染源数据', stored['7'].weight === 0.9)
+}
 
 console.log('小组总评与封顶')
 check('无有效成绩时总评为空', groupTotalScore(null, 10, 5, 100) === null)

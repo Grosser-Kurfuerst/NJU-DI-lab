@@ -123,6 +123,23 @@ export function initialReviewForm(record: {
 }
 
 /**
+ * 仅保留当前小组成员的个人系数：成员调离后其历史系数不得带入新请求，
+ * 在组成员已有的系数原样保留（后端成员归属校验不变）。
+ */
+export function currentMemberAdjustments(
+  adjustments: Record<string, { weight: number; offset: number }>,
+  members: { user_id: number }[],
+): Record<string, { weight: number; offset: number }> {
+  const memberIDs = new Set(members.map((member) => String(member.user_id)))
+  const kept: Record<string, { weight: number; offset: number }> = {}
+  for (const [userId, adjustment] of Object.entries(adjustments)) {
+    if (!memberIDs.has(userId)) continue
+    kept[userId] = { weight: adjustment.weight, offset: adjustment.offset }
+  }
+  return kept
+}
+
+/**
  * 必填分值齐备、当前状态可批阅且数据已加载完成时才允许保存。
  * ready=false 表示当前提交的评测/进度未成功加载，禁止用旧草稿保存。
  */

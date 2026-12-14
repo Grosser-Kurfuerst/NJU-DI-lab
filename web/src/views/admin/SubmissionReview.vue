@@ -16,6 +16,7 @@ import {
   businessCode,
   canSaveReview,
   conflictChoices,
+  currentMemberAdjustments,
   initialReviewForm,
   groupTotalScore,
   ownershipConflicts,
@@ -208,7 +209,11 @@ async function submitReview(resolutions?: ConflictChoice[]) {
       manual_score: manualScore.value as number,
       bonus_score: bonusScore.value as number,
       review_comment: reviewComment.value,
-      member_adjustments: adjustments.value,
+      // 只提交当前小组成员的系数，成员调离后的历史系数不随请求带出。
+      member_adjustments: currentMemberAdjustments(
+        adjustments.value,
+        currentGroup.value?.members ?? [],
+      ),
       conflict_resolutions: resolutions ? toConflictResolutions(resolutions) : undefined,
     })
     ElMessage.success('评分已保存并固化为正式版')
