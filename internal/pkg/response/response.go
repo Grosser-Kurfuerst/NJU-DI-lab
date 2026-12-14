@@ -28,6 +28,8 @@ const (
 	CodeHostFull             = 40907
 	CodePortVersionConflict  = 40908
 	CodeJudgeBusy            = 40909
+	CodeReviewStale          = 40910
+	CodeOwnershipDuplicate   = 40911
 	CodeFileTooLarge         = 41301
 	CodeStaticReadOnly       = 40302
 	CodeDeadlineExceeded     = 40303

@@ -43,6 +43,7 @@ type testEnv struct {
 	judgeSvc      *service.JudgeService
 	queue         *service.JudgeQueue
 	submissionSvc *service.SubmissionService
+	reviewSvc     *service.ReviewService
 	cipher        *crypto.Cipher
 	envRuntime    *fakeEnvRuntime
 	envTransport  *fakeEnvTransport
@@ -77,6 +78,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	managed := envprovider.NewDockerManagedProvider(db, cipher, envRuntime, gateway, 70, 5*time.Second, nil)
 	envSvc := service.NewEnvService(db, cipher, managed)
 	submissionSvc := service.NewSubmissionService(db, store, cipher, envSvc)
+	reviewSvc := service.NewReviewService(db)
 	experimentSvc = service.NewExperimentService(db, store, submissionSvc, 1<<20, 2<<20)
 	certRoot := t.TempDir()
 	adminHostSvc := service.NewAdminHostService(db, cipher, envRuntime, gateway, certRoot, 5*time.Second)
@@ -97,7 +99,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	return &testEnv{
 		db: db,
 		router: api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc,
-			envSvc, adminHostSvc, testUnitSvc, judgeSvc, submissionSvc, store, prober),
+			envSvc, adminHostSvc, testUnitSvc, judgeSvc, submissionSvc, reviewSvc, store, prober),
 		tokens:        tokens,
 		authSvc:       authSvc,
 		adminSvc:      adminSvc,
@@ -110,6 +112,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 		judgeSvc:      judgeSvc,
 		queue:         queue,
 		submissionSvc: submissionSvc,
+		reviewSvc:     reviewSvc,
 		cipher:        cipher,
 		envRuntime:    envRuntime,
 		envTransport:  envTransport,

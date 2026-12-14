@@ -1,0 +1,255 @@
+package api_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+
+	"njudilab/internal/model"
+	"njudilab/internal/pkg/response"
+	"njudilab/internal/service"
+)
+
+// reviewFixture 是批阅接口的 HTTP 夹具：管理员、助教、本组学生与外组学生。
+type reviewFixture struct {
+	env          *testEnv
+	experiment   service.ExperimentDetailDTO
+	adminToken   string
+	taToken      string
+	studentToken string
+	otherToken   string
+	group        model.LabGroup
+	submissionID int64
+}
+
+// newReviewFixture 创建规则绑定实验并完成一次离线提交与评测。
+func newReviewFixture(t *testing.T) *reviewFixture {
+	t.Helper()
+	e := newTestEnv(t)
+	studentToken, group := seedStudentGroup(t, e, 1)
+	adminToken := e.login(t, seedAdminUser(t, e), "adminpass")
+	ta := seedUser(t, e.db, "ta001", "助教", model.RoleTA, "TaPass123!")
+	taToken := e.login(t, ta.StudentID, "TaPass123!")
+	other := seedUser(t, e.db, "20260009", "外组学生", model.RoleStudent, "pass1234")
+	otherToken := e.login(t, other.StudentID, "pass1234")
+	exp := e.seedBoundExperiment(t, adminToken, model.EvalModeBoth, 30)
+	if err := e.db.Exec("UPDATE lab_groups SET expected_watermarks = ?::jsonb WHERE id = ?",
+		`["wm-a"]`, group.ID).Error; err != nil {
+		t.Fatalf("设置小组水印失败: %v", err)
+	}
+	submissionID := e.submitOfflineForJudge(t, exp.ID, studentToken)
+	if rec, resp := e.do(t, http.MethodPost, "/api/judge/run", studentToken,
+		map[string]any{"submission_id": submissionID}); rec.Code != http.StatusOK {
+		t.Fatalf("触发评测失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	e.waitJudgeTerminal(t, submissionID, studentToken)
+	return &reviewFixture{
+		env: e, experiment: exp, adminToken: adminToken, taToken: taToken,
+		studentToken: studentToken, otherToken: otherToken, group: group, submissionID: submissionID,
+	}
+}
+
+// TestReviewEndpointsAuthorization 验证 TA/ADMIN 可访问批阅接口，学生一律 403。
+func TestReviewEndpointsAuthorization(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	progressPath := fmt.Sprintf("/api/admin/experiments/%d/submissions", f.experiment.ID)
+	reviewPath := fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID)
+	setFinalPath := fmt.Sprintf("/api/admin/submissions/%d/set-final", f.submissionID)
+
+	for _, token := range []string{f.adminToken, f.taToken} {
+		if rec, resp := e.do(t, http.MethodGet, progressPath, token, nil); rec.Code != http.StatusOK {
+			t.Fatalf("TA/ADMIN 读取进度应成功: %d/%d %s", rec.Code, resp.Code, resp.Message)
+		}
+	}
+	for _, token := range []string{f.studentToken, f.otherToken} {
+		if rec, _ := e.do(t, http.MethodGet, progressPath, token, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("学生读取进度应 403，实际 %d", rec.Code)
+		}
+		if rec, _ := e.do(t, http.MethodPost, setFinalPath, token, map[string]any{}); rec.Code != http.StatusForbidden {
+			t.Fatalf("学生切版应 403，实际 %d", rec.Code)
+		}
+		if rec, _ := e.do(t, http.MethodPost, reviewPath, token,
+			map[string]any{"expected_run_seq": 1, "manual_score": 10}); rec.Code != http.StatusForbidden {
+			t.Fatalf("学生批阅应 403，实际 %d", rec.Code)
+		}
+	}
+	if rec, _ := e.do(t, http.MethodGet, progressPath, "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录读取进度应 401，实际 %d", rec.Code)
+	}
+}
+
+// TestReviewAndSetFinalHTTPFlow 验证 HTTP 批阅、切版、40910 与空请求体兼容。
+func TestReviewAndSetFinalHTTPFlow(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	reviewPath := fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID)
+	setFinalPath := fmt.Sprintf("/api/admin/submissions/%d/set-final", f.submissionID)
+
+	// 空请求体切版（{} 与完全无 body 均兼容）。
+	for _, body := range []any{nil, map[string]any{}} {
+		if rec, resp := e.do(t, http.MethodPost, setFinalPath, f.taToken, body); rec.Code != http.StatusOK {
+			t.Fatalf("空请求体切版应成功: %d/%d %s", rec.Code, resp.Code, resp.Message)
+		}
+	}
+
+	// 旧 expected_run_seq → 409 + 40910。
+	rec, resp := e.do(t, http.MethodPost, reviewPath, f.taToken,
+		map[string]any{"expected_run_seq": 0, "manual_score": 10, "bonus_score": 0})
+	if rec.Code != http.StatusConflict || resp.Code != response.CodeReviewStale {
+		t.Fatalf("旧序号应 409/40910，实际 %d/%d", rec.Code, resp.Code)
+	}
+
+	// 正常批阅。
+	rec, resp = e.do(t, http.MethodPost, reviewPath, f.taToken, map[string]any{
+		"expected_run_seq": 1, "manual_score": 10, "bonus_score": 5, "review_comment": "完成度良好",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var dto service.ReviewSubmissionDTO
+	decodeData(t, resp, &dto)
+	if dto.GradedAutoScore == nil || *dto.GradedAutoScore == 0 || dto.ReviewedAt == nil {
+		t.Fatalf("批阅应固化客观分与时间: %+v", dto)
+	}
+	if len(dto.MemberSnapshot) != 1 || dto.MemberSnapshot[0].StudentID != "20260001" {
+		t.Fatalf("应固化成员快照: %+v", dto.MemberSnapshot)
+	}
+
+	// 学生端可见个人最终成绩与评语。
+	rec, resp = e.do(t, http.MethodGet,
+		fmt.Sprintf("/api/submissions/group?experiment_id=%d", f.experiment.ID), f.studentToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("学生读取提交历史失败: %d", rec.Code)
+	}
+	var items []service.SubmissionDTO
+	decodeData(t, resp, &items)
+	if len(items) != 1 || items[0].MyFinalScore == nil {
+		t.Fatalf("学生应看到个人最终成绩: %+v", items)
+	}
+	if items[0].ReviewComment != "完成度良好" || items[0].GradedAutoScore == nil {
+		t.Fatalf("学生应看到评语与固化客观分: %+v", items[0])
+	}
+	// 学生视图不得包含 ClickHouse 凭据密文。
+	if strings.Contains(string(resp.Data), "ch_auth_params_enc") ||
+		strings.Contains(string(resp.Data), "member_snapshot") {
+		t.Fatalf("学生提交历史泄露了内部字段: %s", resp.Data)
+	}
+}
+
+// TestReviewProgressHTTPShape 验证进度响应结构与筛选参数。
+func TestReviewProgressHTTPShape(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	path := fmt.Sprintf("/api/admin/experiments/%d/submissions", f.experiment.ID)
+	rec, resp := e.do(t, http.MethodGet, path+"?status=pending_review", f.taToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("读取进度失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var progress service.ExperimentProgressDTO
+	decodeData(t, resp, &progress)
+	if len(progress.Groups) != 1 || progress.Groups[0].FinalSubmission == nil {
+		t.Fatalf("应返回待批阅小组与正式版摘要: %+v", progress)
+	}
+	group := progress.Groups[0]
+	if group.LatestSubmittedAt == nil || group.SubmissionCount != 1 ||
+		group.ReviewStatus != service.ReviewStatusPendingReview {
+		t.Fatalf("进度字段不正确: %+v", group)
+	}
+	if group.FinalSubmission.ValidRunSeq == nil || group.FinalSubmission.LastError != "" {
+		t.Fatalf("正式版摘要应含有效版本与 last_error 字段: %+v", group.FinalSubmission)
+	}
+	if len(group.Members) != 1 || group.Members[0].Weight != 1 {
+		t.Fatalf("应返回组员与默认权重: %+v", group.Members)
+	}
+	if rec, _ := e.do(t, http.MethodGet, path+"?status=bogus", f.taToken, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法筛选应 400，实际 %d", rec.Code)
+	}
+}
+
+// TestSetFinalConflictHTTPDetails 验证切回已批阅历史版返回 40911 与 details.conflicts。
+func TestSetFinalConflictHTTPDetails(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	// A 组批阅当前提交。
+	reviewPath := fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID)
+	if rec, resp := e.do(t, http.MethodPost, reviewPath, f.adminToken,
+		map[string]any{"expected_run_seq": 1, "manual_score": 10}); rec.Code != http.StatusOK {
+		t.Fatalf("A 组批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	// A 组再交一版并切为正式版（未批阅）。
+	secondID := e.submitOfflineForJudge(t, f.experiment.ID, f.studentToken)
+	if rec, resp := e.do(t, http.MethodPost,
+		fmt.Sprintf("/api/admin/submissions/%d/set-final", secondID), f.adminToken, nil); rec.Code != http.StatusOK {
+		t.Fatalf("切到未批阅版失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	// 学生调入 B 组，B 组提交、评测并批阅。
+	var student model.User
+	if err := e.db.Where("student_id = ?", "20260001").First(&student).Error; err != nil {
+		t.Fatal(err)
+	}
+	groupB := model.LabGroup{GroupNo: 2, Name: "第二组", ExpectedWatermarks: []string{"wm-a"}}
+	if err := e.db.Create(&groupB).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Model(&model.LabGroupMember{}).Where("user_id = ?", student.ID).
+		Update("group_id", groupB.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	subB := e.submitOfflineForJudge(t, f.experiment.ID, f.studentToken)
+	if rec, resp := e.do(t, http.MethodPost, "/api/judge/run", f.adminToken,
+		map[string]any{"submission_id": subB}); rec.Code != http.StatusOK {
+		t.Fatalf("B 组触发评测失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	e.waitJudgeTerminal(t, subB, f.adminToken)
+	var storedB model.Submission
+	if err := e.db.First(&storedB, subB).Error; err != nil {
+		t.Fatal(err)
+	}
+	if rec, resp := e.do(t, http.MethodPost, fmt.Sprintf("/api/admin/submissions/%d/review", subB),
+		f.adminToken, map[string]any{"expected_run_seq": storedB.RunSeq, "manual_score": 20}); rec.Code != http.StatusOK {
+		t.Fatalf("B 组批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+
+	// A 组切回已批阅 v1 → 409 + 40911 + details.conflicts。
+	rec, resp := e.do(t, http.MethodPost,
+		fmt.Sprintf("/api/admin/submissions/%d/set-final", f.submissionID), f.adminToken, nil)
+	if rec.Code != http.StatusConflict || resp.Code != response.CodeOwnershipDuplicate {
+		t.Fatalf("切回已批阅版应 409/40911，实际 %d/%d", rec.Code, resp.Code)
+	}
+	var details struct {
+		Conflicts []service.OwnershipConflict `json:"conflicts"`
+	}
+	if err := json.Unmarshal(resp.Details, &details); err != nil {
+		t.Fatalf("解析冲突明细失败: %v (%s)", err, resp.Details)
+	}
+	if len(details.Conflicts) != 1 || details.Conflicts[0].StudentID != "20260001" ||
+		details.Conflicts[0].PreviousGroupID != groupB.ID || details.Conflicts[0].PreviousGroupNo != 2 {
+		t.Fatalf("冲突明细不正确: %+v", details.Conflicts)
+	}
+
+	// 附裁定后重试成功（移交 A 组）。
+	rec, resp = e.do(t, http.MethodPost,
+		fmt.Sprintf("/api/admin/submissions/%d/set-final", f.submissionID), f.adminToken,
+		map[string]any{"conflict_resolutions": []map[string]any{
+			{"student_id": "20260001", "owner_group_id": f.group.ID},
+		}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("裁定后切版应成功: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var storedA model.Submission
+	if err := e.db.First(&storedA, f.submissionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !storedA.IsFinal || len(storedA.MemberSnapshot) != 1 {
+		t.Fatalf("A 组应成为正式版且保留该学号: %+v", storedA)
+	}
+	if err := e.db.First(&storedB, subB).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(storedB.MemberSnapshot) != 0 {
+		t.Fatalf("B 组快照应移除该学号: %+v", storedB.MemberSnapshot)
+	}
+}

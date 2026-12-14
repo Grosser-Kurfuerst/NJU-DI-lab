@@ -21,7 +21,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	groupSvc *service.GroupService, experimentSvc *service.ExperimentService,
 	envSvc *service.EnvService, adminHostSvc *service.AdminHostService,
 	testUnitSvc *service.TestUnitService, judgeSvc *service.JudgeService,
-	submissionSvc *service.SubmissionService,
+	submissionSvc *service.SubmissionService, reviewSvc *service.ReviewService,
 	store *filestore.Store, prober *probe.Prober) *gin.Engine {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
@@ -45,6 +45,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	envH := &EnvHandler{svc: envSvc}
 	adminHostH := &AdminHostHandler{svc: adminHostSvc}
 	testUnitH := &AdminTestUnitHandler{svc: testUnitSvc}
+	reviewH := &AdminReviewHandler{svc: reviewSvc}
 	judgeH := &JudgeHandler{svc: judgeSvc, subs: submissionSvc, store: store}
 	adminExpH := &AdminExperimentHandler{
 		svc:                experimentSvc,
@@ -123,6 +124,13 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	adminExperiments.POST("/:id/attachment", adminExpH.uploadAttachment)
 	adminExperiments.DELETE("/:id/attachment", adminExpH.deleteAttachment)
 	adminExperiments.PUT("/:id/test-unit", testUnitH.bindExperiment)
+
+	// 批阅与成绩：TA 与 ADMIN 均可访问（不复用仅 ADMIN 的 adminExperiments 组）。
+	staffReview := authed.Group("/admin")
+	staffReview.Use(middleware.RequireRoles(model.RoleTA, model.RoleAdmin))
+	staffReview.GET("/experiments/:id/submissions", reviewH.progress)
+	staffReview.POST("/submissions/:id/set-final", reviewH.setFinal)
+	staffReview.POST("/submissions/:id/review", reviewH.review)
 
 	adminTestUnits := authed.Group("/admin/test-units")
 	adminTestUnits.Use(middleware.RequireRoles(model.RoleAdmin))
