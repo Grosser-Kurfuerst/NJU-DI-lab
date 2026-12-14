@@ -271,33 +271,80 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
 
 ## 九、本机 Docker Socket 托管（可选）
 
-默认部署面向**远程 Docker 宿主机**：宿主机在 `lab_hosts.ip` 登记可达 IP，平台直接用它构造 ClickHouse 端点。
-当托管宿主机改用**本机 Docker Socket** 管理（`lab_hosts.ip = unix:///var/run/docker.sock`）时，
-该值不是合法的 HTTP 主机名，必须额外告知后端「从容器内访问本机 ClickHouse 的地址」：
+默认部署面向**远程 Docker 宿主机**：宿主机在 `lab_hosts.ip` 登记可达 IP，平台直接用它构造 ClickHouse 端点，
+**默认部署不挂载 Docker Socket**，也不需要任何 override 文件。
 
-1. 新增 `deploy/docker-compose.local.yml`（专用 override，不修改主 Compose）：
+当托管宿主机改用**本机 Docker Socket** 管理（`lab_hosts.ip = unix:///var/run/docker.sock`）时：
 
-   ```yaml
-   services:
-     backend:
-       extra_hosts:
-         - "host.docker.internal:host-gateway"
-       environment:
-         LOCAL_DOCKER_HOST_ADDR: host.docker.internal
-   ```
+- 需要把宿主机 Docker Socket 挂进 backend，平台才能管理学生容器；
+- `unix://` 不是合法的 HTTP 主机名，还要通过 `LOCAL_DOCKER_HOST_ADDR` 告知后端容器内可达的 ClickHouse 地址。
 
-   > override 中的 `LOCAL_DOCKER_HOST_ADDR` 与 `deploy/.env` 需保持同一取值（override 优先级更高，
-   > 只改 `.env` 不会生效）；该文件是机器专属配置，已加入 `.gitignore`，不要提交。
+### 9.1 统一使用 `docker-compose.override.yml`
 
-2. 在 `deploy/.env` 中同步设置 `LOCAL_DOCKER_HOST_ADDR=host.docker.internal`，启动时叠加该文件：
+`docker compose` 在部署目录下会**自动加载** `docker-compose.yml` 同目录的 `docker-compose.override.yml`。
+本机托管配置请写在 `deploy/docker-compose.override.yml`（机器专属，**不要提交到仓库**）：
 
-   ```bash
-   docker compose -p deploy -f docker-compose.yml -f docker-compose.local.yml up -d
-   ```
+```yaml
+services:
+  backend:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # 保留本机 Docker 管理挂载
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+```
 
-行为说明：
+- `LOCAL_DOCKER_HOST_ADDR` 统一只在 `deploy/.env` 中配置（主 Compose 已注入），**override 里不要再写 `environment`**，避免两处取值不一致。
+- 不要在 `docker compose` 命令里显式写 `-f docker-compose.yml`（或 `-f docker-compose.yml -f docker-compose.local.yml`）：
+  一旦显式指定 `-f`，Compose 就**不再自动加载** `docker-compose.override.yml`，会丢掉 Socket 挂载，平台将无法管理学生容器。
+- 若此前沿用旧说明创建过 `docker-compose.local.yml`，请删除并统一到 `docker-compose.override.yml`。
+
+### 9.2 `.env` 配置
+
+```dotenv
+# deploy/.env
+LOCAL_DOCKER_HOST_ADDR=host.docker.internal
+```
+
+（其余强密码、密钥与 `DB_DSN` 仍按本文第二节要求配置。）
+
+### 9.3 首次部署（本机 Socket 模式）
+
+```bash
+cd /opt/njudilab/deploy
+cp .env.example .env && chmod 600 .env        # 按第二节填强密码/密钥，并加 LOCAL_DOCKER_HOST_ADDR
+# 写入 docker-compose.override.yml（权限 600），内容见 9.1；仅本机 Socket 部署才创建
+docker compose -p deploy config >/dev/null    # 语法与变量检查（不打印内容，避免暴露密钥）
+docker compose -p deploy build backend
+docker compose -p deploy build nginx
+docker compose -p deploy up -d
+```
+
+### 9.4 已有部署升级（如测试机已有 override）
+
+```bash
+cd /opt/njudilab/deploy
+# 1) 保留原有 docker-compose.override.yml 里的 docker.sock 挂载，仅补 extra_hosts（若尚未有）
+# 2) .env 追加一行：LOCAL_DOCKER_HOST_ADDR=host.docker.internal
+# 3) 升级代码与镜像（升级命令同第三节，均不带 -f）
+git pull
+docker compose -p deploy build backend
+docker compose -p deploy up -d
+```
+
+### 9.5 配置检查（不输出密钥）
+
+```bash
+cd /opt/njudilab/deploy
+docker compose -p deploy config | grep -E 'docker\.sock|host\.docker\.internal|LOCAL_DOCKER_HOST_ADDR'
+```
+
+预期三项各命中至少一次：Socket 挂载（来自 override）、`host.docker.internal:host-gateway`（来自 override）、
+`LOCAL_DOCKER_HOST_ADDR`（来自 `.env` 注入）。默认远程部署不应出现前两项。
+
+### 9.6 行为说明
 
 - 仅当托管宿主机 `ip` 以 `unix://` 开头时才使用 `LOCAL_DOCKER_HOST_ADDR`；远程宿主机仍用 `host.IP`，静态环境仍用静态端点。
 - HTTP/TCP 端口仍是 `base+1`、`base+2`，与远程模式一致。
 - 未配置该变量时**不影响服务启动**，只在解析这类宿主机端点（预检 / 在线提交校验 / 评测）时返回明确错误并提示联系管理员。
 - 该地址由服务端配置决定，学生无法指定目标地址；Docker 管理连接方式不变。
+- 灾备脚本已不带 `-f`，备份与恢复均自动加载同一份 `docker-compose.override.yml`，恢复后仍保持本机 Socket 托管配置。

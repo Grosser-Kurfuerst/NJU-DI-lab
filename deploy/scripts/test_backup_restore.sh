@@ -30,6 +30,17 @@ set -uo pipefail
 echo "$*" >>"${FAKE_LOG}"
 STATE="${FAKE_STATE}"
 args="$*"
+# 部署相关 compose 必须在不带 -f 的部署目录内执行，否则 docker-compose.override.yml 不会被加载。
+if [[ "$args" == "compose "* && "$args" != "compose version" ]]; then
+  if [[ ! -f docker-compose.yml ]]; then
+    echo "stub: compose 未在部署目录执行，无法自动加载 override" >>"${FAKE_LOG}"
+    exit 1
+  fi
+  if [[ "$args" == *"docker-compose.yml"* ]]; then
+    echo "stub: 显式 -f 会跳过 override" >>"${FAKE_LOG}"
+    exit 1
+  fi
+fi
 case "$args" in
   "compose version") exit 0 ;;
   "volume ls"*"volume=files")
@@ -45,7 +56,7 @@ case "$args" in
   "run"*"find /data -type f"*) echo "${FAKE_FILE_COUNT:-1}" ;;
   "run"*"find /data -mindepth 1"*) echo "${FAKE_VOLUME_ENTRIES:-0}" ;;
   "run"*"tar -xzf -"*) cat >/dev/null; echo "restored-files" >>"$STATE/restored" ;;
-  "compose -p deploy -f docker-compose.yml ps --status running -q backend")
+  "compose -p deploy ps --status running -q backend")
     count=$(cat "$STATE/ps_count" 2>/dev/null || echo 0); count=$((count + 1))
     echo "$count" >"$STATE/ps_count"
     case "${FAKE_PS_FAIL_MODE:-none}" in
@@ -53,14 +64,14 @@ case "$args" in
       after_stop) [[ ${count} -gt 1 ]] && exit 1 ;;
     esac
     [[ -f "$STATE/backend_running" ]] && echo "cid" ;;
-  "compose -p deploy -f docker-compose.yml stop backend")
+  "compose -p deploy stop backend")
     echo "stopped" >>"$STATE/actions"
     [[ "${FAKE_PS_STUCK:-0}" == "1" ]] || rm -f "$STATE/backend_running" ;;
-  "compose -p deploy -f docker-compose.yml start backend")
+  "compose -p deploy start backend")
     [[ "${FAKE_START_FAIL:-0}" == "1" ]] && exit 1
     touch "$STATE/backend_running"; echo "started" >>"$STATE/actions" ;;
-  "compose -p deploy -f docker-compose.yml up -d postgres") echo "up-postgres" >>"$STATE/actions" ;;
-  "compose -p deploy -f docker-compose.yml up -d backend"|"compose -p deploy -f docker-compose.yml up -d nginx")
+  "compose -p deploy up -d postgres") echo "up-postgres" >>"$STATE/actions" ;;
+  "compose -p deploy up -d backend"|"compose -p deploy up -d nginx")
     echo "up-app" >>"$STATE/actions" ;;
   *"pg_isready"*) exit 0 ;;
   *"pg_dump"*)
@@ -106,6 +117,11 @@ stop_line=$(grep -n "stop backend" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 dump_line=$(grep -n "pg_dump" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 [[ -n "${stop_line}" && -n "${dump_line}" && "${stop_line}" -lt "${dump_line}" ]] &&
   ok "停写先于 pg_dump" || bad "停写顺序错误"
+if grep -q "compose -p deploy" "${FAKE_LOG}" && ! grep -q -- "-f " "${FAKE_LOG}"; then
+  ok "compose 调用不带 -f（自动加载 docker-compose.override.yml）"
+else
+  bad "compose 调用显式 -f 或未在部署目录执行，会跳过 override"
+fi
 out=$("${TARGET_SCRIPT}" backup --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1)
 resume_line=$(grep -n "恢复 backend 运行" <<<"${out}" | head -1 | cut -d: -f1)
 verify_line=$(grep -n "校验文件卷归档可读性" <<<"${out}" | head -1 | cut -d: -f1)
@@ -238,6 +254,7 @@ db_line=$(grep -n "pg_restore -U" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 app_line=$(grep -n "up -d backend" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 [[ -n "${pg_line}" && -n "${db_line}" && -n "${app_line}" && "${pg_line}" -lt "${db_line}" && "${db_line}" -lt "${app_line}" ]] &&
   ok "顺序为 启动PG → 恢复 → 启动应用" || bad "恢复顺序错误"
+grep -q -- "-f " "${FAKE_LOG}" && bad "恢复流程显式 -f 会跳过 override" || ok "恢复流程同样自动加载 override"
 grep -q 'pg_restore -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\"' "${FAKE_LOG}" &&
   ok "恢复同样在容器内使用 POSTGRES_USER/POSTGRES_DB" || bad "恢复未复用容器环境"
 

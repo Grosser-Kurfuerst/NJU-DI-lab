@@ -14,7 +14,9 @@ DEPLOY_DIR="${DEPLOY_DIR:-/opt/njudilab/deploy}"
 BACKUP_ROOT="${BACKUP_ROOT:-/opt/njudilab/backups}"
 FROM_DIR=""
 
-COMPOSE=(docker compose -p "${PROJECT}" -f docker-compose.yml)
+# 不显式指定 -f：让 Compose 在部署目录自动加载 docker-compose.yml 与机器专属的
+# docker-compose.override.yml（如本机 Docker Socket 挂载），与 normal 部署使用同一组配置。
+COMPOSE=(docker compose -p "${PROJECT}")
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 die() { printf '错误: %s\n' "$*" >&2; exit 1; }
