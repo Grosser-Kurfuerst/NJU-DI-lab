@@ -154,6 +154,7 @@
 1. 停止 backend 并确认退出（PostgreSQL 保持运行），进入停写窗口；
 2. 同一窗口内 `pg_dump -Fc` 导出数据库 + 归档 `deploy_files` 卷为 `files.tar.gz`；
 3. 用 `pg_restore -l` 校验 dump 可读，再写 `SHA256SUMS`（两份文件同时成功才算成功）；
+   退出停写窗口后还会对 `files.tar.gz` 做一次整包可读性校验（`tar -tzf`），失败则判为备份失败并清理本次目录；
 4. 无论成功或失败，恢复 backend 原运行状态（原本未运行则保持停止）。
 5. 退出码语义：备份数据不完整 → 清理本次目录并返回非零；备份数据完整但 backend 恢复失败 →
    **保留有效备份**并返回非零，按提示手动执行 `docker compose -p deploy start backend`。
@@ -189,7 +190,7 @@ docker compose -p deploy up -d postgres            # 可选：提前拉起空库
 ```bash
 bash -n deploy/scripts/backup_restore.sh
 deploy/scripts/test_backup_restore.sh   # 假 docker 桩：停写顺序、失败清理、损坏备份、
-                                        # 库/卷非空拒绝、缺卷补建、无标签卷、文件数不一致等 52 项断言
+                                        # 库/卷非空拒绝、缺卷补建、无标签卷、归档不可读、文件数不一致等 57 项断言
 ```
 
 ### 5.4 恢复后验证
