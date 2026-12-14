@@ -123,7 +123,13 @@ export async function downloadBlob(
     const data = (error as { response?: { data?: unknown } })?.response?.data
     if (data instanceof Blob) {
       const business = await blobBusinessError(data)
-      if (business) throw business
+      if (business) {
+        // 透传 403 已处理标记，避免全局提示之外再弹一条重复错误。
+        if ((error as { __handled403?: boolean }).__handled403) {
+          ;(business as BusinessError & { __handled403?: boolean }).__handled403 = true
+        }
+        throw business
+      }
     }
     throw error
   }

@@ -382,7 +382,7 @@ CREATE INDEX idx_submissions_pending_queue
      1. 命中正式已批阅快照 → 状态 `已批阅`，统一读 `graded_auto_score` 与快照中的 `weight`/`offset`：`raw_total = graded_auto_score + manual_score + bonus_score`，当 `score_cap != NULL` 时 `group_total = min(raw_total, score_cap)`（否则 `group_total = raw_total`），个人最终分 `max(0, round(group_total * weight + offset, 2))`；
      2. 否则按用户注册/组/正式提交状态精确区分：`未注册` / `未入组` / `未提交` / `未批阅`（纯人工实验已提交且 `reviewed_at IS NULL`，或非纯人工实验已有 `valid_run_seq IS NOT NULL` 且 `reviewed_at IS NULL`，输出实时 `auto_score`、最终成绩列留空）/ `未测试`（非纯人工且 `valid_run_seq IS NULL`，状态为 `NOT_TESTED`/`QUEUED`/`TESTING`）/ `系统异常`（`valid_run_seq IS NULL` 且 `SYSTEM_ERROR`）；
    - **三方一致性与导出格式细节**：
-     - `GET /api/submissions/group` 计算当前登录学生本实验的个人最终成绩时，复用同一归属查找与折算函数（优先匹配该实验所有 `is_final = true AND reviewed_at IS NOT NULL` 提交的 `member_snapshot` 中归属该学号的记录），确保即使发生“批后调组 + 裁定保留原组”，CSV、XLSX 与学生端页面对同一学号的归属和最终成绩仍 100% 一致；
+     - `GET /api/submissions/group` 与 `GET /api/submissions/my-grades` 计算当前登录学生本实验的个人最终成绩时，复用同一归属查找与折算函数（`reviewedGradesTx` → `finalScoreForStudent`）；后者独立于本组提交历史，保证批后调组、新组无提交/未批阅、已被移出小组时仍可见既有成绩（优先匹配该实验所有 `is_final = true AND reviewed_at IS NOT NULL` 提交的 `member_snapshot` 中归属该学号的记录），确保即使发生“批后调组 + 裁定保留原组”，CSV、XLSX 与学生端页面对同一学号的归属和最终成绩仍 100% 一致；
      - `format=csv` 响应头设为 `text/csv; charset=utf-8` 并在文件头写入 UTF-8 BOM（`\xEF\xBB\xBF`）防止 Windows Excel 中文乱码；`csv`/`xlsx` 均复用 `filestore.ContentDisposition`。
 
 ---
@@ -394,6 +394,7 @@ CREATE INDEX idx_submissions_pending_queue
 | `POST /api/judge/ping-clickhouse` | `STUDENT` | `{ database, username, password, experiment_id? }` | 整次 3s 预算 + 3s 限流（`42901`），无 `experiment_id` 返 `{ ok, stage:"AUTH", version }`，有则含 `TABLES` 匹配结果 |
 | `POST /api/experiments/:id/submit` | `STUDENT` | `multipart/form-data`（`used_eval_mode`, `report`, `code`, `watermark`, 凭据或离线 `csv_*`） | 事务内复核归属/归档/模式/截止（`40303`）；不可覆盖落盘 + 锁组 + `RecomputeFinalSubmissionTx`；`201` |
 | `GET /api/submissions/group` | `STUDENT` | Query: `experiment_id?` | 返回本组提交历史（含 `is_final`、实时分、固化 `graded_auto_score`、**当前登录学生的折算最终成绩**与评语；不含密文） |
+| `GET /api/submissions/my-grades` | `STUDENT` | Query: `experiment_id?` | 实验维度个人最终成绩与归属（小组号/名、提交 ID、固化分构成、评语），按已批阅 `member_snapshot` 归属，独立于本组提交历史；不含他人提交与文件 |
 | `POST /api/judge/run` | 已登录 | `{ submission_id }` | 同事务校验学生归属（非本组 `40301`）与截止（`40303`）、槽位完备（`40005`）、固化快照入队；重复 `40909` |
 | `GET /api/judge/result/:submissionId` | 已登录 | 无 | 本组成员或 `TA`/`ADMIN`；返回 `experiment_id`、`group_id`、状态、`run_seq`、`valid_run_seq`、`last_error`、实时分/固化分与逐项诊断明细（不含水印原文） |
 | `GET /api/submissions/:id/report` | 已登录 | 无（支持 `Range`） | 共享受控端点：本组成员或 `TA`/`ADMIN`（非本组学生 `40301`）；二进制 `200`/`206` PDF 流 |

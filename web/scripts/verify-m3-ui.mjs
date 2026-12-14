@@ -16,7 +16,7 @@ import {
   sameCredentials,
 } from '../src/utils/clickHousePing.ts'
 import { createPoller } from '../src/composables/usePolling.ts'
-import { blobBusinessError } from '../src/api/http.ts'
+import { blobBusinessError, isForbiddenHandled } from '../src/api/http.ts'
 import {
   businessCode,
   canSaveReview,
@@ -404,6 +404,7 @@ console.log('导出 JSON Blob 业务错误还原')
   check('保留 details.conflicts', restored?.details?.conflicts?.length === 2)
   check('还原后可提取冲突明细', ownershipConflicts(restored).length === 2)
   check('CSV Blob 不被误判为业务错误', (await blobBusinessError(new Blob(['a,b'], { type: 'text/csv' }))) === null)
+  check('403 已处理标记可透传', isForbiddenHandled(Object.assign(new Error('x'), { __handled403: true })))
 }
 
 console.log('导出冲突提示文本')
