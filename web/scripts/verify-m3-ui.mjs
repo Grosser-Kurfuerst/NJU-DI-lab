@@ -17,6 +17,15 @@ import {
 } from '../src/utils/clickHousePing.ts'
 import { createPoller } from '../src/composables/usePolling.ts'
 import {
+  businessCode,
+  conflictChoices,
+  groupTotalScore,
+  ownershipConflicts,
+  reviewScoreView,
+  reviewStatusView,
+  toConflictResolutions,
+} from '../src/utils/review.ts'
+import {
   isJudgeTerminal,
   isPendingStatus,
   isPureManualExperiment,
@@ -326,6 +335,87 @@ async function flush() {
   stalePoller.start()
   check('dispose 后不可恢复', clock.pending() === 0 && !stalePoller.isActive())
 }
+
+console.log('批阅进度状态与分数口径')
+check('已批阅为成功态', reviewStatusView('REVIEWED').label === '已批阅')
+check('待批阅为警告态', reviewStatusView('PENDING_REVIEW').type === 'warning')
+check('未提交为信息态', reviewStatusView('NOT_SUBMITTED').label === '未提交')
+
+function reviewRecord(patch) {
+  return {
+    id: 1,
+    test_status: 'PASSED',
+    run_seq: 2,
+    valid_run_seq: 2,
+    auto_score: 30,
+    graded_auto_score: null,
+    graded_run_seq: null,
+    reviewed_at: null,
+    ...patch,
+  }
+}
+const review_normal = reviewScoreView(reviewRecord({}), false)
+check('正常有效评测可批阅', review_normal.canReview && review_normal.objective === 30)
+check('有效零分标注来源', reviewScoreView(reviewRecord({ auto_score: 0 }), false).objectiveNote === '有效评测 0 分')
+const review_retesting = reviewScoreView(reviewRecord({ test_status: 'TESTING', valid_run_seq: 1, auto_score: 28 }), false)
+check(
+  '重测中不可批阅且展示历史有效分',
+  !review_retesting.canReview && review_retesting.objective === 28 && review_retesting.objectiveNote.includes('历史有效成绩'),
+)
+const review_sysError = reviewScoreView(reviewRecord({ test_status: 'SYSTEM_ERROR', valid_run_seq: 1, auto_score: 28 }), false)
+check(
+  '系统异常保留有效分可批阅',
+  review_sysError.canReview && review_sysError.objective === 28 && review_sysError.objectiveNote.includes('系统异常'),
+)
+const sysNoValid = reviewScoreView(reviewRecord({ test_status: 'SYSTEM_ERROR', valid_run_seq: null, auto_score: 0 }), false)
+check(
+  '无有效成绩的系统异常不可批阅且不显示 0',
+  !sysNoValid.canReview && sysNoValid.objective === null,
+)
+const review_notTested = reviewScoreView(reviewRecord({ test_status: 'NOT_TESTED', valid_run_seq: null, auto_score: 0 }), false)
+check('未测试不可批阅', !review_notTested.canReview && review_notTested.objective === null)
+const review_pureManual = reviewScoreView(reviewRecord({ test_status: 'NOT_TESTED', valid_run_seq: null, auto_score: 0 }), true)
+check('纯人工实验可直接批阅且客观分 0', review_pureManual.canReview && review_pureManual.objective === 0)
+const review_reviewedRecord = reviewScoreView(reviewRecord({ reviewed_at: '2026-01-01T00:00:00Z', graded_auto_score: 24 }), false)
+check('固化分与实时分分开返回', review_reviewedRecord.graded === 24 && review_reviewedRecord.objective === 30)
+
+console.log('小组总评与封顶')
+check('无有效成绩时总评为空', groupTotalScore(null, 10, 5, 100) === null)
+check('未封顶按原值求和', groupTotalScore(30, 10, 5, null) === 45)
+check('封顶后取上限', groupTotalScore(30, 10, 5, 40) === 40)
+
+console.log('40911 冲突裁定')
+const conflictError = {
+  response: {
+    data: {
+      code: 40911,
+      details: {
+        conflicts: [
+          {
+            student_id: '20260001',
+            real_name: '张三',
+            previous_group_no: 2,
+            previous_group_id: 20,
+            previous_submission_id: 99,
+          },
+        ],
+      },
+    },
+  },
+}
+check('从 axios 错误提取业务码', businessCode(conflictError) === 40911)
+check('从 blob 还原错误提取业务码', businessCode({ businessCode: 40910 }) === 40910)
+const review_extracted = ownershipConflicts(conflictError)
+check('提取冲突明细', review_extracted.length === 1 && review_extracted[0].previous_group_id === 20)
+const review_choices = conflictChoices(review_extracted)
+check('默认保留原组', review_choices[0].owner_group_id === 20)
+review_choices[0].owner_group_id = 10
+check(
+  '裁定转换为接口载荷',
+  JSON.stringify(toConflictResolutions(review_choices)) ===
+    JSON.stringify([{ student_id: '20260001', owner_group_id: 10 }]),
+)
+check('非冲突错误无明细', ownershipConflicts(new Error('x')).length === 0)
 
 if (failures > 0) {
   console.error(`\n${failures} 项校验失败`)

@@ -142,6 +142,17 @@ onMounted(load)
             <el-icon class="exp-arrow"><ArrowRight /></el-icon>
           </div>
 
+          <div v-if="auth.isStaff" class="exp-staff-actions">
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              @click.stop="router.push(`/admin/experiments/${item.id}/submissions`)"
+            >
+              批阅与成绩
+            </el-button>
+          </div>
+
           <h3 class="exp-title">{{ item.title }}</h3>
           <p class="exp-desc">{{ item.description || '点击查看实验说明、文档与数据源参数。' }}</p>
 
@@ -310,6 +321,10 @@ onMounted(load)
 .exp-arrow {
   color: var(--ink-faint);
   transition: transform 0.16s ease, color 0.16s ease;
+}
+
+.exp-staff-actions {
+  margin: 6px 0 2px;
 }
 
 .exp-title {

@@ -44,6 +44,16 @@ const routes: RouteRecordRaw[] = [
         meta: { roles: ['ADMIN'] },
       },
       {
+        path: 'admin/experiments/:id/submissions',
+        component: () => import('@/views/admin/SubmissionProgress.vue'),
+        meta: { roles: ['TA', 'ADMIN'] },
+      },
+      {
+        path: 'admin/submissions/:id/review',
+        component: () => import('@/views/admin/SubmissionReview.vue'),
+        meta: { roles: ['TA', 'ADMIN'], fullWidth: true },
+      },
+      {
         path: 'admin/test-units',
         component: () => import('@/views/admin/TestUnitManage.vue'),
         meta: { roles: ['ADMIN'] },

@@ -158,7 +158,7 @@ async function handleLogout() {
     </header>
 
     <main class="main">
-      <div class="main-inner">
+      <div class="main-inner" :class="{ 'full-width': route.meta.fullWidth }">
         <router-view :key="route.fullPath" />
       </div>
     </main>
@@ -390,6 +390,11 @@ async function handleLogout() {
   max-width: 1240px;
   margin: 0 auto;
   padding: 26px 24px 48px;
+}
+
+/* 全宽批阅页放开宽度上限，保障 PDF 阅读体验。 */
+.main-inner.full-width {
+  max-width: none;
 }
 
 @media (max-width: 768px) {

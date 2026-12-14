@@ -124,6 +124,14 @@ onBeforeUnmount(() => {
           >
             查看本组提交
           </el-button>
+          <el-button
+            v-if="auth.isStaff"
+            type="primary"
+            plain
+            @click="router.push(`/admin/experiments/${detail.id}/submissions`)"
+          >
+            批阅与成绩
+          </el-button>
         </div>
 
         <div class="score-bar tabular">

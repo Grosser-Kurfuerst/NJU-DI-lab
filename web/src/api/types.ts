@@ -365,6 +365,82 @@ export interface JudgeResult {
   judged_at: string | null
 }
 
+export interface MemberSnapshot {
+  user_id: number
+  student_id: string
+  real_name: string
+  weight: number
+  offset: number
+}
+
+export interface MemberAdjustment {
+  weight: number
+  offset: number
+}
+
+export interface ReviewSubmissionRecord extends SubmissionRecord {
+  member_snapshot: MemberSnapshot[]
+  member_adjustments: Record<string, MemberAdjustment>
+  graded_results_snapshot: JudgeCheckItem[]
+}
+
+export interface ProgressMember {
+  user_id: number
+  student_id: string
+  real_name: string
+  weight: number
+  offset: number
+}
+
+export type ReviewStatus = 'NOT_SUBMITTED' | 'PENDING_REVIEW' | 'REVIEWED'
+
+export interface GroupProgress {
+  group_id: number
+  group_no: number
+  name: string
+  locked: boolean
+  latest_submitted_at: string | null
+  final_submission: ReviewSubmissionRecord | null
+  submission_count: number
+  review_status: ReviewStatus
+  members: ProgressMember[]
+  submissions: ReviewSubmissionRecord[]
+}
+
+export interface ExperimentProgress {
+  experiment_id: number
+  title: string
+  eval_mode: 'ONLINE' | 'OFFLINE' | 'BOTH'
+  pure_manual: boolean
+  auto_max_score: number
+  manual_max_score: number
+  score_cap: number | null
+  deadline: string | null
+  groups: GroupProgress[]
+}
+
+export interface ConflictResolution {
+  student_id: string
+  owner_group_id: number
+}
+
+export interface OwnershipConflict {
+  student_id: string
+  real_name: string
+  previous_group_no: number
+  previous_group_id: number
+  previous_submission_id: number
+}
+
+export interface ReviewPayload {
+  expected_run_seq: number
+  manual_score: number
+  bonus_score: number
+  review_comment: string
+  member_adjustments?: Record<string, MemberAdjustment>
+  conflict_resolutions?: ConflictResolution[]
+}
+
 export interface SubmissionRecord {
   id: number
   experiment_id: number
