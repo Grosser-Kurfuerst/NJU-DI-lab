@@ -27,9 +27,9 @@
 2. **4C 4G（无 Swap）测试机防 OOM 构建规范**：
    - 构建镜像时**不要并行同时编译 Go 后端与 Vite 前端**，按顺序串行构建：
      ```bash
-     cd deploy   # 在部署目录执行且不带 -f，Compose 会自动加载机器专属的 docker-compose.override.yml
-     docker compose -p deploy build backend
-     docker compose -p deploy build nginx
+     # 在仓库根目录执行；进入 deploy 目录且不带 -f，Compose 会自动加载 docker-compose.override.yml
+     (cd deploy && docker compose -p deploy build backend)
+     (cd deploy && docker compose -p deploy build nginx)
      ```
    - `deploy/frontend.Dockerfile` 构建阶段固定设置 `ENV NODE_OPTIONS="--max-old-space-size=2048"`；
    - M3 测试用 ClickHouse 容器显式限制内存上限（`mem_limit: 1536m`），防止抢占宿主机内存触发 OOM；
@@ -129,8 +129,8 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
    export DOCKER_TLS_TIMEOUT_SEC=10 MAX_MANAGED_GROUP_NO=70   # 按现场放行端口段调整
    # 测试机需要外部直连 PG 时显式放开绑定（生产默认仅 127.0.0.1，见 docs/deployment.md §四）
    export POSTGRES_BIND_ADDR=0.0.0.0
-   # 以下命令均在 deploy 目录执行且不带 -f：显式 -f 会跳过 docker-compose.override.yml，
-   # 可能丢失本机 Docker Socket 挂载（见 docs/deployment.md 第九节）
+   # 在仓库根目录执行；以下命令均在 deploy 目录内且不带 -f：
+   # 显式 -f 会跳过 docker-compose.override.yml，可能丢失本机 Docker Socket 挂载（见 docs/deployment.md 第九节）
    cd deploy
    docker compose -p deploy build backend
    docker compose -p deploy build nginx
@@ -224,7 +224,7 @@ M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机�
 ## 六、常用测试运维与清理命令参考
 
 ```bash
-# 说明：以下命令均在仓库的 deploy 目录内执行且不带 -f，
+# 说明：在仓库根目录执行；进入 deploy 目录后以下命令均不带 -f，
 # 这样 Compose 会自动加载机器专属的 docker-compose.override.yml（不写 -f 是硬性约定）。
 cd deploy
 
