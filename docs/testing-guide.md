@@ -27,8 +27,9 @@
 2. **4C 4G（无 Swap）测试机防 OOM 构建规范**：
    - 构建镜像时**不要并行同时编译 Go 后端与 Vite 前端**，按顺序串行构建：
      ```bash
-     docker compose -f deploy/docker-compose.yml build backend
-     docker compose -f deploy/docker-compose.yml build nginx
+     cd deploy   # 在部署目录执行且不带 -f，Compose 会自动加载机器专属的 docker-compose.override.yml
+     docker compose -p deploy build backend
+     docker compose -p deploy build nginx
      ```
    - `deploy/frontend.Dockerfile` 构建阶段固定设置 `ENV NODE_OPTIONS="--max-old-space-size=2048"`；
    - M3 测试用 ClickHouse 容器显式限制内存上限（`mem_limit: 1536m`），防止抢占宿主机内存触发 OOM；
@@ -91,8 +92,8 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
    export CREDENTIAL_ENC_KEY="$(openssl rand -base64 32)"
    # 开发机需要直连测试库时必须显式放开绑定（生产默认 127.0.0.1）
    export POSTGRES_BIND_ADDR=0.0.0.0
-   docker compose -p deploy -f deploy/docker-compose.yml up -d postgres
-   docker compose -p deploy -f deploy/docker-compose.yml ps   # 确认状态为 healthy
+   # 在 deploy 目录执行且不带 -f，自动加载 docker-compose.override.yml（本机 Socket 挂载等）
+   (cd deploy && docker compose -p deploy up -d postgres && docker compose -p deploy ps)   # 确认状态为 healthy
    ```
 2. **在本机开发机直连测试库跑自动化集成测试**（变量集中在 `.env.test` 时先 `set -a; source .env.test; set +a`；Compose 只自动读取 `deploy/.env` 与 shell 环境）：
    ```bash
@@ -128,10 +129,13 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
    export DOCKER_TLS_TIMEOUT_SEC=10 MAX_MANAGED_GROUP_NO=70   # 按现场放行端口段调整
    # 测试机需要外部直连 PG 时显式放开绑定（生产默认仅 127.0.0.1，见 docs/deployment.md §四）
    export POSTGRES_BIND_ADDR=0.0.0.0
-   docker compose -p deploy -f deploy/docker-compose.yml build backend
-   docker compose -p deploy -f deploy/docker-compose.yml build nginx
-   docker compose -p deploy -f deploy/docker-compose.yml up -d
-   docker compose -p deploy -f deploy/docker-compose.yml ps
+   # 以下命令均在 deploy 目录执行且不带 -f：显式 -f 会跳过 docker-compose.override.yml，
+   # 可能丢失本机 Docker Socket 挂载（见 docs/deployment.md 第九节）
+   cd deploy
+   docker compose -p deploy build backend
+   docker compose -p deploy build nginx
+   docker compose -p deploy up -d
+   docker compose -p deploy ps
    ```
 2. **命令行边界核查（经 Nginx 入口请求）**：
    ```bash
@@ -213,22 +217,26 @@ M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机�
    - 从空环境一键拉起中心 `deploy/docker-compose.yml`（项目名 `deploy`，PostgreSQL 默认仅绑定 `127.0.0.1`）配合宿主机清单端到端走通 `UC-01 ~ UC-06`（编号与需求文档一致：建组 / 开通容器 / 预检 / 在线评测 / 离线评测 / 批阅导出；登录注册为前置，灾备恢复为独立验收项）：完整部署、环境变量、升级/停止/日志、宿主机检查清单与用例通过标准见 [生产部署与灾备操作手册](deployment.md)；
    - 执行 `deploy/scripts/backup_restore.sh backup` 在一致停写窗口内完成 PostgreSQL + `deploy_files` 卷备份（脚本自动校验 dump 可读并生成 `SHA256SUMS`；`CREDENTIAL_ENC_KEY` 不进入备份包，须独立保管）；
    - 在干净空环境执行 `backup_restore.sh restore --from <备份目录>`：只启动 PostgreSQL、确认库与卷为空后恢复，最后才启动应用；随后按 deployment.md §5.4 核对数据库记录、提交 PDF/源码、成绩快照与凭据解密；
-   - 脚本自检（无 Docker 环境也可执行）：`bash -n deploy/scripts/backup_restore.sh`、`deploy/scripts/test_backup_restore.sh`（假 docker 桩覆盖停写顺序与归档校验位置、状态查询失败、停止未生效、数据库参数复用、后端恢复失败退出码、失败清理、损坏备份、库/卷非空、缺卷补建、无标签卷、文件数不一致）、`docker compose -p deploy config`（用临时变量，避免输出真实密钥）。
+   - 脚本自检（无 Docker 环境也可执行）：`bash -n deploy/scripts/backup_restore.sh`、`deploy/scripts/test_backup_restore.sh`（假 docker 桩覆盖停写顺序与归档校验位置、状态查询失败、停止未生效、数据库参数复用、后端恢复失败退出码、失败清理、损坏备份、库/卷非空、缺卷补建、无标签卷、文件数不一致，以及 compose 调用不带 `-f` 以保留 `docker-compose.override.yml` 自动加载）、`docker compose -p deploy config`（用临时变量，避免输出真实密钥）。
 
 ---
 
 ## 六、常用测试运维与清理命令参考
 
 ```bash
+# 说明：以下命令均在仓库的 deploy 目录内执行且不带 -f，
+# 这样 Compose 会自动加载机器专属的 docker-compose.override.yml（不写 -f 是硬性约定）。
+cd deploy
+
 # 查看三容器运行状态与实时日志
-docker compose -f deploy/docker-compose.yml ps
-docker compose -f deploy/docker-compose.yml logs -f backend
+docker compose -p deploy ps
+docker compose -p deploy logs -f backend
 
-# 进入测试数据库快速核对表数据
-docker compose -f deploy/docker-compose.yml exec postgres psql -U njudilab -d njudilab_test
+# 进入测试数据库快速核对表数据（在容器内用实际生效的库名/用户，避免硬编码）
+docker compose -p deploy exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 
-# 彻底清空测试库与测试文件卷（重新跑空库迁移验收前执行）
-docker compose -f deploy/docker-compose.yml down -v
+# 彻底清空测试库与测试文件卷（重新跑空库迁移验收前执行；破坏性操作，仅演练/测试机使用）
+docker compose -p deploy down -v
 
 # 清理 Docker 构建缓存（40GB 磁盘定期释放空间）
 docker builder prune -f

@@ -18,6 +18,7 @@
 │   ├── go.mod  go.sum
 │   └── deploy/
 │       ├── docker-compose.yml           # postgres + backend + nginx 三服务，项目名固定 deploy
+│       ├── docker-compose.override.yml  # 机器专属（仅本机 Socket 部署时创建，权限 600，不入库）
 │       ├── backend.Dockerfile           # 构建上下文为上一级目录（仓库根）
 │       ├── frontend.Dockerfile
 │       ├── nginx.conf
@@ -191,7 +192,7 @@ docker compose -p deploy up -d postgres            # 可选：提前拉起空库
 ```bash
 bash -n deploy/scripts/backup_restore.sh
 deploy/scripts/test_backup_restore.sh   # 假 docker 桩：停写顺序、失败清理、损坏备份、
-                                        # 库/卷非空拒绝、缺卷补建、无标签卷、归档不可读、文件数不一致等 57 项断言
+                                        # 库/卷非空拒绝、缺卷补建、无标签卷、归档不可读、文件数不一致、compose 不带 -f 等 59 项断言
 ```
 
 ### 5.4 恢复后验证
@@ -282,7 +283,8 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
 ### 9.1 统一使用 `docker-compose.override.yml`
 
 `docker compose` 在部署目录下会**自动加载** `docker-compose.yml` 同目录的 `docker-compose.override.yml`。
-本机托管配置请写在 `deploy/docker-compose.override.yml`（机器专属，**不要提交到仓库**）：
+本机托管配置请写在 `deploy/docker-compose.override.yml`（机器专属，**不要提交到仓库**；该文件当前未加入 `.gitignore`，
+在部署机上不要执行 `git add -A`，否则会把 Socket 挂载带进默认远程部署）：
 
 ```yaml
 services:
