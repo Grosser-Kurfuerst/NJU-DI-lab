@@ -436,10 +436,12 @@ check(
 draft.adjustments['7'].weight = 0.5
 check('初始化拷贝系数不污染源对象', draftSource.member_adjustments['7'].weight === 0.9)
 const emptyDraft = initialReviewForm({
-  manual_score: null, bonus_score: null, review_comment: '', member_adjustments: {},
+  manual_score: null, bonus_score: 0, review_comment: '', member_adjustments: {},
 })
-check('未批阅时两项分值留空', emptyDraft.manualScore === null && emptyDraft.bonusScore === null)
-check('空分值禁止保存', !canSaveReview({ canReview: true }, null, 0) && !canSaveReview({ canReview: true }, 10, null))
+check('未批阅时主观分留空', emptyDraft.manualScore === null)
+check('未批阅时加分默认 0', emptyDraft.bonusScore === 0)
+check('主观分留空禁止保存', !canSaveReview({ canReview: true }, null, 0))
+check('手动清空加分后禁止保存', !canSaveReview({ canReview: true }, 10, null))
 check('显式 0 分允许保存', canSaveReview({ canReview: true }, 0, 0))
 check('不可批阅状态禁止保存', !canSaveReview({ canReview: false }, 10, 0))
 check('无分数视图禁止保存', !canSaveReview(null, 10, 0))

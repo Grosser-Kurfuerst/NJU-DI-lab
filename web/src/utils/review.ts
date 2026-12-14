@@ -102,7 +102,10 @@ export interface ReviewFormDraft {
   adjustments: Record<string, { weight: number; offset: number }>
 }
 
-/** 由服务端提交记录初始化评分表单（未批阅时两项分值留空，需助教显式填写）。 */
+/**
+ * 由服务端提交记录初始化评分表单：
+ * 未批阅时主观分留空（需助教显式填写），加分沿用服务端默认 0。
+ */
 export function initialReviewForm(record: {
   manual_score: number | null
   bonus_score: number | null
@@ -116,7 +119,7 @@ export function initialReviewForm(record: {
   }
   return {
     manualScore: record.manual_score,
-    bonusScore: record.bonus_score,
+    bonusScore: record.bonus_score ?? 0,
     reviewComment: record.review_comment ?? '',
     adjustments,
   }

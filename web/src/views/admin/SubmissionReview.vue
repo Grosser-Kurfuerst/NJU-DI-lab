@@ -389,7 +389,7 @@ onMounted(() => load({ resetForm: true }))
           保存评分
         </el-button>
         <span v-if="manualScore === null || bonusScore === null" class="form-label">
-          请填写主观分与加分（0 分需显式填写）
+          请填写主观分与加分：清空或留空时无法保存，0 分需显式填写
         </span>
       </div>
 
