@@ -34,7 +34,6 @@ import type {
 
 const route = useRoute()
 const router = useRouter()
-const submissionId = Number(route.params.id)
 
 const loading = ref(true)
 const saving = ref(false)
@@ -42,7 +41,9 @@ const switching = ref(false)
 const running = ref(false)
 const downloading = ref(false)
 const progress = ref<ExperimentProgress | null>(null)
-const currentId = ref(submissionId)
+// 当前提交始终由路由决定：切版由 router.replace 触发重挂载，无需可变副本。
+const currentId = computed(() => Number(route.params.id))
+const loadFailed = ref(false)
 // ready 标记当前提交的评测与进度均已成功加载；未就绪时禁止保存，避免把旧草稿写到新版本。
 const ready = ref(false)
 const resultVisible = ref(false)
@@ -91,7 +92,7 @@ const groupTotal = computed(() =>
     : null,
 )
 
-/** 必填分数齐备且当前状态可批阅时才允许保存。 */
+/** 数据已加载、必填分数齐备且当前状态可批阅时才允许保存。 */
 const canSave = computed(() =>
   canSaveReview(scoreView.value, manualScore.value, bonusScore.value, ready.value),
 )
@@ -106,6 +107,7 @@ const pdfUrl = computed(() => `/api/submissions/${currentId.value}/report`)
 async function load(options: { resetForm?: boolean } = {}) {
   loading.value = true
   ready.value = false
+  loadFailed.value = false
   try {
     const result = await getJudgeResult(currentId.value)
     progress.value = await getExperimentProgress(result.experiment_id)
@@ -113,6 +115,7 @@ async function load(options: { resetForm?: boolean } = {}) {
     ready.value = true
     polling.resume(result)
   } catch (error) {
+    loadFailed.value = true
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
     loading.value = false
@@ -151,7 +154,7 @@ const polling = usePolling<JudgeResult>({
  */
 async function switchVersion(id: number) {
   if (id === currentId.value) return
-  polling.stop()
+  // 重挂载时 usePolling 的 dispose 已停止旧实例轮询，这里无需再手动 stop。
   await router.replace(`/admin/submissions/${id}/review`)
 }
 
@@ -316,6 +319,15 @@ onMounted(() => load({ resetForm: true }))
       </div>
     </div>
 
+    <el-alert
+      v-if="loadFailed"
+      class="review-alert"
+      type="error"
+      :closable="false"
+      title="当前提交数据加载失败，暂无法保存评分（评分草稿不会被提交）"
+    >
+      <el-button size="small" plain @click="load({ resetForm: true })">重新加载</el-button>
+    </el-alert>
     <el-alert
       v-if="current?.last_error"
       class="review-alert"

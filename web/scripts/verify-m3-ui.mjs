@@ -440,6 +440,12 @@ const emptyDraft = initialReviewForm({
 })
 check('未批阅时主观分留空', emptyDraft.manualScore === null)
 check('未批阅时加分默认 0', emptyDraft.bonusScore === 0)
+check(
+  '服务端返回 null 加分时退回 0',
+  initialReviewForm({
+    manual_score: null, bonus_score: null, review_comment: '', member_adjustments: {},
+  }).bonusScore === 0,
+)
 check('主观分留空禁止保存', !canSaveReview({ canReview: true }, null, 0))
 check('手动清空加分后禁止保存', !canSaveReview({ canReview: true }, 10, null))
 check('显式 0 分允许保存', canSaveReview({ canReview: true }, 0, 0))
