@@ -53,7 +53,8 @@ case "$args" in
     esac
     [[ -f "$STATE/backend_running" ]] && echo "cid" ;;
   "compose -p deploy -f docker-compose.yml stop backend")
-    rm -f "$STATE/backend_running"; echo "stopped" >>"$STATE/actions" ;;
+    echo "stopped" >>"$STATE/actions"
+    [[ "${FAKE_PS_STUCK:-0}" == "1" ]] || rm -f "$STATE/backend_running" ;;
   "compose -p deploy -f docker-compose.yml start backend")
     [[ "${FAKE_START_FAIL:-0}" == "1" ]] && exit 1
     touch "$STATE/backend_running"; echo "started" >>"$STATE/actions" ;;
@@ -104,13 +105,18 @@ stop_line=$(grep -n "stop backend" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 dump_line=$(grep -n "pg_dump" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 [[ -n "${stop_line}" && -n "${dump_line}" && "${stop_line}" -lt "${dump_line}" ]] &&
   ok "停写先于 pg_dump" || bad "停写顺序错误"
+out=$("${TARGET_SCRIPT}" backup --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1)
+resume_line=$(grep -n "恢复 backend 运行" <<<"${out}" | head -1 | cut -d: -f1)
+verify_line=$(grep -n "校验文件卷归档可读性" <<<"${out}" | head -1 | cut -d: -f1)
+[[ -n "${resume_line}" && -n "${verify_line}" && "${resume_line}" -lt "${verify_line}" ]] &&
+  ok "归档可读性校验在停写窗口之外（恢复 backend 之后）" || bad "归档校验仍在停写窗口内"
 
 echo "场景 2：数据库参数复用容器实际配置"
-started_db_calls=$(grep -E "pg_dump|pg_restore|psql|pg_isready" "${FAKE_LOG}")
-if grep -qE 'POSTGRES_USER.*POSTGRES_DB|pg_restore -l' <<<"${started_db_calls}"; then
+db_calls=$(grep -E "pg_dump|pg_restore|psql|pg_isready" "${FAKE_LOG}")
+if grep -q 'pg_dump -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\"' <<<"${db_calls}"; then
   ok "数据库命令在容器内使用 POSTGRES_USER/POSTGRES_DB"
 else
-  bad "数据库命令未复用容器环境"
+  bad "数据库命令未复用容器环境: ${db_calls}"
 fi
 grep -q "njudilab" "${FAKE_LOG}" && bad "日志出现硬编码数据库名/用户名" || ok "未硬编码数据库名与用户名"
 grep -q "POSTGRES_PASSWORD" "${FAKE_LOG}" && bad "日志出现密码变量" || ok "日志不含密码"
@@ -144,7 +150,15 @@ started_backend && ok "尝试恢复 backend" || bad "未尝试恢复 backend"
 started_backend && [[ -f "${FAKE_STATE}/backend_running" ]] && ok "backend 恢复为运行状态" || bad "backend 未恢复"
 [[ -z "$(backup_dirs)" ]] && ok "未留下备份目录" || bad "残留备份目录"
 
-echo "场景 5：零文件卷（仅目录）备份"
+echo "场景 5：停止后仍在运行则中止"
+reset_state
+out=$(FAKE_PS_STUCK=1 "${TARGET_SCRIPT}" backup \
+  --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1); rc=$?
+[[ ${rc} -ne 0 ]] && ok "停止未生效返回非零" || bad "停止未生效仍返回 0"
+no_dump && ok "停止未生效未执行 pg_dump" || bad "停止未生效仍执行 pg_dump"
+echo "${out}" | grep -q "停止后仍在运行" && ok "提示指明停止未生效" || bad "提示不明确: ${out}"
+
+echo "场景 6：零文件卷（仅目录）备份"
 reset_state
 FAKE_EMPTY_VOLUME=1 FAKE_FILE_COUNT=0 "${TARGET_SCRIPT}" backup \
   --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" >/dev/null 2>&1 &&
@@ -154,7 +168,7 @@ dir="$(backup_dirs | head -1)"
 FAKE_FILE_COUNT=0 "${TARGET_SCRIPT}" restore --from "${dir}" --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
   ok "零文件卷可恢复" || bad "零文件卷恢复失败"
 
-echo "场景 6：备份成功但 backend 恢复失败"
+echo "场景 7：备份成功但 backend 恢复失败"
 reset_state
 out=$(FAKE_START_FAIL=1 "${TARGET_SCRIPT}" backup \
   --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1); rc=$?
@@ -165,7 +179,7 @@ dir="$(backup_dirs | head -1)"
 echo "${out}" | grep -q "备份数据已完成并通过校验" && ok "提示备份有效但后端恢复失败" || bad "提示不明确: ${out}"
 echo "${out}" | grep -q "start backend" && ok "给出手动恢复命令" || bad "缺少手动恢复命令"
 
-echo "场景 7：备份失败且 backend 恢复失败"
+echo "场景 8：备份失败且 backend 恢复失败"
 reset_state
 out=$(FAKE_DUMP_FAIL=1 FAKE_START_FAIL=1 "${TARGET_SCRIPT}" backup \
   --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1); rc=$?
@@ -174,7 +188,7 @@ out=$(FAKE_DUMP_FAIL=1 FAKE_START_FAIL=1 "${TARGET_SCRIPT}" backup \
 echo "${out}" | grep -q "备份失败" && ok "备份失败原因可观察" || bad "缺少备份失败提示: ${out}"
 echo "${out}" | grep -q "backend" && ok "backend 恢复失败可观察" || bad "缺少 backend 提示: ${out}"
 
-echo "场景 8：backend 原本未运行时保持停止"
+echo "场景 9：backend 原本未运行时保持停止"
 reset_state
 rm -f "${FAKE_STATE}/backend_running"
 "${TARGET_SCRIPT}" backup --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" >/dev/null 2>&1 &&
@@ -182,7 +196,7 @@ rm -f "${FAKE_STATE}/backend_running"
 started_backend && bad "原未运行却被启动" || ok "未自动启动 backend"
 grep -q "stop backend" "${FAKE_LOG}" && bad "对未运行的 backend 执行 stop" || ok "未对未运行 backend 执行 stop"
 
-echo "场景 9：损坏备份拒绝恢复"
+echo "场景 10：损坏备份拒绝恢复"
 reset_state
 mkdir -p "${WORK}/backups/corrupt"
 printf 'x' >"${WORK}/backups/corrupt/db.dump"
@@ -192,7 +206,7 @@ printf 'deadbeef  db.dump\n' >"${WORK}/backups/corrupt/SHA256SUMS"
   bad "损坏备份被接受" || ok "损坏备份被拒绝"
 grep -q "up-app" "${FAKE_STATE}/actions" 2>/dev/null && bad "损坏备份后启动应用" || ok "未启动应用"
 
-echo "场景 10：库/卷非空拒绝覆盖"
+echo "场景 11：库/卷非空拒绝覆盖"
 reset_state
 good="$(make_backup)"
 FAKE_TABLE_COUNT=5 "${TARGET_SCRIPT}" restore --from "${good}" --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
@@ -201,7 +215,7 @@ grep -q "restored-db" "${FAKE_STATE}/restored" 2>/dev/null && bad "库非空仍�
 FAKE_VOLUME_ENTRIES=2 "${TARGET_SCRIPT}" restore --from "${good}" --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
   bad "卷非空仍恢复" || ok "卷非空被拒绝"
 
-echo "场景 11：空环境恢复顺序与缺卷补建"
+echo "场景 12：空环境恢复顺序与缺卷补建"
 reset_state
 good="$(make_backup)"
 touch "${FAKE_STATE}/volume_missing"
@@ -215,7 +229,7 @@ app_line=$(grep -n "up -d backend" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 [[ -n "${pg_line}" && -n "${db_line}" && -n "${app_line}" && "${pg_line}" -lt "${db_line}" && "${db_line}" -lt "${app_line}" ]] &&
   ok "顺序为 启动PG → 恢复 → 启动应用" || bad "恢复顺序错误"
 
-echo "场景 12：无标签卷、文件数不一致与参数校验"
+echo "场景 13：无标签卷、文件数不一致与参数校验"
 reset_state
 good="$(make_backup)"
 touch "${FAKE_STATE}/volume_missing"

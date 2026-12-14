@@ -230,9 +230,10 @@ backup() {
 
   (cd "${target}" && sha256sum db.dump files.tar.gz files.count >SHA256SUMS)
   BACKUP_OK=1
-  # 停写窗口结束后再校验归档可读，避免把解包开销放回窗口内。
-  tar -tzf "${target}/files.tar.gz" >/dev/null || { BACKUP_OK=0; die "文件卷归档不可读，备份失败"; }
+  # 先退出停写窗口，再做整包解压校验：避免把 gzip 解包开销（数 GB 卷可达分钟级）留在停写窗口内。
   start_backend || BACKEND_RESTORE_FAILED=1
+  log "校验文件卷归档可读性"
+  tar -tzf "${target}/files.tar.gz" >/dev/null || { BACKUP_OK=0; die "文件卷归档不可读，备份失败"; }
   log "备份完成：$(cat "${target}/files.count") 个文件，校验和已写入 SHA256SUMS"
 }
 
