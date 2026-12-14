@@ -74,7 +74,7 @@ async function handleLogout() {
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'viewport-fit': route.meta.fullWidth }">
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand" @click="router.push('/experiments')">
@@ -173,6 +173,12 @@ async function handleLogout() {
   display: flex;
   flex-direction: column;
   background: var(--surface-page);
+}
+
+/* 全宽页面（批阅页）锁定视口高度，由内部 Flex 分配剩余高度，避免外层再滚动。 */
+.shell.viewport-fit {
+  height: 100vh;
+  overflow: hidden;
 }
 
 .topbar {
@@ -384,6 +390,7 @@ async function handleLogout() {
 
 .main {
   flex: 1;
+  min-height: 0;
 }
 
 .main-inner {
@@ -392,9 +399,13 @@ async function handleLogout() {
   padding: 26px 24px 48px;
 }
 
-/* 全宽批阅页放开宽度上限，保障 PDF 阅读体验。 */
+/* 全宽批阅页放开宽度上限并占满剩余高度，保障 PDF 阅读体验。 */
 .main-inner.full-width {
   max-width: none;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 @media (max-width: 768px) {

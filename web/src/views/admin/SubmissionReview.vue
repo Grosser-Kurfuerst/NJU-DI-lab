@@ -344,7 +344,7 @@ onMounted(() => load({ resetForm: true }))
     />
 
     <div class="review-body">
-      <PdfViewer v-if="current" :pdf-url="pdfUrl" />
+      <PdfViewer v-if="current" :pdf-url="pdfUrl" fill />
       <el-empty v-else description="提交不存在或无权访问" />
     </div>
 
@@ -463,15 +463,16 @@ onMounted(() => load({ resetForm: true }))
 
 <style scoped>
 .review-page {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
 .review-toolbar {
-  position: sticky;
-  top: 62px;
-  z-index: 20;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -494,17 +495,23 @@ onMounted(() => load({ resetForm: true }))
 }
 
 .review-alert {
+  flex-shrink: 0;
   margin: 0;
 }
 
+/* PDF 阅读区占据剩余高度，仅其内部滚动。 */
 .review-body {
+  flex: 1;
+  min-height: 0;
   width: 100%;
+  display: flex;
+  flex-direction: column;
 }
 
 .review-scorebar {
-  position: sticky;
-  bottom: 0;
-  z-index: 20;
+  flex-shrink: 0;
+  max-height: 45%;
+  overflow-y: auto;
   padding: 12px 14px;
   display: flex;
   flex-direction: column;

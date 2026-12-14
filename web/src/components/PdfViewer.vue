@@ -8,7 +8,14 @@ import { errorMessage } from '@/api/http'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 
-const props = defineProps<{ pdfUrl: string }>()
+const props = withDefaults(
+  defineProps<{
+    pdfUrl: string
+    /** 填充父容器剩余高度（批阅页使用）；默认保持详情页的限高滚动布局。 */
+    fill?: boolean
+  }>(),
+  { fill: false },
+)
 
 const viewMode = ref<'single' | 'scroll'>('single')
 const singleCanvas = ref<HTMLCanvasElement | null>(null)
@@ -306,7 +313,7 @@ onBeforeUnmount(async () => {
 </script>
 
 <template>
-  <div class="pdf-viewer" v-loading="loading">
+  <div class="pdf-viewer" :class="{ fill }" v-loading="loading">
     <div class="toolbar">
       <div class="tool-group">
         <el-button size="small" :disabled="pageNumber <= 1" @click="prevPage">
@@ -388,10 +395,29 @@ onBeforeUnmount(async () => {
 
 <style scoped>
 .pdf-viewer {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   border: 1px solid var(--line-subtle);
   border-radius: var(--radius-md);
   overflow: hidden;
   background: #ffffff;
+}
+
+/* 填充模式：由父级 Flex 决定高度，工具条固定、仅 PDF 内容区滚动。 */
+.pdf-viewer.fill {
+  flex: 1;
+  min-height: 0;
+}
+
+.pdf-viewer.fill .toolbar {
+  flex-shrink: 0;
+}
+
+.pdf-viewer.fill .canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
 }
 
 .toolbar {
@@ -470,6 +496,7 @@ onBeforeUnmount(async () => {
 .canvas-wrap {
   overflow: auto;
   max-height: 76vh;
+  min-height: 0;
   background: #e2e8f0;
   padding: 20px;
 }
