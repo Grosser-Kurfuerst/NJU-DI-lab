@@ -173,6 +173,9 @@ onUnmounted(() => window.clearTimeout(pollTimer))
         >
           一键开通本组实验环境
         </el-button>
+        <p v-if="view?.group_id" class="freeze-hint">
+          开通后本组成员名单将冻结，不能再加入或退出；请先确认组员已就位，需调整成员请联系助教。
+        </p>
       </section>
 
       <template v-else-if="view">
@@ -379,6 +382,16 @@ onUnmounted(() => window.clearTimeout(pollTimer))
   color: var(--ink-muted);
   max-width: 640px;
   line-height: 1.7;
+}
+.empty-card p.freeze-hint {
+  margin-top: 4px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm, 6px);
+  background: #fff7e6;
+  border: 1px solid #f5d8a8;
+  color: #92400e;
+  font-size: 13px;
+  font-weight: 600;
 }
 .env-card {
   padding: 22px 24px;
