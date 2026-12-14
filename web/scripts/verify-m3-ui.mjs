@@ -442,6 +442,8 @@ check('空分值禁止保存', !canSaveReview({ canReview: true }, null, 0) && !
 check('显式 0 分允许保存', canSaveReview({ canReview: true }, 0, 0))
 check('不可批阅状态禁止保存', !canSaveReview({ canReview: false }, 10, 0))
 check('无分数视图禁止保存', !canSaveReview(null, 10, 0))
+check('加载未就绪禁止保存', !canSaveReview({ canReview: true }, 10, 0, false))
+check('加载就绪且分值齐备允许保存', canSaveReview({ canReview: true }, 10, 0, true))
 
 console.log('小组总评与封顶')
 check('无有效成绩时总评为空', groupTotalScore(null, 10, 5, 100) === null)

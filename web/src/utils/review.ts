@@ -122,13 +122,17 @@ export function initialReviewForm(record: {
   }
 }
 
-/** 必填分值齐备且当前状态可批阅时才允许保存（显式 0 合法，空值禁止）。 */
+/**
+ * 必填分值齐备、当前状态可批阅且数据已加载完成时才允许保存。
+ * ready=false 表示当前提交的评测/进度未成功加载，禁止用旧草稿保存。
+ */
 export function canSaveReview(
   view: { canReview: boolean } | null,
   manualScore: number | null,
   bonusScore: number | null,
+  ready = true,
 ): boolean {
-  return Boolean(view?.canReview) && manualScore !== null && bonusScore !== null
+  return ready && Boolean(view?.canReview) && manualScore !== null && bonusScore !== null
 }
 
 /** 小组总评：客观分 + 主观分 + 加分，按 score_cap 封顶。 */

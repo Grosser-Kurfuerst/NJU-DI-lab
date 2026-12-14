@@ -42,6 +42,8 @@ const running = ref(false)
 const downloading = ref(false)
 const progress = ref<ExperimentProgress | null>(null)
 const currentId = ref(submissionId)
+// ready 标记当前提交的评测与进度均已成功加载；未就绪时禁止保存，避免把旧草稿写到新版本。
+const ready = ref(false)
 const resultVisible = ref(false)
 const conflictVisible = ref(false)
 const conflicts = ref<OwnershipConflict[]>([])
@@ -90,7 +92,7 @@ const groupTotal = computed(() =>
 
 /** 必填分数齐备且当前状态可批阅时才允许保存。 */
 const canSave = computed(() =>
-  canSaveReview(scoreView.value, manualScore.value, bonusScore.value),
+  canSaveReview(scoreView.value, manualScore.value, bonusScore.value, ready.value),
 )
 
 const pdfUrl = computed(() => `/api/submissions/${currentId.value}/report`)
@@ -102,10 +104,12 @@ const pdfUrl = computed(() => `/api/submissions/${currentId.value}/report`)
  */
 async function load(options: { resetForm?: boolean } = {}) {
   loading.value = true
+  ready.value = false
   try {
     const result = await getJudgeResult(currentId.value)
     progress.value = await getExperimentProgress(result.experiment_id)
     if (options.resetForm) initForm()
+    ready.value = true
     polling.resume(result)
   } catch (error) {
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
@@ -140,13 +144,14 @@ const polling = usePolling<JudgeResult>({
   },
 })
 
-/** 版本切换的唯一加载入口：同步地址但不触发路由重挂载，避免重复请求。 */
+/**
+ * 版本切换的唯一入口：用 router.replace 交由 router-view 的 route.fullPath 重新挂载，
+ * 新实例按路由参数重新加载并初始化表单，提交 ID、PDF 与保存目标始终一致。
+ */
 async function switchVersion(id: number) {
   if (id === currentId.value) return
-  currentId.value = id
   polling.stop()
-  window.history.replaceState(null, '', `/admin/submissions/${id}/review`)
-  await load({ resetForm: true })
+  await router.replace(`/admin/submissions/${id}/review`)
 }
 
 async function triggerJudge() {
@@ -194,7 +199,7 @@ function handleBusinessError(error: unknown, mode: 'review' | 'set-final'): bool
 
 async function submitReview(resolutions?: ConflictChoice[]) {
   const record = current.value
-  if (!record) return
+  if (!record || !ready.value) return
   saving.value = true
   conflictSubmitting.value = true
   try {
