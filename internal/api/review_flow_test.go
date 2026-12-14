@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -254,6 +255,29 @@ func TestSetFinalConflictHTTPDetails(t *testing.T) {
 	}
 	if len(storedB.MemberSnapshot) != 0 {
 		t.Fatalf("B 组快照应移除该学号: %+v", storedB.MemberSnapshot)
+	}
+}
+
+// TestSetFinalAcceptsChunkedBody 验证 chunked（ContentLength=-1）请求体的裁定不被忽略。
+func TestSetFinalAcceptsChunkedBody(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	if rec, resp := e.do(t, http.MethodPost,
+		fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID), f.adminToken,
+		map[string]any{"expected_run_seq": 1, "manual_score": 10}); rec.Code != http.StatusOK {
+		t.Fatalf("批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	path := fmt.Sprintf("/api/admin/submissions/%d/set-final", f.submissionID)
+	body := strings.NewReader(`{"conflict_resolutions":[]}`)
+	req := httptest.NewRequest(http.MethodPost, path, body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+f.adminToken)
+	req.ContentLength = -1 // 模拟 chunked 传输
+	req.TransferEncoding = []string{"chunked"}
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chunked 请求体切版应成功: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

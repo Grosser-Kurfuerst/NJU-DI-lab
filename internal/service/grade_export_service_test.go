@@ -11,6 +11,7 @@ import (
 	"github.com/xuri/excelize/v2"
 
 	"njudilab/internal/model"
+	"njudilab/internal/pkg/filestore"
 	"njudilab/internal/pkg/response"
 )
 
@@ -87,6 +88,21 @@ func (e *gradeEnv) submitFor(t *testing.T, experimentID int64, student rosterStu
 	dto, err := e.subs.Submit(e.ctx, student.userID, experimentID, student.groupID, up)
 	if err != nil {
 		t.Fatalf("提交失败: %v", err)
+	}
+	return dto.ID
+}
+
+// submitPureManualFor 为纯人工实验完成一次仅含报告与源码的提交。
+func (e *gradeEnv) submitPureManualFor(t *testing.T, experimentID int64, student rosterStudent) int64 {
+	t.Helper()
+	up := e.upload(t)
+	up.UsedEvalMode = ""
+	up.Watermark = nil
+	up.OfflineCSV = map[string]*filestore.Saved{}
+	up.OfflineCSVName = map[string]string{}
+	dto, err := e.subs.Submit(e.ctx, student.userID, experimentID, student.groupID, up)
+	if err != nil {
+		t.Fatalf("纯人工提交失败: %v", err)
 	}
 	return dto.ID
 }
@@ -418,4 +434,54 @@ func TestGradeExportFormatValidation(t *testing.T) {
 	if err != nil || len(body) == 0 || !strings.HasSuffix(name, ".csv") {
 		t.Fatalf("缺省格式应为 CSV: %v %q", err, name)
 	}
+}
+
+// TestGradeExportPureManualStatuses 验证纯人工实验已提交未批阅归「未批阅」并输出实时客观分。
+func TestGradeExportPureManualStatuses(t *testing.T) {
+	e := newGradeEnv(t)
+	exp, err := e.exps.Create(e.ctx, ExperimentInput{
+		Category: "阶段四", Title: "纯人工导出", EvalMode: model.EvalModeBoth,
+		AutoMaxScore: 0, ManualMaxScore: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := e.seedRosterStudent(t, "P001", "纯人工待批", 2)
+	reviewed := e.seedRosterStudent(t, "P002", "纯人工已批", 3)
+	noSubmission := e.seedRosterStudent(t, "P003", "纯人工未交", 4)
+
+	pendingSub := e.submitPureManualFor(t, exp.ID, pending)
+	reviewedSub := e.submitPureManualFor(t, exp.ID, reviewed)
+	if _, err := e.review.Review(e.ctx, e.staffID(), reviewedSub, reviewInput(0, 80, 5)); err != nil {
+		t.Fatalf("纯人工批阅失败: %v", err)
+	}
+
+	data, err := e.grades.Rows(e.ctx, exp.ID)
+	if err != nil {
+		t.Fatalf("导出失败: %v", err)
+	}
+	rows := rowByStudentID(t, data)
+	pendingRow := rows[pending.studentID]
+	if pendingRow.Status != GradeStatusPending {
+		t.Fatalf("纯人工已提交未批阅应为未批阅，实际 %s", pendingRow.Status)
+	}
+	if pendingRow.AutoScore == nil || *pendingRow.AutoScore != 0 || pendingRow.FinalScore != nil {
+		t.Fatalf("应输出实时客观分 0 且最终成绩留空: %+v", pendingRow)
+	}
+	if pendingRow.SubmissionID == nil || *pendingRow.SubmissionID != pendingSub {
+		t.Fatalf("应关联该提交: %+v", pendingRow)
+	}
+	reviewedRow := rows[reviewed.studentID]
+	if reviewedRow.Status != GradeStatusReviewed || reviewedRow.FinalScore == nil || *reviewedRow.FinalScore != 85 {
+		t.Fatalf("纯人工已批阅应为 85: %+v", reviewedRow)
+	}
+	if rows[noSubmission.studentID].Status != GradeStatusNoSubmission {
+		t.Fatalf("零提交仍应为未提交: %+v", rows[noSubmission.studentID])
+	}
+	// 进度页同样把纯人工未批阅归入待批阅。
+	progress, err := e.review.Progress(e.ctx, exp.ID, ProgressFilterPendingReview, "")
+	if err != nil || len(progress.Groups) != 1 || progress.Groups[0].GroupID != pending.groupID {
+		t.Fatalf("纯人工未批阅应归入待批阅: %v %+v", err, progress)
+	}
+	assertThreeWayConsistent(t, e, exp.ID, data, []rosterStudent{reviewed})
 }

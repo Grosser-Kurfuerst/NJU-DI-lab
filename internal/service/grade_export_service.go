@@ -223,6 +223,10 @@ func buildGradeRows(exp *model.Experiment, roster []model.CourseRoster, users []
 		row.SubmissionID = &final.ID
 		auto := final.AutoScore
 		switch {
+		case isPureManualExperiment(exp):
+			// 纯人工实验永不自动评测：已提交未批阅一律归「未批阅」并输出实时客观分。
+			row.Status = GradeStatusPending
+			row.AutoScore = &auto
 		case final.ValidRunSeq == nil && final.TestStatus == model.TestStatusSystemError:
 			row.Status = GradeStatusSystemError
 		case final.ValidRunSeq == nil:
@@ -294,7 +298,7 @@ func renderGradeCSV(data *GradeExportDTO) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// renderGradeXLSX 生成单表 XLSX，数值列写为数字便于 Excel 直接统计。
+// renderGradeXLSX 生成单表 XLSX，单元格文本与 CSV 完全一致（空值留空）。
 func renderGradeXLSX(data *GradeExportDTO) ([]byte, error) {
 	file := excelize.NewFile()
 	defer func() { _ = file.Close() }()

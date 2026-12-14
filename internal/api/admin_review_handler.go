@@ -1,6 +1,8 @@
 package api
 
 import (
+	"errors"
+	"io"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -41,8 +43,9 @@ func (h *AdminReviewHandler) setFinal(c *gin.Context) {
 		ConflictResolutions []service.ConflictResolution `json:"conflict_resolutions"`
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
-	if c.Request.ContentLength > 0 {
-		if err := c.ShouldBindJSON(&in); err != nil {
+	// 空请求体与 {} 均兼容；chunked（ContentLength=-1）同样尝试解析。
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
 			response.Fail(c, response.BadRequest("请求体格式错误"))
 			return
 		}
