@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# 生产数据备份与空环境恢复：PostgreSQL 逻辑备份 + /data/files 完整归档。
+# 用法：
+#   ./backup_restore.sh backup  [--deploy-dir DIR] [--backup-dir DIR]
+#   ./backup_restore.sh restore --from DIR [--deploy-dir DIR]
+# 默认部署目录 /opt/njudilab/deploy，Compose 项目名 deploy，备份根目录 /opt/njudilab/backups。
+#
+# 安全边界：CREDENTIAL_ENC_KEY 属于独立密钥，绝不写入数据备份包或日志，须单独保管；
+# 恢复时沿用原密钥才能解密历史 SSH 与 ClickHouse 凭据。
+set -euo pipefail
+
+PROJECT="deploy"
+DEPLOY_DIR="${DEPLOY_DIR:-/opt/njudilab/deploy}"
+BACKUP_ROOT="${BACKUP_ROOT:-/opt/njudilab/backups}"
+FROM_DIR=""
+
+COMPOSE=(docker compose -p "${PROJECT}" -f docker-compose.yml)
+
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
+die() { printf '错误: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+  exit 1
+}
+
+parse_args() {
+  local action="${1:-}"
+  shift || true
+  case "${action}" in
+    backup | restore) COMMAND="${action}" ;;
+    *) usage ;;
+  esac
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --deploy-dir) DEPLOY_DIR="${2:?缺少目录}"; shift 2 ;;
+      --backup-dir) BACKUP_ROOT="${2:?缺少目录}"; shift 2 ;;
+      --from) FROM_DIR="${2:?缺少目录}"; shift 2 ;;
+      *) die "未知参数 $1" ;;
+    esac
+  done
+  DEPLOY_DIR="$(cd "${DEPLOY_DIR}" 2>/dev/null && pwd)" || die "部署目录不存在：${DEPLOY_DIR}"
+  [[ -f "${DEPLOY_DIR}/docker-compose.yml" && -f "${DEPLOY_DIR}/.env" ]] ||
+    die "部署目录缺少 docker-compose.yml 或 .env：${DEPLOY_DIR}"
+}
+
+# env_value 读取 .env 中的键（不 source，避免执行任意内容）。
+env_value() {
+  local key="$1" default="$2" value
+  value="$(grep -E "^${key}=" "${DEPLOY_DIR}/.env" | tail -n1 | cut -d= -f2- || true)"
+  printf '%s' "${value:-${default}}"
+}
+
+init_db_vars() {
+  DB_USER="$(env_value POSTGRES_USER njudilab)"
+  DB_NAME="$(env_value POSTGRES_DB njudilab)"
+  DB_PASSWORD="$(env_value POSTGRES_PASSWORD "")"
+  CREDENTIAL_KEY="$(env_value CREDENTIAL_ENC_KEY "")"
+  [[ -n "${CREDENTIAL_KEY}" ]] || die ".env 未配置 CREDENTIAL_ENC_KEY，恢复后将无法解密历史凭据"
+}
+
+# compose 在部署目录内执行，确保读到同一份 .env 与相对路径。
+compose() { (cd "${DEPLOY_DIR}" && "${COMPOSE[@]}" "$@"); }
+
+# files_volume 通过 Compose 标签定位 /data/files 对应的命名卷。
+files_volume() {
+  local volume
+  volume="$(docker volume ls -q \
+    --filter "label=com.docker.compose.project=${PROJECT}" \
+    --filter "label=com.docker.compose.volume=files")"
+  [[ -n "${volume}" ]] || die "未找到 Compose 项目 ${PROJECT} 的 files 数据卷"
+  printf '%s' "${volume}"
+}
+
+wait_postgres_healthy() {
+  local i
+  for i in $(seq 1 60); do
+    if compose exec -T postgres pg_isready -U "${DB_USER}" -d "${DB_NAME}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  die "PostgreSQL 未能进入健康状态"
+}
+
+backend_running() {
+  [[ -n "$(compose ps --status running -q backend || true)" ]]
+}
+
+# 停写窗口：停止 backend 并确认已退出，PostgreSQL 保持运行。
+stop_backend() {
+  if ! backend_running; then
+    BACKEND_WAS_RUNNING=0
+    log "backend 未运行，直接进入一致性快照"
+    return 0
+  fi
+  BACKEND_WAS_RUNNING=1
+  log "停止 backend 以进入短暂停写窗口"
+  compose stop backend >/dev/null
+  [[ -z "$(compose ps --status running -q backend || true)" ]] || die "backend 未能正常退出"
+}
+
+start_backend() {
+  [[ "${BACKEND_WAS_RUNNING}" == "1" ]] || return 0
+  log "恢复 backend 运行"
+  compose start backend >/dev/null
+}
+
+# dump_database 输出自定义格式备份到标准输出（供重定向落盘与校验）。
+dump_database() {
+  compose exec -T postgres pg_dump -U "${DB_USER}" -d "${DB_NAME}" -Fc --no-owner
+}
+
+# 校验 dump 可被 pg_restore 读取，避免把不完整备份当成功。
+validate_dump() {
+  compose exec -T postgres pg_restore -l >/dev/null
+}
+
+# archive_files 归档整个 files 卷（tar.gz 到标准输出）。
+archive_files() {
+  docker run --rm -v "$(files_volume):/data:ro" alpine:3.20 tar -czf - -C /data .
+}
+
+# extract_files 把归档解压进 files 卷（先清空，仅用于空环境恢复）。
+extract_files() {
+  local archive="$1"
+  docker run --rm -i -v "$(files_volume):/data" alpine:3.20 \
+    sh -c 'rm -rf /data/* && tar -xzf - -C /data' <"${archive}"
+}
+
+# volume_entry_count 统计 files 卷内的条目数，用于拒绝覆盖已有数据。
+volume_entry_count() {
+  docker run --rm -v "$(files_volume):/data:ro" alpine:3.20 \
+    sh -c 'find /data -mindepth 1 | wc -l'
+}
+
+database_table_count() {
+  compose exec -T postgres psql -U "${DB_USER}" -d "${DB_NAME}" -tAc \
+    "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'"
+}
+
+backup() {
+  [[ ${EUID} -eq 0 || -w "${BACKUP_ROOT%/*}" || -w "${BACKUP_ROOT}" ]] || true
+  local stamp target
+  stamp="$(date '+%Y%m%d-%H%M%S')"
+  target="${BACKUP_ROOT}/${stamp}"
+  mkdir -p "${target}"
+  chmod 700 "${target}"
+  log "备份目录：${target}（CREDENTIAL_ENC_KEY 不在备份内，请单独保管）"
+
+  BACKEND_WAS_RUNNING=0
+  trap 'start_backend' EXIT
+  stop_backend
+  wait_postgres_healthy
+
+  log "导出 PostgreSQL 逻辑备份"
+  dump_database >"${target}/db.dump"
+  [[ -s "${target}/db.dump" ]] || die "数据库备份为空"
+  validate_dump <"${target}/db.dump" || die "数据库备份无法被 pg_restore 读取"
+
+  log "归档 /data/files 数据卷"
+  archive_files >"${target}/files.tar.gz"
+  [[ -s "${target}/files.tar.gz" ]] || die "文件卷归档为空"
+
+  (cd "${target}" && sha256sum db.dump files.tar.gz >SHA256SUMS)
+  log "备份完成，校验和已写入 SHA256SUMS"
+  trap - EXIT
+  start_backend
+}
+
+restore() {
+  [[ -n "${FROM_DIR}" ]] || die "restore 需要 --from <备份目录>"
+  FROM_DIR="$(cd "${FROM_DIR}" && pwd)" || die "备份目录不存在：${FROM_DIR}"
+  local db_dump="${FROM_DIR}/db.dump" files_tar="${FROM_DIR}/files.tar.gz"
+  [[ -f "${db_dump}" && -f "${files_tar}" && -f "${FROM_DIR}/SHA256SUMS" ]] ||
+    die "备份目录不完整（需 db.dump、files.tar.gz、SHA256SUMS）"
+  (cd "${FROM_DIR}" && sha256sum -c SHA256SUMS >/dev/null) || die "备份校验失败，拒绝恢复"
+
+  log "仅启动 PostgreSQL 并在健康后执行恢复"
+  compose up -d postgres >/dev/null
+  wait_postgres_healthy
+
+  local tables volume_entries
+  tables="$(database_table_count)"
+  volume_entries="$(volume_entry_count)"
+  [[ "${tables}" == "0" ]] || die "数据库已有 ${tables} 张表，拒绝覆盖（请使用干净空环境）"
+  [[ "${volume_entries}" == "0" ]] || die "files 卷已有 ${volume_entries} 个条目，拒绝覆盖（请使用干净空环境）"
+
+  log "恢复 PostgreSQL"
+  if ! compose exec -T postgres pg_restore -U "${DB_USER}" -d "${DB_NAME}" --no-owner <"${db_dump}"; then
+    die "数据库恢复失败，应用服务保持停止以便排查"
+  fi
+  log "恢复 /data/files"
+  if ! extract_files "${files_tar}"; then
+    die "文件卷恢复失败，应用服务保持停止以便排查"
+  fi
+
+  log "启动应用服务（backend 迁移与初始化在恢复完成后才执行）"
+  compose up -d backend >/dev/null
+  compose up -d nginx >/dev/null
+  log "恢复完成：请按 docs/deployment.md『恢复后验证』核对数据、文件与凭据解密"
+}
+
+main() {
+  parse_args "$@"
+  command -v docker >/dev/null 2>&1 || die "未找到 docker"
+  docker compose version >/dev/null 2>&1 || die "未找到 docker compose 插件"
+  init_db_vars
+  case "${COMMAND}" in
+    backup) backup ;;
+    restore) restore ;;
+  esac
+}
+
+main "$@"
