@@ -99,7 +99,7 @@
    docker compose -p deploy logs -f backend    # 观察迁移与首个管理员引导
    ```
 
-5. 健康判据：`curl -fsS http://127.0.0.1/` 返回前端页面；`docker compose -p deploy exec postgres pg_isready -U njudilab` 返回 accepting connections。
+5. 健康判据：`curl -fsS http://127.0.0.1/` 返回前端页面；`docker compose -p deploy exec postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'` 返回 accepting connections。
 
 ## 三、日常运维
 
@@ -154,7 +154,9 @@
 1. 停止 backend 并确认退出（PostgreSQL 保持运行），进入停写窗口；
 2. 同一窗口内 `pg_dump -Fc` 导出数据库 + 归档 `deploy_files` 卷为 `files.tar.gz`；
 3. 用 `pg_restore -l` 校验 dump 可读，再写 `SHA256SUMS`（两份文件同时成功才算成功）；
-4. 无论成功或失败，恢复 backend 原运行状态。
+4. 无论成功或失败，恢复 backend 原运行状态（原本未运行则保持停止）。
+5. 退出码语义：备份数据不完整 → 清理本次目录并返回非零；备份数据完整但 backend 恢复失败 →
+   **保留有效备份**并返回非零，按提示手动执行 `docker compose -p deploy start backend`。
 
 **独立密钥保管**：`CREDENTIAL_ENC_KEY` 不在备份包内，也不打印到日志。请离线保存（例如密码管理器 +
 纸质封存），恢复时必须使用同一密钥，否则历史 SSH/ClickHouse 凭据无法解密。
@@ -187,16 +189,16 @@ docker compose -p deploy up -d postgres            # 可选：提前拉起空库
 ```bash
 bash -n deploy/scripts/backup_restore.sh
 deploy/scripts/test_backup_restore.sh   # 假 docker 桩：停写顺序、失败清理、损坏备份、
-                                        # 库/卷非空拒绝、缺卷补建、无标签卷、文件数不一致等 28 项断言
+                                        # 库/卷非空拒绝、缺卷补建、无标签卷、文件数不一致等 52 项断言
 ```
 
 ### 5.4 恢复后验证
 
 ```bash
 # 数据库记录与成绩快照
-docker compose -p deploy exec postgres psql -U njudilab -d njudilab \
+docker compose -p deploy exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
   -c "SELECT count(*) FROM users" -c "SELECT count(*) FROM submissions" \
-  -c "SELECT count(*) FROM submissions WHERE is_final AND reviewed_at IS NOT NULL"
+  -c "SELECT count(*) FROM submissions WHERE is_final AND reviewed_at IS NOT NULL"'
 
 # 文件数量（备份目录内 files.count 记录了基线，恢复脚本已自动校验一致）与抽样校验和
 docker run --rm -v deploy_files:/data:ro alpine:3.20 sh -c 'find /data -type f | wc -l'
