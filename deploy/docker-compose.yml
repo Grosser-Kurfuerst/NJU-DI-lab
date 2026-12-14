@@ -1,3 +1,7 @@
+# 生产编排：postgres + backend + nginx 三服务，默认只把 PostgreSQL 绑定到回环地址。
+# 项目名固定为 deploy，便于 backup_restore.sh 按 `-p deploy` 定位数据卷。
+name: deploy
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -7,7 +11,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-test_pass_change_me}
       POSTGRES_DB: ${POSTGRES_DB:-njudilab_test}
     ports:
-      - "5432:5432"
+      # 默认仅本机可连；需要从开发机直连测试库时显式设置 POSTGRES_BIND_ADDR=0.0.0.0
+      - "${POSTGRES_BIND_ADDR:-127.0.0.1}:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -41,12 +46,21 @@ services:
       KAFKA_ADDR: ${KAFKA_ADDR:-192.168.0.216:9092}
       DATASOURCE_PROBE_INTERVAL_SEC: ${DATASOURCE_PROBE_INTERVAL_SEC:-30}
       NJU_SSO_ENABLED: ${NJU_SSO_ENABLED:-false}
+      JUDGE_WORKERS: ${JUDGE_WORKERS:-6}
     volumes:
       - files:/data/files
       - ${DOCKER_CERT_DIR:-./docker-certs}:/data/docker-certs:ro
     depends_on:
       postgres:
         condition: service_healthy
+    # 后端优雅停机为「取消 Worker → HTTP Shutdown(10s) → Worker Wait → 关库」，
+    # 宽限时间需覆盖该链路，避免 docker stop 时被 SIGKILL 打断终态写回。
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8080"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   nginx:
     build:
@@ -56,7 +70,8 @@ services:
     ports:
       - "80:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   pgdata:
