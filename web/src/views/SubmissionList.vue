@@ -163,13 +163,6 @@ function pending(record: SubmissionRecord) {
   return isPendingStatus(record.test_status)
 }
 
-/** 个人成绩按实验索引，独立于本组提交是否已批阅。 */
-const gradeByExperiment = computed(() => {
-  const map = new Map<number, MyGrade>()
-  for (const grade of myGrades.value) map.set(grade.experiment_id, grade)
-  return map
-})
-
 function gradeText(grade: MyGrade) {
   return grade.final_score === null ? '未评分' : `${grade.final_score}`
 }
@@ -250,11 +243,14 @@ onMounted(load)
             <div class="sub-meta">{{ scoreOf(row).note }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="评阅" width="170">
+        <el-table-column label="本版批阅" width="190">
           <template #default="{ row }">
             <template v-if="row.reviewed_at">
-              <div class="tabular score-main">{{ row.my_final_score ?? '-' }}</div>
+              <el-tag size="small" type="success" effect="plain">已批阅</el-tag>
               <div v-if="row.review_comment" class="sub-meta">{{ row.review_comment }}</div>
+              <div class="sub-meta tabular">
+                固化客观分 {{ row.graded_auto_score ?? '-' }} · 主观分 {{ row.manual_score ?? '-' }}
+              </div>
             </template>
             <span v-else class="muted">未批阅</span>
           </template>
