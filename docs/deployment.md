@@ -33,18 +33,41 @@
    ```bash
    cd /opt/njudilab/deploy
    cp .env.example .env && chmod 600 .env
-   echo "POSTGRES_PASSWORD=$(openssl rand -base64 24)"
+   # 数据库/管理员密码用十六进制：Base64 含 / + # 会破坏 DB_DSN 的 URL 解析
+   echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
    echo "JWT_SECRET=$(openssl rand -hex 32)"
    echo "CREDENTIAL_ENC_KEY=$(openssl rand -base64 32)"   # 必须解码为 32 字节
    ```
 
-   `DB_DSN` 中的密码必须与 `POSTGRES_PASSWORD` 一致；`INIT_ADMIN_PASSWORD` 为首个管理员密码，仅空库首次启动生效。
+   `DB_DSN` 中的密码必须与 `POSTGRES_PASSWORD` 逐字一致（URL 中的特殊字符需百分号编码，建议直接用十六进制）；
+   `INIT_ADMIN_PASSWORD` 为首个管理员密码，仅空库首次启动生效。
 
-2. 必填变量：`JWT_SECRET`（≥32 字节）、`CREDENTIAL_ENC_KEY`（Base64 32 字节）、`DB_DSN`。
+2. 部署前自检（占位符清零、密码一致、密钥可解码）：
+
+   ```bash
+   grep -n '<' .env || echo "占位符已全部替换"
+   python3 - <<'PY'
+   import base64, os, re, urllib.parse
+   env = dict(
+       line.split('=', 1) for line in open('.env').read().splitlines()
+       if line and not line.startswith('#')
+   )
+   pw = env['POSTGRES_PASSWORD']
+   dsn = env['DB_DSN']
+   assert pw not in ('', 'test_pass_change_me'), '仍是弱密码'
+   assert urllib.parse.urlparse(dsn).password == pw, 'DB_DSN 密码与 POSTGRES_PASSWORD 不一致'
+   assert len(base64.b64decode(env['CREDENTIAL_ENC_KEY'])) == 32, 'CREDENTIAL_ENC_KEY 不是 32 字节'
+   assert len(env['JWT_SECRET']) >= 32, 'JWT_SECRET 少于 32 字节'
+   print('环境变量自检通过')
+   PY
+   ```
+
+3. 必填变量：`JWT_SECRET`（≥32 字节）、`CREDENTIAL_ENC_KEY`（Base64 32 字节）、`DB_DSN`。
    可选变量：`JUDGE_WORKERS`（默认 6，取值 1~32）、`POSTGRES_BIND_ADDR`（默认 `127.0.0.1`）、
    `DOCKER_CERT_DIR`、`GROUP_MAX_MEMBERS`、`MAX_MANAGED_GROUP_NO`、`HIVE_ADDR`/`KAFKA_ADDR`。
 
-3. 构建与启动（4C4G 测试机请串行构建，避免同时编译 Go 与 Vite 触发 OOM）：
+4. 构建与启动（4C4G 测试机请串行构建，避免同时编译 Go 与 Vite 触发 OOM；离线中心机需预拉
+   `postgres:16-alpine`、`nginx:1.27-alpine`、`alpine:3.20` 与构建基础镜像）：
 
    ```bash
    docker compose -p deploy build backend
@@ -54,7 +77,7 @@
    docker compose -p deploy logs -f backend    # 观察迁移与首个管理员引导
    ```
 
-4. 健康判据：`curl -fsS http://127.0.0.1/` 返回前端页面；`docker compose -p deploy exec postgres pg_isready -U njudilab` 返回 accepting connections。
+5. 健康判据：`curl -fsS http://127.0.0.1/` 返回前端页面；`docker compose -p deploy exec postgres pg_isready -U njudilab` 返回 accepting connections。
 
 ## 三、日常运维
 
@@ -94,7 +117,9 @@
 ## 五、备份与恢复
 
 前置：`deploy/scripts/backup_restore.sh` 依赖中心机已安装 Docker + Compose v2，默认读取
-`/opt/njudilab/deploy/.env`，备份写入 `/opt/njudilab/backups/<时间戳>/`。
+`/opt/njudilab/deploy/.env`，备份写入 `/opt/njudilab/backups/<时间戳>/`。脚本使用 `alpine:3.20`
+镜像归档文件卷，离线中心机需预先 `docker pull alpine:3.20`。备份目录包含
+`db.dump`、`files.tar.gz`、`files.count`（文件数基线）与 `SHA256SUMS`。
 
 ### 5.1 备份（短暂停写）
 
@@ -135,15 +160,18 @@ docker compose -p deploy exec postgres psql -U njudilab -d njudilab \
   -c "SELECT count(*) FROM users" -c "SELECT count(*) FROM submissions" \
   -c "SELECT count(*) FROM submissions WHERE is_final AND reviewed_at IS NOT NULL"
 
-# 文件数量与抽样校验和（与备份前记录的清单比对）
+# 文件数量（备份目录内 files.count 记录了基线，恢复脚本已自动校验一致）与抽样校验和
 docker run --rm -v deploy_files:/data:ro alpine:3.20 sh -c 'find /data -type f | wc -l'
 docker run --rm -v deploy_files:/data:ro alpine:3.20 sh -c 'find /data -type f | sort | head -5 | xargs sha256sum'
 
-# 凭据解密验证：以管理员登录后调用受控接口，确认历史 SSH/ClickHouse 凭据可用
-curl -fsS -X POST http://127.0.0.1/api/auth/login \
+# 凭据解密验证（必须用对应角色）：
+#   · 学生账号 GET /api/env/my 返回解密后的 SSH 密码与端口，确认历史环境凭据可解密；
+#   · 管理员账号 GET /api/admin/hosts/:id/environments 查看托管环境；
+#   · 学生端 ClickHouse 凭据：重新提交一次在线作业并触发预检，确认可连通。
+TOKEN=$(curl -fsS -X POST http://127.0.0.1/api/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"student_id":"admin001","password":"<管理员密码>"}'
-# 用返回的 token 访问 GET /api/env/my（学生）或管理端宿主机/环境接口，确认凭据解密无报错
+  -d '{"student_id":"<组内学生学号>","password":"<该学生密码>"}' | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1/api/env/my
 
 # 页面可用性
 curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
@@ -163,10 +191,10 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
 
 | 检查项 | 要求 |
 | --- | --- |
-| 系统 | Debian 13 / Ubuntu 22.04+，Docker 26+ 与 Compose v2 |
+| 系统 | 现场既定发行版（BigCloud Euler 21.10）+ Docker ≥24.0.6 + Compose v2，`iptables-legacy` 可用 |
 | 参数 | `CENTER_IP`（中心机内网 IP）、`DATA_SOURCE_IP`（默认 192.168.0.216）、`MIRROR_IP` |
 | 网络 | `lab_net` 网段 `192.168.240.0/22` 且 `enable_icc=false`（容器互 ping 不通） |
-| 端口 | 每组 `base = 20000 + group_no*20`，放行 `base+0~2` 与 `base+3`；禁止对公网开放 `2376` |
+| 端口 | 每组 `base = 20000 + group_no*20`，对外放行 `base+0~19`（锁定槽位 SSH/CH-HTTP/CH-TCP 为 `base+0~2`，学生自定义槽位 `base+3~19`），现场总放行段 `20020~21500`；放行由外层安全组承担，`init_host.sh` 只做 `2376` 白名单与容器子网阻断 |
 | 目录 | `/data/lab_groups`（700）、`/data/public_pkgs`、`/data/gateway`（网关容器挂载） |
 | 网关 | 单实例 `lab-stream-gateway`（host 网络），`/data/gateway/current` 指向 v0 起始版本 |
 | 凭据 | 中心机 `DOCKER_CERT_DIR` 下对应宿主机 TLS 证书，宿主机 `2376` 仅白名单中心机 |

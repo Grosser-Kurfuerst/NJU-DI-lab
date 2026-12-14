@@ -42,6 +42,8 @@
 
 ```dotenv
 # 数据库连接（开发期指向测试机暴露的 PG 端口；Compose 内部用服务名 postgres:5432）
+# 测试机需放开绑定（生产默认 127.0.0.1），详见 docs/deployment.md §四
+POSTGRES_BIND_ADDR=0.0.0.0
 DB_DSN=postgres://njudilab:test_pass_change_me@<TEST_HOST_IP>:5432/njudilab_test?sslmode=disable
 
 # 认证与首个管理员引导
@@ -121,10 +123,12 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
    export JWT_SECRET="$(openssl rand -hex 32)"
    export CREDENTIAL_ENC_KEY="$(openssl rand -base64 32)"
    export DOCKER_TLS_TIMEOUT_SEC=10 MAX_MANAGED_GROUP_NO=70   # 按现场放行端口段调整
-   docker compose -f deploy/docker-compose.yml build backend
-   docker compose -f deploy/docker-compose.yml build nginx
-   docker compose -f deploy/docker-compose.yml up -d
-   docker compose -f deploy/docker-compose.yml ps
+   # 测试机需要外部直连 PG 时显式放开绑定（生产默认仅 127.0.0.1，见 docs/deployment.md §四）
+   export POSTGRES_BIND_ADDR=0.0.0.0
+   docker compose -p deploy -f deploy/docker-compose.yml build backend
+   docker compose -p deploy -f deploy/docker-compose.yml build nginx
+   docker compose -p deploy -f deploy/docker-compose.yml up -d
+   docker compose -p deploy -f deploy/docker-compose.yml ps
    ```
 2. **命令行边界核查（经 Nginx 入口请求）**：
    ```bash

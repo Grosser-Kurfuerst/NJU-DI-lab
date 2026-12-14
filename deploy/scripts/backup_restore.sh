@@ -54,22 +54,41 @@ env_value() {
 init_db_vars() {
   DB_USER="$(env_value POSTGRES_USER njudilab)"
   DB_NAME="$(env_value POSTGRES_DB njudilab)"
-  DB_PASSWORD="$(env_value POSTGRES_PASSWORD "")"
-  CREDENTIAL_KEY="$(env_value CREDENTIAL_ENC_KEY "")"
-  [[ -n "${CREDENTIAL_KEY}" ]] || die ".env 未配置 CREDENTIAL_ENC_KEY，恢复后将无法解密历史凭据"
+}
+
+# require_credential_key 在恢复前确认独立密钥存在：恢复后必须用它解密历史凭据。
+require_credential_key() {
+  [[ -n "$(env_value CREDENTIAL_ENC_KEY "")" ]] ||
+    die ".env 未配置 CREDENTIAL_ENC_KEY，恢复后将无法解密历史 SSH/ClickHouse 凭据"
 }
 
 # compose 在部署目录内执行，确保读到同一份 .env 与相对路径。
 compose() { (cd "${DEPLOY_DIR}" && "${COMPOSE[@]}" "$@"); }
 
-# files_volume 通过 Compose 标签定位 /data/files 对应的命名卷。
+# files_volume 通过 Compose 标签定位 /data/files 对应的命名卷（不存在时输出空串）。
 files_volume() {
-  local volume
-  volume="$(docker volume ls -q \
+  docker volume ls -q \
     --filter "label=com.docker.compose.project=${PROJECT}" \
-    --filter "label=com.docker.compose.volume=files")"
+    --filter "label=com.docker.compose.volume=files"
+}
+
+# require_files_volume 返回卷名，不存在则报错。
+require_files_volume() {
+  local volume
+  volume="$(files_volume)"
   [[ -n "${volume}" ]] || die "未找到 Compose 项目 ${PROJECT} 的 files 数据卷"
   printf '%s' "${volume}"
+}
+
+# ensure_files_volume 在干净环境（down -v 后）先按 Compose 命名约定补建数据卷：
+# `up -d postgres` 只创建 postgres 自身依赖的卷，不会为未启动的 backend 建 files 卷。
+ensure_files_volume() {
+  [[ -z "$(files_volume)" ]] || return 0
+  log "files 数据卷不存在，按 Compose 约定创建 ${PROJECT}_files"
+  docker volume create \
+    --label "com.docker.compose.project=${PROJECT}" \
+    --label "com.docker.compose.volume=files" \
+    "${PROJECT}_files" >/dev/null
 }
 
 wait_postgres_healthy() {
@@ -101,7 +120,8 @@ stop_backend() {
 }
 
 start_backend() {
-  [[ "${BACKEND_WAS_RUNNING}" == "1" ]] || return 0
+  [[ "${BACKEND_WAS_RUNNING}" == "1" && "${BACKEND_STARTED}" != "1" ]] || return 0
+  BACKEND_STARTED=1
   log "恢复 backend 运行"
   compose start backend >/dev/null
 }
@@ -118,20 +138,26 @@ validate_dump() {
 
 # archive_files 归档整个 files 卷（tar.gz 到标准输出）。
 archive_files() {
-  docker run --rm -v "$(files_volume):/data:ro" alpine:3.20 tar -czf - -C /data .
+  docker run --rm -v "$(require_files_volume):/data:ro" alpine:3.20 tar -czf - -C /data .
 }
 
 # extract_files 把归档解压进 files 卷（先清空，仅用于空环境恢复）。
 extract_files() {
   local archive="$1"
-  docker run --rm -i -v "$(files_volume):/data" alpine:3.20 \
+  docker run --rm -i -v "$(require_files_volume):/data" alpine:3.20 \
     sh -c 'rm -rf /data/* && tar -xzf - -C /data' <"${archive}"
 }
 
 # volume_entry_count 统计 files 卷内的条目数，用于拒绝覆盖已有数据。
 volume_entry_count() {
-  docker run --rm -v "$(files_volume):/data:ro" alpine:3.20 \
+  docker run --rm -v "$(require_files_volume):/data:ro" alpine:3.20 \
     sh -c 'find /data -mindepth 1 | wc -l'
+}
+
+# volume_file_count 统计 files 卷内普通文件数，用于恢复后与备份基线比对。
+volume_file_count() {
+  docker run --rm -v "$(require_files_volume):/data:ro" alpine:3.20 \
+    sh -c 'find /data -type f | wc -l'
 }
 
 database_table_count() {
@@ -140,7 +166,6 @@ database_table_count() {
 }
 
 backup() {
-  [[ ${EUID} -eq 0 || -w "${BACKUP_ROOT%/*}" || -w "${BACKUP_ROOT}" ]] || true
   local stamp target
   stamp="$(date '+%Y%m%d-%H%M%S')"
   target="${BACKUP_ROOT}/${stamp}"
@@ -149,7 +174,10 @@ backup() {
   log "备份目录：${target}（CREDENTIAL_ENC_KEY 不在备份内，请单独保管）"
 
   BACKEND_WAS_RUNNING=0
-  trap 'start_backend' EXIT
+  BACKEND_STARTED=0
+  BACKUP_TARGET="${target}"
+  BACKUP_OK=0
+  trap 'backup_exit' EXIT
   stop_backend
   wait_postgres_healthy
 
@@ -161,10 +189,19 @@ backup() {
   log "归档 /data/files 数据卷"
   archive_files >"${target}/files.tar.gz"
   [[ -s "${target}/files.tar.gz" ]] || die "文件卷归档为空"
+  tar -tzf "${target}/files.tar.gz" | grep -v '/$' | wc -l >"${target}/files.count"
 
-  (cd "${target}" && sha256sum db.dump files.tar.gz >SHA256SUMS)
-  log "备份完成，校验和已写入 SHA256SUMS"
-  trap - EXIT
+  (cd "${target}" && sha256sum db.dump files.tar.gz files.count >SHA256SUMS)
+  BACKUP_OK=1
+  log "备份完成：$(cat "${target}/files.count") 个文件，校验和已写入 SHA256SUMS"
+}
+
+# backup_exit 保证备份结束（成功或失败）后恢复 backend，并清理失败产物。
+backup_exit() {
+  if [[ ${BACKUP_OK} -ne 1 ]]; then
+    log "备份失败，清理不完整产物"
+    rm -rf "${BACKUP_TARGET}"
+  fi
   start_backend
 }
 
@@ -173,12 +210,14 @@ restore() {
   FROM_DIR="$(cd "${FROM_DIR}" && pwd)" || die "备份目录不存在：${FROM_DIR}"
   local db_dump="${FROM_DIR}/db.dump" files_tar="${FROM_DIR}/files.tar.gz"
   [[ -f "${db_dump}" && -f "${files_tar}" && -f "${FROM_DIR}/SHA256SUMS" ]] ||
-    die "备份目录不完整（需 db.dump、files.tar.gz、SHA256SUMS）"
+    die "备份目录不完整（需 db.dump、files.tar.gz、SHA256SUMS、files.count）"
   (cd "${FROM_DIR}" && sha256sum -c SHA256SUMS >/dev/null) || die "备份校验失败，拒绝恢复"
 
+  require_credential_key
   log "仅启动 PostgreSQL 并在健康后执行恢复"
   compose up -d postgres >/dev/null
   wait_postgres_healthy
+  ensure_files_volume
 
   local tables volume_entries
   tables="$(database_table_count)"
@@ -194,10 +233,18 @@ restore() {
   if ! extract_files "${files_tar}"; then
     die "文件卷恢复失败，应用服务保持停止以便排查"
   fi
+  local expected_files restored_files
+  expected_files="$(cat "${FROM_DIR}/files.count" 2>/dev/null || echo "")"
+  if [[ -n "${expected_files}" ]]; then
+    restored_files="$(volume_file_count)"
+    [[ "${restored_files}" == "${expected_files}" ]] ||
+      die "文件卷恢复条目数不一致（期望 ${expected_files}，实际 ${restored_files}），应用保持停止"
+  fi
 
   log "启动应用服务（backend 迁移与初始化在恢复完成后才执行）"
-  compose up -d backend >/dev/null
-  compose up -d nginx >/dev/null
+  if ! compose up -d backend >/dev/null || ! compose up -d nginx >/dev/null; then
+    die "数据已恢复，但应用服务启动失败（请检查 healthcheck 与 logs），不要重复执行 restore"
+  fi
   log "恢复完成：请按 docs/deployment.md『恢复后验证』核对数据、文件与凭据解密"
 }
 
