@@ -51,11 +51,6 @@ env_value() {
   printf '%s' "${value:-${default}}"
 }
 
-init_db_vars() {
-  DB_USER="$(env_value POSTGRES_USER njudilab)"
-  DB_NAME="$(env_value POSTGRES_DB njudilab)"
-}
-
 # require_credential_key 在恢复前确认独立密钥存在：恢复后必须用它解密历史凭据。
 require_credential_key() {
   [[ -n "$(env_value CREDENTIAL_ENC_KEY "")" ]] ||
@@ -94,10 +89,12 @@ ensure_files_volume() {
     die "${PROJECT}_files 已存在但缺少 Compose 标签，请确认该卷为空后手动删除（或改用带标签的同名卷）再重试"
 }
 
+# 数据库相关命令一律在 PostgreSQL 容器内执行，直接复用容器实际生效的
+# POSTGRES_USER / POSTGRES_DB，避免主机侧重复解析 .env 与默认值不一致（不读取、不输出密码）。
 wait_postgres_healthy() {
   local i
   for i in $(seq 1 60); do
-    if compose exec -T postgres pg_isready -U "${DB_USER}" -d "${DB_NAME}" >/dev/null 2>&1; then
+    if compose exec -T postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; then
       return 0
     fi
     sleep 2
@@ -105,39 +102,67 @@ wait_postgres_healthy() {
   die "PostgreSQL 未能进入健康状态"
 }
 
-backend_running() {
-  [[ -n "$(compose ps --status running -q backend || true)" ]]
+# backend_state 输出 running / stopped；docker compose ps 执行失败时返回非零（绝不吞错）。
+backend_state() {
+  local out
+  out="$(compose ps --status running -q backend)" || return 1
+  if [[ -n "${out}" ]]; then
+    printf 'running'
+  else
+    printf 'stopped'
+  fi
+}
+
+# resolve_backend_state 明确区分运行 / 未运行 / 查询失败，查询失败立即终止备份。
+resolve_backend_state() {
+  local state
+  if ! state="$(backend_state)"; then
+    die "无法查询 backend 运行状态（docker compose ps 执行失败），已中止备份，未执行数据库与文件归档"
+  fi
+  case "${state}" in
+    running) BACKEND_WAS_RUNNING=1 ;;
+    stopped) BACKEND_WAS_RUNNING=0 ;;
+    *) die "backend 状态未知（${state}），已中止备份" ;;
+  esac
+  log "backend 当前状态：${state}"
 }
 
 # 停写窗口：停止 backend 并确认已退出，PostgreSQL 保持运行。
 stop_backend() {
-  if ! backend_running; then
-    BACKEND_WAS_RUNNING=0
-    log "backend 未运行，直接进入一致性快照"
+  if [[ "${BACKEND_WAS_RUNNING}" != "1" ]]; then
+    log "backend 原本未运行，直接进入一致性快照（结束后不会自动启动）"
     return 0
   fi
-  BACKEND_WAS_RUNNING=1
   log "停止 backend 以进入短暂停写窗口"
-  compose stop backend >/dev/null
-  [[ -z "$(compose ps --status running -q backend || true)" ]] || die "backend 未能正常退出"
+  compose stop backend >/dev/null || die "停止 backend 失败，已中止备份"
+  local state
+  if ! state="$(backend_state)"; then
+    die "停止后无法复核 backend 状态（docker compose ps 执行失败），已中止备份"
+  fi
+  [[ "${state}" == "stopped" ]] ||
+    die "backend 停止后仍在运行，已中止备份（避免不一致快照）"
 }
 
+# start_backend 只在备份前确实运行时尝试一次；失败由调用方决定退出码，避免 trap 重复启动。
 start_backend() {
   [[ "${BACKEND_WAS_RUNNING}" == "1" && "${BACKEND_STARTED}" != "1" ]] || return 0
   BACKEND_STARTED=1
   log "恢复 backend 运行"
-  compose start backend >/dev/null ||
+  if ! compose start backend >/dev/null; then
     printf '警告：backend 启动失败，请手动执行 docker compose -p %s start backend\n' "${PROJECT}" >&2
+    return 1
+  fi
+  return 0
 }
 
 # dump_database 输出自定义格式备份到标准输出（供重定向落盘与校验）。
 dump_database() {
-  compose exec -T postgres pg_dump -U "${DB_USER}" -d "${DB_NAME}" -Fc --no-owner
+  compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --no-owner'
 }
 
 # 校验 dump 可被 pg_restore 读取，避免把不完整备份当成功。
 validate_dump() {
-  compose exec -T postgres pg_restore -l >/dev/null
+  compose exec -T postgres sh -c 'pg_restore -l' >/dev/null
 }
 
 # archive_files 归档整个 files 卷（tar.gz 到标准输出）。
@@ -165,23 +190,30 @@ volume_file_count() {
 }
 
 database_table_count() {
-  compose exec -T postgres psql -U "${DB_USER}" -d "${DB_NAME}" -tAc \
-    "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'"
+  compose exec -T postgres sh -c \
+    "psql -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -tAc \"SELECT count(*) FROM information_schema.tables WHERE table_schema='public'\""
 }
 
 backup() {
   local stamp target
+  # 状态与产物哨兵先就绪，保证中途失败时 trap 能正确清理与复位。
+  BACKEND_WAS_RUNNING=0
+  BACKEND_STARTED=0
+  BACKEND_RESTORE_FAILED=0
+  BACKUP_TARGET=""
+  BACKUP_OK=0
+  trap 'backup_exit' EXIT
+
+  # 任何后续动作之前先确定 backend 状态：查询失败立即终止，不产生快照。
+  resolve_backend_state
+
   stamp="$(date '+%Y%m%d-%H%M%S')"
   target="${BACKUP_ROOT}/${stamp}"
   mkdir -p "${target}"
   chmod 700 "${target}"
+  BACKUP_TARGET="${target}"
   log "备份目录：${target}（CREDENTIAL_ENC_KEY 不在备份内，请单独保管）"
 
-  BACKEND_WAS_RUNNING=0
-  BACKEND_STARTED=0
-  BACKUP_TARGET="${target}"
-  BACKUP_OK=0
-  trap 'backup_exit' EXIT
   stop_backend
   wait_postgres_healthy
 
@@ -197,20 +229,33 @@ backup() {
   volume_file_count >"${target}/files.count"
 
   (cd "${target}" && sha256sum db.dump files.tar.gz files.count >SHA256SUMS)
-  start_backend
-  # 停写窗口结束后再校验归档可读，避免把解包开销放回窗口内。
-  tar -tzf "${target}/files.tar.gz" >/dev/null || die "文件卷归档不可读，备份失败"
   BACKUP_OK=1
+  # 停写窗口结束后再校验归档可读，避免把解包开销放回窗口内。
+  tar -tzf "${target}/files.tar.gz" >/dev/null || { BACKUP_OK=0; die "文件卷归档不可读，备份失败"; }
+  start_backend || BACKEND_RESTORE_FAILED=1
   log "备份完成：$(cat "${target}/files.count") 个文件，校验和已写入 SHA256SUMS"
 }
 
-# backup_exit 保证备份结束（成功或失败）后恢复 backend，并清理失败产物。
+# backup_exit 区分「备份数据是否有效」与「后端是否恢复」：
+# 数据有效则保留备份并仅因 backend 未恢复返回非零；数据无效则清理产物并尽力复位后端。
 backup_exit() {
+  local status=$?
   if [[ ${BACKUP_OK} -ne 1 ]]; then
-    log "备份失败，清理不完整产物"
-    rm -rf "${BACKUP_TARGET}"
+    if [[ -n "${BACKUP_TARGET}" ]]; then
+      log "备份失败，清理不完整产物"
+      rm -rf "${BACKUP_TARGET}"
+    fi
+    if ! start_backend; then
+      printf '警告：备份失败且 backend 恢复失败，请手动执行 docker compose -p %s start backend\n' "${PROJECT}" >&2
+    fi
+    exit $((status == 0 ? 1 : status))
   fi
-  start_backend
+  if [[ ${BACKEND_RESTORE_FAILED} -eq 1 ]]; then
+    printf '错误：备份数据已完成并通过校验（%s），但 backend 恢复失败。\n' "${BACKUP_TARGET}" >&2
+    printf '请手动执行 docker compose -p %s start backend 并检查日志。\n' "${PROJECT}" >&2
+    exit 1
+  fi
+  exit 0
 }
 
 restore() {
@@ -234,7 +279,7 @@ restore() {
   [[ "${volume_entries}" == "0" ]] || die "files 卷已有 ${volume_entries} 个条目，拒绝覆盖（请使用干净空环境）"
 
   log "恢复 PostgreSQL"
-  if ! compose exec -T postgres pg_restore -U "${DB_USER}" -d "${DB_NAME}" --no-owner <"${db_dump}"; then
+  if ! compose exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner' <"${db_dump}"; then
     die "数据库恢复失败，应用服务保持停止以便排查"
   fi
   log "恢复 /data/files"
@@ -260,7 +305,7 @@ main() {
   parse_args "$@"
   command -v docker >/dev/null 2>&1 || die "未找到 docker"
   docker compose version >/dev/null 2>&1 || die "未找到 docker compose 插件"
-  init_db_vars
+  command -v tar >/dev/null 2>&1 || die "未找到 tar（归档校验需要）"
   case "${COMMAND}" in
     backup) backup ;;
     restore) restore ;;

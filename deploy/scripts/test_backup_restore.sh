@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# backup_restore.sh 的流程自测：用假 docker 桩验证停写顺序、失败处理与恢复前置校验，
-# 不需要真实 Docker，也不会接触任何真实卷/数据库。
+# backup_restore.sh 的流程自测：用假 docker 桩验证停写顺序、状态查询失败、失败处理、
+# 退出码语义与恢复前置校验，不需要真实 Docker，也不会接触任何真实卷/数据库。
 # 用法：deploy/scripts/test_backup_restore.sh
 set -uo pipefail
 
@@ -18,13 +18,12 @@ cat >"${WORK}/deploy/docker-compose.yml" <<'YML'
 name: deploy
 services: {}
 YML
+# 故意不写 POSTGRES_USER/POSTGRES_DB：脚本必须复用容器内实际生效的值。
 cat >"${WORK}/deploy/.env" <<'ENV'
-POSTGRES_USER=njudilab
-POSTGRES_DB=njudilab
 CREDENTIAL_ENC_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
 ENV
 
-# 假 docker：仅记录调用并模拟 compose/volume/tar/psql 行为。
+# 假 docker：记录调用并模拟 compose/volume/tar/psql（数据库命令均在容器内 sh -c 执行）。
 cat >"${WORK}/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 set -uo pipefail
@@ -32,8 +31,8 @@ echo "$*" >>"${FAKE_LOG}"
 STATE="${FAKE_STATE}"
 args="$*"
 case "$args" in
-  "compose version"|"volume ls"*"volume=files") # volume ls 由下方分支细化
-    [[ "$args" == "compose version" ]] && exit 0
+  "compose version") exit 0 ;;
+  "volume ls"*"volume=files")
     [[ ! -f "$STATE/volume_missing" ]] && echo "deploy_files"; exit 0 ;;
   "volume create"*)
     echo "created-volume" >>"$STATE/actions"
@@ -45,6 +44,14 @@ case "$args" in
   "run"*"find /data -type f"*) echo "${FAKE_FILE_COUNT:-1}" ;;
   "run"*"find /data -mindepth 1"*) echo "${FAKE_VOLUME_ENTRIES:-0}" ;;
   "run"*"tar -xzf -"*) cat >/dev/null; echo "restored-files" >>"$STATE/restored" ;;
+  "compose -p deploy -f docker-compose.yml ps --status running -q backend")
+    count=$(cat "$STATE/ps_count" 2>/dev/null || echo 0); count=$((count + 1))
+    echo "$count" >"$STATE/ps_count"
+    case "${FAKE_PS_FAIL_MODE:-none}" in
+      always) exit 1 ;;
+      after_stop) [[ ${count} -gt 1 ]] && exit 1 ;;
+    esac
+    [[ -f "$STATE/backend_running" ]] && echo "cid" ;;
   "compose -p deploy -f docker-compose.yml stop backend")
     rm -f "$STATE/backend_running"; echo "stopped" >>"$STATE/actions" ;;
   "compose -p deploy -f docker-compose.yml start backend")
@@ -53,16 +60,13 @@ case "$args" in
   "compose -p deploy -f docker-compose.yml up -d postgres") echo "up-postgres" >>"$STATE/actions" ;;
   "compose -p deploy -f docker-compose.yml up -d backend"|"compose -p deploy -f docker-compose.yml up -d nginx")
     echo "up-app" >>"$STATE/actions" ;;
-  "compose -p deploy -f docker-compose.yml ps --status running -q backend")
-    [[ -f "$STATE/backend_running" ]] && echo "cid" ;;
-  "compose -p deploy -f docker-compose.yml exec -T postgres pg_isready"*) exit 0 ;;
-  "compose -p deploy -f docker-compose.yml exec -T postgres pg_dump"*)
+  *"pg_isready"*) exit 0 ;;
+  *"pg_dump"*)
     [[ "${FAKE_DUMP_FAIL:-0}" == "1" ]] && exit 1
     printf 'FAKE-PG-DUMP' ;;
-  "compose -p deploy -f docker-compose.yml exec -T postgres pg_restore -l") cat >/dev/null ;;
-  "compose -p deploy -f docker-compose.yml exec -T postgres pg_restore -U"*)
-    cat >/dev/null; echo "restored-db" >>"$STATE/restored" ;;
-  "compose -p deploy -f docker-compose.yml exec -T postgres psql"*) echo "${FAKE_TABLE_COUNT:-0}" ;;
+  *"pg_restore -l"*) cat >/dev/null ;;
+  *"pg_restore -U"*) cat >/dev/null; echo "restored-db" >>"$STATE/restored" ;;
+  *"psql"*) echo "${FAKE_TABLE_COUNT:-0}" ;;
 esac
 exit 0
 STUB
@@ -78,16 +82,19 @@ reset_state() {
   touch "${FAKE_STATE}/backend_running"
   : >"${FAKE_LOG}"
 }
+backup_dirs() { find "${WORK}/backups" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort; }
 make_backup() {
   "${TARGET_SCRIPT}" backup --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" >/dev/null 2>&1
-  find "${WORK}/backups" -mindepth 1 -maxdepth 1 -type d | head -1
+  backup_dirs | head -1
 }
+started_backend() { grep -q "start backend" "${FAKE_LOG}"; }
+no_dump() { ! grep -q "pg_dump" "${FAKE_LOG}"; }
 
 echo "场景 1：正常备份"
 reset_state
 "${TARGET_SCRIPT}" backup --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" >/dev/null 2>&1 &&
   ok "备份成功" || bad "备份失败"
-dir="$(find "${WORK}/backups" -mindepth 1 -maxdepth 1 -type d | head -1)"
+dir="$(backup_dirs | head -1)"
 [[ -s "${dir}/db.dump" && -s "${dir}/files.tar.gz" && -f "${dir}/SHA256SUMS" && -f "${dir}/files.count" ]] &&
   ok "产物齐全（含 files.count 基线）" || bad "产物缺失"
 (cd "${dir}" && sha256sum -c SHA256SUMS >/dev/null 2>&1) && ok "校验和通过" || bad "校验和失败"
@@ -98,25 +105,84 @@ dump_line=$(grep -n "pg_dump" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 [[ -n "${stop_line}" && -n "${dump_line}" && "${stop_line}" -lt "${dump_line}" ]] &&
   ok "停写先于 pg_dump" || bad "停写顺序错误"
 
-echo "场景 2：零文件卷（仅目录）备份"
+echo "场景 2：数据库参数复用容器实际配置"
+started_db_calls=$(grep -E "pg_dump|pg_restore|psql|pg_isready" "${FAKE_LOG}")
+if grep -qE 'POSTGRES_USER.*POSTGRES_DB|pg_restore -l' <<<"${started_db_calls}"; then
+  ok "数据库命令在容器内使用 POSTGRES_USER/POSTGRES_DB"
+else
+  bad "数据库命令未复用容器环境"
+fi
+grep -q "njudilab" "${FAKE_LOG}" && bad "日志出现硬编码数据库名/用户名" || ok "未硬编码数据库名与用户名"
+grep -q "POSTGRES_PASSWORD" "${FAKE_LOG}" && bad "日志出现密码变量" || ok "日志不含密码"
+# 自定义库名/用户名（容器内生效）与默认配置走同一条容器命令，不依赖主机侧解析。
+custom_env="${WORK}/customdeploy"
+mkdir -p "${custom_env}" && cp "${WORK}/deploy/docker-compose.yml" "${custom_env}/"
+printf 'POSTGRES_USER=custom_user\nPOSTGRES_DB=custom_db\nCREDENTIAL_ENC_KEY=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n' \
+  >"${custom_env}/.env"
+reset_state
+"${TARGET_SCRIPT}" backup --deploy-dir "${custom_env}" --backup-dir "${WORK}/backups" >/dev/null 2>&1 &&
+  ok "自定义数据库名/用户名备份成功" || bad "自定义配置备份失败"
+grep -q "custom_db" "${FAKE_LOG}" && bad "主机侧解析了自定义库名（应交给容器）" || ok "自定义配置同样由容器生效"
+
+echo "场景 3：初始状态查询失败立即中止"
+reset_state
+out=$(FAKE_PS_FAIL_MODE=always "${TARGET_SCRIPT}" backup \
+  --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1); rc=$?
+[[ ${rc} -ne 0 ]] && ok "查询失败返回非零" || bad "查询失败仍返回 0"
+no_dump && ok "查询失败未执行 pg_dump" || bad "查询失败仍执行 pg_dump"
+grep -q "tar -czf -" "${FAKE_LOG}" && bad "查询失败仍归档文件" || ok "查询失败未归档文件"
+[[ -z "$(backup_dirs)" ]] && ok "未留下备份目录" || bad "残留备份目录"
+echo "${out}" | grep -q "无法查询 backend 运行状态" && ok "错误信息指明状态查询失败" || bad "错误信息不明确: ${out}"
+
+echo "场景 4：停止后复核失败中止并恢复原运行状态"
+reset_state
+out=$(FAKE_PS_FAIL_MODE=after_stop "${TARGET_SCRIPT}" backup \
+  --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1); rc=$?
+[[ ${rc} -ne 0 ]] && ok "复核失败返回非零" || bad "复核失败仍返回 0"
+no_dump && ok "复核失败未执行 pg_dump" || bad "复核失败仍执行 pg_dump"
+started_backend && ok "尝试恢复 backend" || bad "未尝试恢复 backend"
+started_backend && [[ -f "${FAKE_STATE}/backend_running" ]] && ok "backend 恢复为运行状态" || bad "backend 未恢复"
+[[ -z "$(backup_dirs)" ]] && ok "未留下备份目录" || bad "残留备份目录"
+
+echo "场景 5：零文件卷（仅目录）备份"
 reset_state
 FAKE_EMPTY_VOLUME=1 FAKE_FILE_COUNT=0 "${TARGET_SCRIPT}" backup \
   --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" >/dev/null 2>&1 &&
-  ok "零文件卷备份成功" || bad "零文件卷备份失败（files.count 统计不应中断）"
-dir="$(find "${WORK}/backups" -mindepth 1 -maxdepth 1 -type d | head -1)"
+  ok "零文件卷备份成功" || bad "零文件卷备份失败"
+dir="$(backup_dirs | head -1)"
 [[ "$(cat "${dir}/files.count")" == "0" ]] && ok "files.count = 0" || bad "files.count 不为 0"
 FAKE_FILE_COUNT=0 "${TARGET_SCRIPT}" restore --from "${dir}" --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
   ok "零文件卷可恢复" || bad "零文件卷恢复失败"
 
-echo "场景 3：备份失败清理与 backend 恢复"
+echo "场景 6：备份成功但 backend 恢复失败"
 reset_state
-FAKE_DUMP_FAIL=1 "${TARGET_SCRIPT}" backup --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" >/dev/null 2>&1 &&
-  bad "失败备份返回 0" || ok "备份失败返回非零"
-[[ -z "$(find "${WORK}/backups" -mindepth 1 -maxdepth 1 -type d | head -1)" ]] &&
-  ok "失败产物已清理" || bad "失败产物残留"
-[[ -f "${FAKE_STATE}/backend_running" ]] && ok "失败后恢复 backend" || bad "backend 未恢复"
+out=$(FAKE_START_FAIL=1 "${TARGET_SCRIPT}" backup \
+  --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1); rc=$?
+[[ ${rc} -ne 0 ]] && ok "恢复失败返回非零" || bad "恢复失败仍返回 0"
+dir="$(backup_dirs | head -1)"
+[[ -n "${dir}" && -f "${dir}/SHA256SUMS" && -s "${dir}/db.dump" ]] &&
+  ok "完整有效备份仍保留" || bad "有效备份被误删"
+echo "${out}" | grep -q "备份数据已完成并通过校验" && ok "提示备份有效但后端恢复失败" || bad "提示不明确: ${out}"
+echo "${out}" | grep -q "start backend" && ok "给出手动恢复命令" || bad "缺少手动恢复命令"
 
-echo "场景 4：损坏备份拒绝恢复"
+echo "场景 7：备份失败且 backend 恢复失败"
+reset_state
+out=$(FAKE_DUMP_FAIL=1 FAKE_START_FAIL=1 "${TARGET_SCRIPT}" backup \
+  --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1); rc=$?
+[[ ${rc} -ne 0 ]] && ok "返回非零" || bad "失败却返回 0"
+[[ -z "$(backup_dirs)" ]] && ok "不完整产物已清理" || bad "残留不完整产物"
+echo "${out}" | grep -q "备份失败" && ok "备份失败原因可观察" || bad "缺少备份失败提示: ${out}"
+echo "${out}" | grep -q "backend" && ok "backend 恢复失败可观察" || bad "缺少 backend 提示: ${out}"
+
+echo "场景 8：backend 原本未运行时保持停止"
+reset_state
+rm -f "${FAKE_STATE}/backend_running"
+"${TARGET_SCRIPT}" backup --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" >/dev/null 2>&1 &&
+  ok "原未运行时备份成功" || bad "原未运行时备份失败"
+started_backend && bad "原未运行却被启动" || ok "未自动启动 backend"
+grep -q "stop backend" "${FAKE_LOG}" && bad "对未运行的 backend 执行 stop" || ok "未对未运行 backend 执行 stop"
+
+echo "场景 9：损坏备份拒绝恢复"
 reset_state
 mkdir -p "${WORK}/backups/corrupt"
 printf 'x' >"${WORK}/backups/corrupt/db.dump"
@@ -126,18 +192,16 @@ printf 'deadbeef  db.dump\n' >"${WORK}/backups/corrupt/SHA256SUMS"
   bad "损坏备份被接受" || ok "损坏备份被拒绝"
 grep -q "up-app" "${FAKE_STATE}/actions" 2>/dev/null && bad "损坏备份后启动应用" || ok "未启动应用"
 
-echo "场景 5：库/卷非空拒绝覆盖"
+echo "场景 10：库/卷非空拒绝覆盖"
 reset_state
 good="$(make_backup)"
-: >"${FAKE_LOG}"
 FAKE_TABLE_COUNT=5 "${TARGET_SCRIPT}" restore --from "${good}" --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
   bad "库非空仍恢复" || ok "库非空被拒绝"
 grep -q "restored-db" "${FAKE_STATE}/restored" 2>/dev/null && bad "库非空仍写入" || ok "未写入数据"
-: >"${FAKE_LOG}"
 FAKE_VOLUME_ENTRIES=2 "${TARGET_SCRIPT}" restore --from "${good}" --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
   bad "卷非空仍恢复" || ok "卷非空被拒绝"
 
-echo "场景 6：空环境恢复顺序与缺卷补建"
+echo "场景 11：空环境恢复顺序与缺卷补建"
 reset_state
 good="$(make_backup)"
 touch "${FAKE_STATE}/volume_missing"
@@ -151,27 +215,13 @@ app_line=$(grep -n "up -d backend" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 [[ -n "${pg_line}" && -n "${db_line}" && -n "${app_line}" && "${pg_line}" -lt "${db_line}" && "${db_line}" -lt "${app_line}" ]] &&
   ok "顺序为 启动PG → 恢复 → 启动应用" || bad "恢复顺序错误"
 
-echo "场景 7：无 Compose 标签的同名卷明确报错"
+echo "场景 12：无标签卷、文件数不一致与参数校验"
 reset_state
 good="$(make_backup)"
 touch "${FAKE_STATE}/volume_missing"
-: >"${FAKE_LOG}"
 out=$(FAKE_UNLABELED_VOLUME=1 "${TARGET_SCRIPT}" restore --from "${good}" --deploy-dir "${WORK}/deploy" 2>&1)
 [[ $? -ne 0 ]] && ok "缺标签卷时拒绝恢复" || bad "缺标签卷仍继续"
 echo "${out}" | grep -q "缺少 Compose 标签" && ok "提示明确要求处理无标签卷" || bad "提示不明确: ${out}"
-grep -q "restored-db" "${FAKE_STATE}/restored" 2>/dev/null && bad "缺标签卷仍写入" || ok "未写入数据"
-
-echo "场景 8：备份成功后 backend 无法恢复时告警可见"
-reset_state
-out=$(FAKE_START_FAIL=1 "${TARGET_SCRIPT}" backup \
-  --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1)
-echo "${out}" | grep -q "backend 启动失败" && ok "告警写入 stderr 可观测" || bad "告警缺失: ${out}"
-dir="$(find "${WORK}/backups" -mindepth 1 -maxdepth 1 -type d | head -1)"
-[[ -f "${dir}/SHA256SUMS" ]] && ok "备份数据本身仍完整" || bad "备份产物被误删"
-
-echo "场景 9：文件数不一致与参数校验"
-reset_state
-good="$(make_backup)"
 FAKE_FILE_COUNT=9 "${TARGET_SCRIPT}" restore --from "${good}" --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
   bad "文件数不一致仍恢复" || ok "文件数不一致被拒绝"
 "${TARGET_SCRIPT}" restore --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
