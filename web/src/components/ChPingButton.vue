@@ -160,6 +160,10 @@ onUnmounted(() => window.clearInterval(cooldownTimer))
       </el-button>
     </div>
 
+    <p class="ch-ping-account-tip">
+      评测请使用仅授予所需 SELECT 权限、且未固定 readonly 的专用账号（参见「学生使用指南」）。
+    </p>
+
     <div v-if="result" class="ch-ping-result" :class="resultState">
       <div class="ch-ping-head">
         <span class="ch-ping-stage">{{ view.title }} · {{ stageLabel }}</span>
@@ -255,5 +259,12 @@ onUnmounted(() => window.clearInterval(cooldownTimer))
   .ch-ping-form {
     grid-template-columns: 1fr;
   }
+}
+
+.ch-ping-account-tip {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.5;
 }
 </style>
