@@ -64,7 +64,7 @@ func newSubmissionEnv(t *testing.T) *submissionEnv {
 	if err := db.Create(&model.LabGroupMember{GroupID: group.ID, UserID: user.ID}).Error; err != nil {
 		t.Fatalf("加入小组失败: %v", err)
 	}
-	envs := NewEnvService(db, cipher, nil)
+	envs := NewEnvService(db, cipher, nil, "")
 	subs := NewSubmissionService(db, store, cipher, envs)
 	return &submissionEnv{
 		db: db, subs: subs, units: NewTestUnitService(db),

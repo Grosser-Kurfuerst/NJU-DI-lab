@@ -68,7 +68,7 @@ func newLoadEnv(t *testing.T, chPort int) *loadEnv {
 	if err != nil {
 		t.Fatalf("初始化加密器失败: %v", err)
 	}
-	envs := NewEnvService(db, cipher, nil)
+	envs := NewEnvService(db, cipher, nil, "")
 	subs := NewSubmissionService(db, store, cipher, envs)
 	queue := NewJudgeQueue(db, store, cipher, envs, loadWorkers)
 	svc := NewJudgeService(db, envs, judge.NewPinger(judge.NewClickHouseClient(), time.Second), queue)

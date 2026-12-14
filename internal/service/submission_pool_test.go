@@ -38,7 +38,7 @@ func newPoolEnv(t *testing.T, groups int) *poolEnv {
 	if err != nil {
 		t.Fatalf("初始化加密器失败: %v", err)
 	}
-	envs := NewEnvService(db, cipher, nil)
+	envs := NewEnvService(db, cipher, nil, "")
 	subs := NewSubmissionService(db, store, cipher, envs)
 	exps := NewExperimentService(db, store, subs, 1<<20, 2<<20)
 	units := NewTestUnitService(db)

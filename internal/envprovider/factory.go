@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"gorm.io/gorm"
 
@@ -21,10 +22,14 @@ type ClickHouseEndpoint struct {
 // EnvFactory 负责按托管/静态模式解析环境端点。
 type EnvFactory struct {
 	db *gorm.DB
+	// localDockerHostAddr 是本机 Docker Socket（unix://）托管模式下后端可达的 ClickHouse 主机地址。
+	localDockerHostAddr string
 }
 
-// NewEnvFactory 构造端点解析器。
-func NewEnvFactory(db *gorm.DB) *EnvFactory { return &EnvFactory{db: db} }
+// NewEnvFactory 构造端点解析器；localDockerHostAddr 仅用于 unix:// 托管宿主机。
+func NewEnvFactory(db *gorm.DB, localDockerHostAddr string) *EnvFactory {
+	return &EnvFactory{db: db, localDockerHostAddr: strings.TrimSpace(localDockerHostAddr)}
+}
 
 // ResolveClickHouseEndpoint 返回托管内网或静态覆盖的 ClickHouse 端点。
 func (f *EnvFactory) ResolveClickHouseEndpoint(ctx context.Context, groupID int64) (*ClickHouseEndpoint, error) {
@@ -49,7 +54,17 @@ func (f *EnvFactory) ResolveClickHouseEndpointTx(tx *gorm.DB, groupID int64) (*C
 		if env.Status != model.EnvRunning {
 			return nil, response.New(response.CodeEnvNotReady, http.StatusNotFound, "实验环境当前不可用")
 		}
-		return &ClickHouseEndpoint{Host: host.IP, HTTPPort: env.BasePort + 1, TCPPort: env.BasePort + 2}, nil
+		// 远程 Docker 宿主机直接用宿主机 IP；本机 Docker Socket 管理时 host.IP 是 unix:// 地址，
+		// 必须改用后端可达的 TCP 主机地址，否则会拼出非法 HTTP 地址。
+		hostAddr := host.IP
+		if strings.HasPrefix(hostAddr, "unix://") {
+			if f.localDockerHostAddr == "" {
+				return nil, response.New(response.CodeInternal, http.StatusInternalServerError,
+					"托管宿主机通过本机 Docker Socket 管理，服务端未配置 LOCAL_DOCKER_HOST_ADDR，无法解析 ClickHouse 地址，请联系管理员")
+			}
+			hostAddr = f.localDockerHostAddr
+		}
+		return &ClickHouseEndpoint{Host: hostAddr, HTTPPort: env.BasePort + 1, TCPPort: env.BasePort + 2}, nil
 	}
 	override := env.StaticOverride
 	if override == nil || override.CHHTTPHost == "" || override.CHHTTPPort <= 0 || override.CHTCPPort <= 0 {

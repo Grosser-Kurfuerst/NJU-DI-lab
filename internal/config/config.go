@@ -34,6 +34,8 @@ type Config struct {
 	DockerTLSTimeoutSec int
 	MaxManagedGroupNo   int
 	DockerCertRoot      string
+	// LocalDockerHostAddr 是本机 Docker Socket 托管模式下后端访问 ClickHouse 的主机地址。
+	LocalDockerHostAddr string
 	NjuSSOEnabled       bool
 	JudgeWorkers        int
 }
@@ -95,6 +97,7 @@ func Load() (*Config, error) {
 		DockerTLSTimeoutSec: dockerTimeout,
 		MaxManagedGroupNo:   maxManagedGroupNo,
 		DockerCertRoot:      env("DOCKER_CERT_ROOT", "/data/docker-certs"),
+		LocalDockerHostAddr: env("LOCAL_DOCKER_HOST_ADDR", ""),
 		NjuSSOEnabled:       sso,
 		JudgeWorkers:        judgeWorkers,
 	}

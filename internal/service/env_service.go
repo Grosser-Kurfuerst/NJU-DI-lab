@@ -32,12 +32,14 @@ type EnvService struct {
 	factory *envprovider.EnvFactory
 }
 
-// NewEnvService 构造环境服务。
-func NewEnvService(db *gorm.DB, cipher *crypto.Cipher, managed ManagedEnvProvider) *EnvService {
+// NewEnvService 构造环境服务；localDockerHostAddr 是本机 Docker Socket 托管模式下的
+// ClickHouse 主机地址（LOCAL_DOCKER_HOST_ADDR），普通远程部署可传空。
+func NewEnvService(db *gorm.DB, cipher *crypto.Cipher, managed ManagedEnvProvider,
+	localDockerHostAddr string) *EnvService {
 	return &EnvService{
 		db: db, cipher: cipher, managed: managed,
 		static:  envprovider.NewStaticProvider(db, cipher),
-		factory: envprovider.NewEnvFactory(db),
+		factory: envprovider.NewEnvFactory(db, localDockerHostAddr),
 	}
 }
 

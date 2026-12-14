@@ -76,7 +76,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	envTransport := newFakeEnvTransport()
 	gateway := envprovider.NewStreamGateway(db, envTransport, 5*time.Second)
 	managed := envprovider.NewDockerManagedProvider(db, cipher, envRuntime, gateway, 70, 5*time.Second, nil)
-	envSvc := service.NewEnvService(db, cipher, managed)
+	envSvc := service.NewEnvService(db, cipher, managed, "")
 	submissionSvc := service.NewSubmissionService(db, store, cipher, envSvc)
 	reviewSvc := service.NewReviewService(db)
 	gradeSvc := service.NewGradeExportService(db)

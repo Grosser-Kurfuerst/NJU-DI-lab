@@ -267,3 +267,33 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
 - PostgreSQL 起不来：确认 `deploy_pgdata` 卷未被手工删除；必要时从最近备份在空环境恢复。
 - 恢复中断：脚本会保持应用停止；排查后重新执行 `restore`（空环境）或先清理为干净环境再重试。
 - 凭据全部解密失败：核对 `CREDENTIAL_ENC_KEY` 是否与备份时一致（大小写、换行、多余空格）。
+
+## 九、本机 Docker Socket 托管（可选）
+
+默认部署面向**远程 Docker 宿主机**：宿主机在 `lab_hosts.ip` 登记可达 IP，平台直接用它构造 ClickHouse 端点。
+当托管宿主机改用**本机 Docker Socket** 管理（`lab_hosts.ip = unix:///var/run/docker.sock`）时，
+该值不是合法的 HTTP 主机名，必须额外告知后端「从容器内访问本机 ClickHouse 的地址」：
+
+1. 新增 `deploy/docker-compose.local.yml`（专用 override，不修改主 Compose）：
+
+   ```yaml
+   services:
+     backend:
+       extra_hosts:
+         - "host.docker.internal:host-gateway"
+       environment:
+         LOCAL_DOCKER_HOST_ADDR: host.docker.internal
+   ```
+
+2. 在 `deploy/.env` 中同步设置 `LOCAL_DOCKER_HOST_ADDR=host.docker.internal`，启动时叠加该文件：
+
+   ```bash
+   docker compose -p deploy -f docker-compose.yml -f docker-compose.local.yml up -d
+   ```
+
+行为说明：
+
+- 仅当托管宿主机 `ip` 以 `unix://` 开头时才使用 `LOCAL_DOCKER_HOST_ADDR`；远程宿主机仍用 `host.IP`，静态环境仍用静态端点。
+- HTTP/TCP 端口仍是 `base+1`、`base+2`，与远程模式一致。
+- 未配置该变量时**不影响服务启动**，只在解析这类宿主机端点（预检 / 在线提交校验 / 评测）时返回明确错误并提示联系管理员。
+- 该地址由服务端配置决定，学生无法指定目标地址；Docker 管理连接方式不变。

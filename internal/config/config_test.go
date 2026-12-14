@@ -64,6 +64,22 @@ func TestJudgeWorkersConfig(t *testing.T) {
 	}
 }
 
+func TestLocalDockerHostAddrConfig(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("LOCAL_DOCKER_HOST_ADDR", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LocalDockerHostAddr != "" {
+		t.Fatalf("默认应为空，实际 %q", cfg.LocalDockerHostAddr)
+	}
+	t.Setenv("LOCAL_DOCKER_HOST_ADDR", " host.docker.internal ")
+	if cfg, err = Load(); err != nil || cfg.LocalDockerHostAddr != "host.docker.internal" {
+		t.Fatalf("LOCAL_DOCKER_HOST_ADDR 未生效: %v %q", err, cfg.LocalDockerHostAddr)
+	}
+}
+
 func TestLoadRejectsInvalidPhase3Settings(t *testing.T) {
 	cases := []struct {
 		name  string

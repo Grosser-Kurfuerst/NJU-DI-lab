@@ -101,7 +101,7 @@ func main() {
 	}
 	prober := probe.NewProber(cfg.HiveAddr, cfg.KafkaAddr, time.Duration(cfg.ProbeIntervalSec)*time.Second)
 	prober.Start()
-	envSvc := service.NewEnvService(db, cipher, managedProvider)
+	envSvc := service.NewEnvService(db, cipher, managedProvider, cfg.LocalDockerHostAddr)
 	submissionSvc := service.NewSubmissionService(db, store, cipher, envSvc)
 	experimentSvc := service.NewExperimentService(db, store, submissionSvc,
 		int64(cfg.MaxPDFSizeMB)<<20, int64(cfg.MaxAttachmentSizeMB)<<20)
