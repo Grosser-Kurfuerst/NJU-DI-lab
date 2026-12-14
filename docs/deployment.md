@@ -1,0 +1,192 @@
+# 生产部署与灾备操作手册
+
+| 文档属性 | 内容 |
+| --- | --- |
+| **文档版本** | v1.0（M3-4 生产交付） |
+| **适用范围** | 中心机单机 Compose 部署、4 台学生宿主机初始化核对、UC-01 ~ UC-06 验收、PostgreSQL + 文件卷配套备份与空环境恢复 |
+| **关联文档** | [全流程测试指南](testing-guide.md) · [实现方案](implementation/phase-4-5.md) · [系统设计](system-design.md) |
+
+---
+
+## 一、部署拓扑与目录约定
+
+```text
+中心机（1 台，建议 4C8G+，独立数据盘）
+├── /opt/njudilab/deploy/            # 本仓库 deploy/ 目录内容（含 .env、docker-certs/）
+│   ├── docker-compose.yml           # postgres + backend + nginx 三服务，项目名固定 deploy
+│   └── .env                         # 生产环境变量（权限 600，严禁提交）
+├── /opt/njudilab/backups/           # 备份根目录（默认，权限 700）
+├── Docker 卷 deploy_pgdata          # PostgreSQL 数据
+└── Docker 卷 deploy_files           # 应用文件卷（挂载到 backend /data/files）
+
+学生宿主机（4 台）执行 deploy/host-init/init_host.sh，托管各组实验容器
+```
+
+- 只有 `backend` 挂载 `deploy_files`；`nginx` 不持有文件卷。
+- `postgres` 端口默认绑定 `127.0.0.1`，仅中心机本机可连；`nginx` 暴露 `80` 对外提供服务。
+- 后端单实例运行（评测队列与 Worker 池依赖进程内唤醒，禁止多副本）。
+
+## 二、环境变量与首次启动
+
+1. 复制样例并生成独立强密码/密钥（**不要使用仓库内任何默认密码**）：
+
+   ```bash
+   cd /opt/njudilab/deploy
+   cp .env.example .env && chmod 600 .env
+   echo "POSTGRES_PASSWORD=$(openssl rand -base64 24)"
+   echo "JWT_SECRET=$(openssl rand -hex 32)"
+   echo "CREDENTIAL_ENC_KEY=$(openssl rand -base64 32)"   # 必须解码为 32 字节
+   ```
+
+   `DB_DSN` 中的密码必须与 `POSTGRES_PASSWORD` 一致；`INIT_ADMIN_PASSWORD` 为首个管理员密码，仅空库首次启动生效。
+
+2. 必填变量：`JWT_SECRET`（≥32 字节）、`CREDENTIAL_ENC_KEY`（Base64 32 字节）、`DB_DSN`。
+   可选变量：`JUDGE_WORKERS`（默认 6，取值 1~32）、`POSTGRES_BIND_ADDR`（默认 `127.0.0.1`）、
+   `DOCKER_CERT_DIR`、`GROUP_MAX_MEMBERS`、`MAX_MANAGED_GROUP_NO`、`HIVE_ADDR`/`KAFKA_ADDR`。
+
+3. 构建与启动（4C4G 测试机请串行构建，避免同时编译 Go 与 Vite 触发 OOM）：
+
+   ```bash
+   docker compose -p deploy build backend
+   docker compose -p deploy build nginx
+   docker compose -p deploy up -d
+   docker compose -p deploy ps                 # 三服务均应为 running，postgres 为 healthy
+   docker compose -p deploy logs -f backend    # 观察迁移与首个管理员引导
+   ```
+
+4. 健康判据：`curl -fsS http://127.0.0.1/` 返回前端页面；`docker compose -p deploy exec postgres pg_isready -U njudilab` 返回 accepting connections。
+
+## 三、日常运维
+
+| 操作 | 命令 |
+| --- | --- |
+| 查看状态 | `docker compose -p deploy ps` |
+| 查看日志 | `docker compose -p deploy logs -f --tail=200 backend` |
+| 重启后端 | `docker compose -p deploy restart backend` |
+| 停止全部 | `docker compose -p deploy stop` |
+| 启动全部 | `docker compose -p deploy start` |
+| 升级后端 | `git pull && docker compose -p deploy build backend && docker compose -p deploy up -d backend` |
+| 升级前端 | `git pull && docker compose -p deploy build nginx && docker compose -p deploy up -d nginx` |
+
+- 后端优雅停机顺序为「取消评测 Worker → HTTP Shutdown(10s) → Worker Wait → prober.Stop → 关库」，
+  Compose 已设置 `stop_grace_period: 30s`；**不要**用 `docker kill` 直接终止 backend。
+- 升级前先做一次备份（见第五节），确认备份校验和生成后再重建镜像。
+
+## 四、开发机直连测试库的端口差异
+
+- 生产/测试默认 `POSTGRES_BIND_ADDR=127.0.0.1`：外部开发机**无法**直连，必须通过中心机 SSH 隧道：
+
+  ```bash
+  ssh -N -L 15432:127.0.0.1:5432 <user>@<中心机IP>
+  export DB_DSN="postgres://njudilab:<密码>@127.0.0.1:15432/njudilab?sslmode=disable"
+  ```
+
+- 需要开发机直连或供测试机远程跑 `go test` 时，显式放开绑定（仅限内网可信环境）：
+
+  ```bash
+  # /opt/njudilab/deploy/.env
+  POSTGRES_BIND_ADDR=0.0.0.0
+  docker compose -p deploy up -d postgres
+  ```
+
+- `docs/testing-guide.md` §2.1/§3.1 中「测试机 PG 端口对外暴露」的写法，等价于本节 `POSTGRES_BIND_ADDR=0.0.0.0`。
+
+## 五、备份与恢复
+
+前置：`deploy/scripts/backup_restore.sh` 依赖中心机已安装 Docker + Compose v2，默认读取
+`/opt/njudilab/deploy/.env`，备份写入 `/opt/njudilab/backups/<时间戳>/`。
+
+### 5.1 备份（短暂停写）
+
+```bash
+/opt/njudilab/deploy/scripts/backup_restore.sh backup
+```
+
+脚本行为：
+
+1. 停止 backend 并确认退出（PostgreSQL 保持运行），进入停写窗口；
+2. 同一窗口内 `pg_dump -Fc` 导出数据库 + 归档 `deploy_files` 卷为 `files.tar.gz`；
+3. 用 `pg_restore -l` 校验 dump 可读，再写 `SHA256SUMS`（两份文件同时成功才算成功）；
+4. 无论成功或失败，恢复 backend 原运行状态。
+
+**独立密钥保管**：`CREDENTIAL_ENC_KEY` 不在备份包内，也不打印到日志。请离线保存（例如密码管理器 +
+纸质封存），恢复时必须使用同一密钥，否则历史 SSH/ClickHouse 凭据无法解密。
+
+### 5.2 空环境恢复
+
+```bash
+# 1) 在干净环境准备同版本 .env（同一 CREDENTIAL_ENC_KEY 与数据库密码）
+# 2) 清空容器与数据卷（仅在确认是空环境/演练环境时执行！生产慎用）
+docker compose -p deploy down -v
+
+# 3) 恢复
+/opt/njudilab/deploy/scripts/backup_restore.sh restore --from /opt/njudilab/backups/<时间戳>
+```
+
+脚本行为：校验 `SHA256SUMS` → 仅启动 PostgreSQL 并等待健康 → 确认数据库表数与 files 卷条目均为 0
+（否则拒绝覆盖并退出）→ 恢复数据库与文件卷 → 最后启动 backend/nginx。
+任何一步失败都会明确报错，并保持应用停止，避免处于「半恢复」状态对外服务。
+
+### 5.3 恢复后验证
+
+```bash
+# 数据库记录与成绩快照
+docker compose -p deploy exec postgres psql -U njudilab -d njudilab \
+  -c "SELECT count(*) FROM users" -c "SELECT count(*) FROM submissions" \
+  -c "SELECT count(*) FROM submissions WHERE is_final AND reviewed_at IS NOT NULL"
+
+# 文件数量与抽样校验和（与备份前记录的清单比对）
+docker run --rm -v deploy_files:/data:ro alpine:3.20 sh -c 'find /data -type f | wc -l'
+docker run --rm -v deploy_files:/data:ro alpine:3.20 sh -c 'find /data -type f | sort | head -5 | xargs sha256sum'
+
+# 凭据解密验证：以管理员登录后调用受控接口，确认历史 SSH/ClickHouse 凭据可用
+curl -fsS -X POST http://127.0.0.1/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"student_id":"admin001","password":"<管理员密码>"}'
+# 用返回的 token 访问 GET /api/env/my（学生）或管理端宿主机/环境接口，确认凭据解密无报错
+
+# 页面可用性
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
+```
+
+浏览器侧核对：历史提交 PDF/源码可下载、批阅页固化成绩与明细可读、成绩导出一致。
+
+### 5.4 备份范围边界
+
+- 备份范围：中心机 PostgreSQL 数据库 + `deploy_files` 文件卷（报告、源码、离线 CSV、水印）。
+- **不包含**：远端学生宿主机的实验容器数据（`/data/lab_groups/env_{id}/workspace`）、宿主机网关配置
+  （`/data/gateway`）、`docker-certs/` 与 `CREDENTIAL_ENC_KEY`。这些需按宿主机清单单独快照与保管。
+
+## 六、学生宿主机部署检查清单（4 台）
+
+每台宿主机执行 `deploy/host-init/init_host.sh` 前确认：
+
+| 检查项 | 要求 |
+| --- | --- |
+| 系统 | Debian 13 / Ubuntu 22.04+，Docker 26+ 与 Compose v2 |
+| 参数 | `CENTER_IP`（中心机内网 IP）、`DATA_SOURCE_IP`（默认 192.168.0.216）、`MIRROR_IP` |
+| 网络 | `lab_net` 网段 `192.168.240.0/22` 且 `enable_icc=false`（容器互 ping 不通） |
+| 端口 | 每组 `base = 20000 + group_no*20`，放行 `base+0~2` 与 `base+3`；禁止对公网开放 `2376` |
+| 目录 | `/data/lab_groups`（700）、`/data/public_pkgs`、`/data/gateway`（网关容器挂载） |
+| 网关 | 单实例 `lab-stream-gateway`（host 网络），`/data/gateway/current` 指向 v0 起始版本 |
+| 凭据 | 中心机 `DOCKER_CERT_DIR` 下对应宿主机 TLS 证书，宿主机 `2376` 仅白名单中心机 |
+| 容量 | 按每组 Kafka+ClickHouse 估算磁盘（建议 ≥40GB 可用），4 台合计覆盖 `MAX_MANAGED_GROUP_NO` |
+| 冒烟 | 中心机后台「宿主机 ping / 对账」通过，开通一个测试组后 SSH 与 `base+2` 端口可达 |
+
+## 七、UC-01 ~ UC-06 端到端验收
+
+| 用例 | 步骤 | 通过标准 |
+| --- | --- | --- |
+| UC-01 登录与名册 | 管理员登录 → 导入名册 → 学生用学号+姓名注册 | 名册幂等、错学号/姓名被拒、首个管理员可登录 |
+| UC-02 建组与环境 | 学生建组/入组 → 开通托管环境 → 预检 ClickHouse | 成员与组号唯一、环境 `RUNNING`、预检三阶段通过 |
+| UC-03 提交作业 | 在线/离线各提交一次（PDF+源码+水印+CSV/凭据） | 落盘不可覆盖、组自动锁定、历史可见 |
+| UC-04 自动评测 | 触发评测 → 轮询结果 → 重测 | 状态机流转正确、重测保分、正式版唯一 |
+| UC-05 批阅与导出 | 进度页 → 全宽批阅 → 保存评分 → 切版冲突裁定 → 导出 | 40910/40911 按契约、固化分不被重测改写、CSV/XLSX 与学生端一致 |
+| UC-06 停复与备份 | 备份 → 空环境恢复 → 验收核对 | 校验和通过、数据/文件/凭据完整、服务可用 |
+
+## 八、故障处置要点
+
+- backend 反复重启：`docker compose -p deploy logs --tail=200 backend` 优先排查 `.env` 必填项与迁移失败。
+- PostgreSQL 起不来：确认 `deploy_pgdata` 卷未被手工删除；必要时从最近备份在空环境恢复。
+- 恢复中断：脚本会保持应用停止；排查后重新执行 `restore`（空环境）或先清理为干净环境再重试。
+- 凭据全部解密失败：核对 `CREDENTIAL_ENC_KEY` 是否与备份时一致（大小写、换行、多余空格）。
