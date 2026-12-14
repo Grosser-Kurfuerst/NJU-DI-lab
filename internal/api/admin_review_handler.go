@@ -6,13 +6,15 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"njudilab/internal/api/middleware"
+	"njudilab/internal/pkg/filestore"
 	"njudilab/internal/pkg/response"
 	"njudilab/internal/service"
 )
 
-// AdminReviewHandler 暴露批阅进度、手动切版与保存评分接口（TA/ADMIN）。
+// AdminReviewHandler 暴露批阅进度、手动切版、保存评分与成绩导出接口（TA/ADMIN）。
 type AdminReviewHandler struct {
-	svc *service.ReviewService
+	svc    *service.ReviewService
+	grades *service.GradeExportService
 }
 
 // progress 处理 GET /api/admin/experiments/:id/submissions。
@@ -72,4 +74,20 @@ func (h *AdminReviewHandler) review(c *gin.Context) {
 		return
 	}
 	response.OK(c, dto)
+}
+
+// exportGrades 处理 GET /api/admin/experiments/:id/export-grades?format=csv|xlsx。
+func (h *AdminReviewHandler) exportGrades(c *gin.Context) {
+	experimentID, ok := parseExperimentID(c)
+	if !ok {
+		return
+	}
+	body, filename, contentType, err := h.grades.Export(c.Request.Context(), experimentID, c.Query("format"))
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	c.Header("Content-Disposition", filestore.ContentDisposition(filename, false))
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Data(http.StatusOK, contentType, body)
 }

@@ -112,6 +112,7 @@ func main() {
 	judgeSvc := service.NewJudgeService(db, envSvc,
 		judge.NewPinger(judge.NewClickHouseClient(), 3*time.Second), queue)
 	reviewSvc := service.NewReviewService(db)
+	gradeSvc := service.NewGradeExportService(db)
 	if err := submissionSvc.SweepOrphans(context.Background()); err != nil {
 		slog.Error("清理提交残留文件失败", "error", err)
 	}
@@ -120,7 +121,7 @@ func main() {
 		os.Exit(1)
 	}
 	router := api.NewRouter(db, tokens, authSvc, adminUserSvc, groupSvc, experimentSvc,
-		envSvc, adminHostSvc, testUnitSvc, judgeSvc, submissionSvc, reviewSvc, store, prober)
+		envSvc, adminHostSvc, testUnitSvc, judgeSvc, submissionSvc, reviewSvc, gradeSvc, store, prober)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,

@@ -79,6 +79,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	envSvc := service.NewEnvService(db, cipher, managed)
 	submissionSvc := service.NewSubmissionService(db, store, cipher, envSvc)
 	reviewSvc := service.NewReviewService(db)
+	gradeSvc := service.NewGradeExportService(db)
 	experimentSvc = service.NewExperimentService(db, store, submissionSvc, 1<<20, 2<<20)
 	certRoot := t.TempDir()
 	adminHostSvc := service.NewAdminHostService(db, cipher, envRuntime, gateway, certRoot, 5*time.Second)
@@ -99,7 +100,7 @@ func newTestEnvWithDB(t *testing.T, db *gorm.DB) *testEnv {
 	return &testEnv{
 		db: db,
 		router: api.NewRouter(db, tokens, authSvc, adminSvc, groupSvc, experimentSvc,
-			envSvc, adminHostSvc, testUnitSvc, judgeSvc, submissionSvc, reviewSvc, store, prober),
+			envSvc, adminHostSvc, testUnitSvc, judgeSvc, submissionSvc, reviewSvc, gradeSvc, store, prober),
 		tokens:        tokens,
 		authSvc:       authSvc,
 		adminSvc:      adminSvc,

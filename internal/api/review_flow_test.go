@@ -1,11 +1,14 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/xuri/excelize/v2"
 
 	"njudilab/internal/model"
 	"njudilab/internal/pkg/response"
@@ -251,5 +254,65 @@ func TestSetFinalConflictHTTPDetails(t *testing.T) {
 	}
 	if len(storedB.MemberSnapshot) != 0 {
 		t.Fatalf("B 组快照应移除该学号: %+v", storedB.MemberSnapshot)
+	}
+}
+
+// TestExportGradesHTTP 验证导出权限、CSV BOM、Content-Disposition 与 XLSX 可解析。
+func TestExportGradesHTTP(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	// 名册是导出的权威基准，需先导入该学生与一名未注册同学。
+	seedRoster(t, e.db, "20260001", "学生一")
+	seedRoster(t, e.db, "20260099", "未注册同学")
+	path := fmt.Sprintf("/api/admin/experiments/%d/export-grades", f.experiment.ID)
+
+	for _, token := range []string{f.studentToken, f.otherToken} {
+		if rec, _ := e.do(t, http.MethodGet, path, token, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("学生导出应 403，实际 %d", rec.Code)
+		}
+	}
+	if rec, _ := e.do(t, http.MethodGet, path, "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录导出应 401，实际 %d", rec.Code)
+	}
+
+	rec := e.doRaw(http.MethodGet, path+"?format=csv", f.taToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("助教导出 CSV 失败: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/csv; charset=utf-8" {
+		t.Fatalf("CSV Content-Type 不正确: %s", got)
+	}
+	if !strings.Contains(rec.Header().Get("Content-Disposition"), "filename*=UTF-8''") {
+		t.Fatalf("缺少中文文件名头: %s", rec.Header().Get("Content-Disposition"))
+	}
+	body := rec.Body.Bytes()
+	if !bytes.HasPrefix(body, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatal("CSV 必须带 UTF-8 BOM")
+	}
+	if !strings.Contains(string(body), "20260001") || !strings.Contains(string(body), "未批阅") ||
+		!strings.Contains(string(body), "未注册") {
+		t.Fatalf("CSV 应含名册学生与状态: %s", body)
+	}
+
+	rec = e.doRaw(http.MethodGet, path+"?format=xlsx", f.adminToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("管理员导出 XLSX 失败: %d", rec.Code)
+	}
+	file, err := excelize.OpenReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("XLSX 无法解析: %v", err)
+	}
+	defer func() { _ = file.Close() }()
+	rows, err := file.GetRows(file.GetSheetName(0))
+	if err != nil || len(rows) < 2 {
+		t.Fatalf("XLSX 应含表头与数据行: %v %d", err, len(rows))
+	}
+	if rows[0][0] != "学号" || rows[1][0] != "20260001" {
+		t.Fatalf("XLSX 内容不正确: %+v", rows[:2])
+	}
+
+	rec, resp := e.do(t, http.MethodGet, path+"?format=pdf", f.taToken, nil)
+	if rec.Code != http.StatusBadRequest || resp.Code != response.CodeBadRequest {
+		t.Fatalf("非法格式应 400 业务错误，实际 %d/%d", rec.Code, resp.Code)
 	}
 }

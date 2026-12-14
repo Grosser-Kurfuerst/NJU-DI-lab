@@ -22,7 +22,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	envSvc *service.EnvService, adminHostSvc *service.AdminHostService,
 	testUnitSvc *service.TestUnitService, judgeSvc *service.JudgeService,
 	submissionSvc *service.SubmissionService, reviewSvc *service.ReviewService,
-	store *filestore.Store, prober *probe.Prober) *gin.Engine {
+	gradeSvc *service.GradeExportService, store *filestore.Store, prober *probe.Prober) *gin.Engine {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
 	r.Use(gin.CustomRecovery(func(c *gin.Context, _ any) {
@@ -45,7 +45,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	envH := &EnvHandler{svc: envSvc}
 	adminHostH := &AdminHostHandler{svc: adminHostSvc}
 	testUnitH := &AdminTestUnitHandler{svc: testUnitSvc}
-	reviewH := &AdminReviewHandler{svc: reviewSvc}
+	reviewH := &AdminReviewHandler{svc: reviewSvc, grades: gradeSvc}
 	judgeH := &JudgeHandler{svc: judgeSvc, subs: submissionSvc, store: store}
 	adminExpH := &AdminExperimentHandler{
 		svc:                experimentSvc,
@@ -131,6 +131,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 	staffReview.GET("/experiments/:id/submissions", reviewH.progress)
 	staffReview.POST("/submissions/:id/set-final", reviewH.setFinal)
 	staffReview.POST("/submissions/:id/review", reviewH.review)
+	staffReview.GET("/experiments/:id/export-grades", reviewH.exportGrades)
 
 	adminTestUnits := authed.Group("/admin/test-units")
 	adminTestUnits.Use(middleware.RequireRoles(model.RoleAdmin))
