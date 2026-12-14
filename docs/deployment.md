@@ -157,7 +157,7 @@ docker compose -p deploy down -v
 ```bash
 bash -n deploy/scripts/backup_restore.sh
 deploy/scripts/test_backup_restore.sh   # 假 docker 桩：停写顺序、失败清理、损坏备份、
-                                        # 库/卷非空拒绝、缺卷补建、文件数不一致等 23 项断言
+                                        # 库/卷非空拒绝、缺卷补建、无标签卷、文件数不一致等 28 项断言
 ```
 
 ### 5.4 恢复后验证

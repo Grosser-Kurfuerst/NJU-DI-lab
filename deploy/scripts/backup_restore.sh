@@ -91,7 +91,7 @@ ensure_files_volume() {
     "${PROJECT}_files" >/dev/null
   # 同名卷已存在但缺 Compose 标签时 create 不会补标签，这里明确暴露而不是静默继续。
   [[ -n "$(files_volume)" ]] ||
-    die "${PROJECT}_files 已存在但缺少 Compose 标签，请手动删除该空卷后重试"
+    die "${PROJECT}_files 已存在但缺少 Compose 标签，请确认该卷为空后手动删除（或改用带标签的同名卷）再重试"
 }
 
 wait_postgres_healthy() {
@@ -127,7 +127,7 @@ start_backend() {
   BACKEND_STARTED=1
   log "恢复 backend 运行"
   compose start backend >/dev/null ||
-    log "警告：backend 启动失败，请手动执行 docker compose -p ${PROJECT} start backend"
+    printf '警告：backend 启动失败，请手动执行 docker compose -p %s start backend\n' "${PROJECT}" >&2
 }
 
 # dump_database 输出自定义格式备份到标准输出（供重定向落盘与校验）。
@@ -197,6 +197,9 @@ backup() {
   volume_file_count >"${target}/files.count"
 
   (cd "${target}" && sha256sum db.dump files.tar.gz files.count >SHA256SUMS)
+  start_backend
+  # 停写窗口结束后再校验归档可读，避免把解包开销放回窗口内。
+  tar -tzf "${target}/files.tar.gz" >/dev/null || die "文件卷归档不可读，备份失败"
   BACKUP_OK=1
   log "备份完成：$(cat "${target}/files.count") 个文件，校验和已写入 SHA256SUMS"
 }

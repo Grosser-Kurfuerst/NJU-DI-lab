@@ -35,7 +35,9 @@ case "$args" in
   "compose version"|"volume ls"*"volume=files") # volume ls 由下方分支细化
     [[ "$args" == "compose version" ]] && exit 0
     [[ ! -f "$STATE/volume_missing" ]] && echo "deploy_files"; exit 0 ;;
-  "volume create"*) rm -f "$STATE/volume_missing"; echo "created-volume" >>"$STATE/actions" ;;
+  "volume create"*)
+    echo "created-volume" >>"$STATE/actions"
+    [[ "${FAKE_UNLABELED_VOLUME:-0}" == "1" ]] || rm -f "$STATE/volume_missing" ;;
   "run"*"tar -czf -"*)
     tmp=$(mktemp -d); mkdir -p "$tmp/.tmp"
     if [[ "${FAKE_EMPTY_VOLUME:-0}" != "1" ]]; then printf 'pdf' >"$tmp/a.pdf"; fi
@@ -46,6 +48,7 @@ case "$args" in
   "compose -p deploy -f docker-compose.yml stop backend")
     rm -f "$STATE/backend_running"; echo "stopped" >>"$STATE/actions" ;;
   "compose -p deploy -f docker-compose.yml start backend")
+    [[ "${FAKE_START_FAIL:-0}" == "1" ]] && exit 1
     touch "$STATE/backend_running"; echo "started" >>"$STATE/actions" ;;
   "compose -p deploy -f docker-compose.yml up -d postgres") echo "up-postgres" >>"$STATE/actions" ;;
   "compose -p deploy -f docker-compose.yml up -d backend"|"compose -p deploy -f docker-compose.yml up -d nginx")
@@ -148,7 +151,25 @@ app_line=$(grep -n "up -d backend" "${FAKE_LOG}" | head -1 | cut -d: -f1)
 [[ -n "${pg_line}" && -n "${db_line}" && -n "${app_line}" && "${pg_line}" -lt "${db_line}" && "${db_line}" -lt "${app_line}" ]] &&
   ok "顺序为 启动PG → 恢复 → 启动应用" || bad "恢复顺序错误"
 
-echo "场景 7：文件数不一致与参数校验"
+echo "场景 7：无 Compose 标签的同名卷明确报错"
+reset_state
+good="$(make_backup)"
+touch "${FAKE_STATE}/volume_missing"
+: >"${FAKE_LOG}"
+out=$(FAKE_UNLABELED_VOLUME=1 "${TARGET_SCRIPT}" restore --from "${good}" --deploy-dir "${WORK}/deploy" 2>&1)
+[[ $? -ne 0 ]] && ok "缺标签卷时拒绝恢复" || bad "缺标签卷仍继续"
+echo "${out}" | grep -q "缺少 Compose 标签" && ok "提示明确要求处理无标签卷" || bad "提示不明确: ${out}"
+grep -q "restored-db" "${FAKE_STATE}/restored" 2>/dev/null && bad "缺标签卷仍写入" || ok "未写入数据"
+
+echo "场景 8：备份成功后 backend 无法恢复时告警可见"
+reset_state
+out=$(FAKE_START_FAIL=1 "${TARGET_SCRIPT}" backup \
+  --deploy-dir "${WORK}/deploy" --backup-dir "${WORK}/backups" 2>&1)
+echo "${out}" | grep -q "backend 启动失败" && ok "告警写入 stderr 可观测" || bad "告警缺失: ${out}"
+dir="$(find "${WORK}/backups" -mindepth 1 -maxdepth 1 -type d | head -1)"
+[[ -f "${dir}/SHA256SUMS" ]] && ok "备份数据本身仍完整" || bad "备份产物被误删"
+
+echo "场景 9：文件数不一致与参数校验"
 reset_state
 good="$(make_backup)"
 FAKE_FILE_COUNT=9 "${TARGET_SCRIPT}" restore --from "${good}" --deploy-dir "${WORK}/deploy" >/dev/null 2>&1 &&
