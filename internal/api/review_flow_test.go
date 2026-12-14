@@ -268,17 +268,31 @@ func TestSetFinalAcceptsChunkedBody(t *testing.T) {
 		t.Fatalf("批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
 	}
 	path := fmt.Sprintf("/api/admin/submissions/%d/set-final", f.submissionID)
-	body := strings.NewReader(`{"conflict_resolutions":[]}`)
-	req := httptest.NewRequest(http.MethodPost, path, body)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+f.adminToken)
-	req.ContentLength = -1 // 模拟 chunked 传输
-	req.TransferEncoding = []string{"chunked"}
+	// chunked 发送非法 JSON：旧实现会静默忽略请求体并返回 200，修复后必须 400。
+	req := chunkedJSONRequest(t, path, f.adminToken, `{"conflict_resolutions":`)
 	rec := httptest.NewRecorder()
 	e.router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("chunked 请求体切版应成功: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("chunked 非法 JSON 应 400（旧实现会静默忽略），实际 %d %s", rec.Code, rec.Body.String())
 	}
+	// chunked 发送合法空裁定：应正常切版。
+	req = chunkedJSONRequest(t, path, f.adminToken, `{"conflict_resolutions":[]}`)
+	rec = httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chunked 合法请求体切版应成功: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// chunkedJSONRequest 构造 ContentLength=-1 的 chunked JSON 请求。
+func chunkedJSONRequest(t *testing.T, path, token, body string) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	return req
 }
 
 // TestExportGradesHTTP 验证导出权限、CSV BOM、Content-Disposition 与 XLSX 可解析。
