@@ -264,7 +264,7 @@ CREATE UNIQUE INDEX uq_group_environments_host_ip
 - **唯一端点解析函数**（`internal/envprovider/factory.go`）：
   ```go
   type ClickHouseEndpoint struct {
-      Host     string // 托管模式=lab_hosts.ip（内网直连）；静态模式=static_override.ch_http_host
+      Host     string // 托管模式=lab_hosts.ip（内网直连；本机 Docker Socket 即 `unix://` 时的 ClickHouse 地址改用 `LOCAL_DOCKER_HOST_ADDR`，见 phase-4-5.md §4.2 与 deployment.md 第九节）；静态模式=static_override.ch_http_host
       HTTPPort int    // 托管模式=base_port + 1；静态模式=static_override.ch_http_port
       TCPPort  int    // 托管模式=base_port + 2；静态模式=static_override.ch_tcp_port
   }

@@ -86,6 +86,7 @@
 
 3. 必填变量：`JWT_SECRET`（≥32 字节）、`CREDENTIAL_ENC_KEY`（Base64 32 字节）、`DB_DSN`。
    可选变量：`JUDGE_WORKERS`（默认 6，取值 1~32）、`POSTGRES_BIND_ADDR`（默认 `127.0.0.1`）、
+   `LOCAL_DOCKER_HOST_ADDR`（仅本机 Docker Socket 托管时使用，见第九节）、
    `DOCKER_CERT_DIR`、`GROUP_MAX_MEMBERS`、`MAX_MANAGED_GROUP_NO`、`HIVE_ADDR`/`KAFKA_ADDR`。
 
 4. 构建与启动（4C4G 测试机请串行构建，避免同时编译 Go 与 Vite 触发 OOM；离线中心机需预拉
@@ -284,6 +285,9 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
        environment:
          LOCAL_DOCKER_HOST_ADDR: host.docker.internal
    ```
+
+   > override 中的 `LOCAL_DOCKER_HOST_ADDR` 与 `deploy/.env` 需保持同一取值（override 优先级更高，
+   > 只改 `.env` 不会生效）；该文件是机器专属配置，已加入 `.gitignore`，不要提交。
 
 2. 在 `deploy/.env` 中同步设置 `LOCAL_DOCKER_HOST_ADDR=host.docker.internal`，启动时叠加该文件：
 

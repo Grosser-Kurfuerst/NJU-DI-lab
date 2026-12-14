@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+deploy/docker-compose.local.yml
 
 # 构建产物
 /bin/
