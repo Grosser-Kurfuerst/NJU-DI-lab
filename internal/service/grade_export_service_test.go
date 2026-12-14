@@ -166,7 +166,7 @@ func TestGradeExportCoversRosterStatuses(t *testing.T) {
 	adjustedSub := e.submitFor(t, exp.ID, adjusted, tenTablesCSV())
 	e.judgeFor(t, adjustedSub)
 	if _, err := e.review.Review(e.ctx, e.staffID(), adjustedSub, ReviewInput{
-		ExpectedRunSeq: 1, ManualScore: 10, BonusScore: 5, ReviewComment: "表现良好",
+		ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(10), BonusScore: reviewScore(5), ReviewComment: "表现良好",
 		MemberAdjustments: map[string]model.MemberAdjustment{
 			fmt.Sprintf("%d", adjusted.userID): {Weight: 0.8, Offset: -2},
 		},

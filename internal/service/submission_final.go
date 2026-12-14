@@ -82,18 +82,25 @@ func setFinalSubmissionTx(tx *gorm.DB, experimentID, groupID, winnerID int64) er
 		Updates(map[string]any{"is_final": true, "updated_at": time.Now()}).Error
 }
 
-// finalScoresTx 查询若干实验的已批阅正式版并折算个人最终成绩，返回 experimentID -> 分数。
-// 提交事务传入 tx，提交历史传入带 Context 的连接；只读取折算需要的列，避免加载 JSONB 明细。
-// 个人成绩归属完全依据 member_snapshot，不按 group_id 限定，保留批阅后调组的正确语义。
-func finalScoresTx(db *gorm.DB, experimentIDs []int64, userID int64,
-	scoreCaps map[int64]*float64) (map[int64]*float64, error) {
-	scores := make(map[int64]*float64, len(experimentIDs))
+// studentGrade 是学生在某实验的已批阅成绩归属：命中快照的提交与折算后的个人分数。
+type studentGrade struct {
+	Submission *model.Submission
+	Score      *float64
+}
+
+// reviewedGradesTx 按 member_snapshot 查找若干实验中归属该学生的已批阅正式版并折算个人成绩。
+// 个人成绩归属完全依据快照，不按当前 group_id 限定，保留批阅后调组/移出小组的正确语义。
+// 提交事务传入 tx，查询入口传入带 Context 的连接；只读折算需要的列，避免加载 JSONB 明细。
+func reviewedGradesTx(db *gorm.DB, experimentIDs []int64, userID int64,
+	scoreCaps map[int64]*float64) (map[int64]studentGrade, error) {
+	grades := make(map[int64]studentGrade, len(experimentIDs))
 	if len(experimentIDs) == 0 {
-		return scores, nil
+		return grades, nil
 	}
 	var finals []model.Submission
 	if err := db.
-		Select("id", "experiment_id", "graded_auto_score", "manual_score", "bonus_score", "member_snapshot", "reviewed_at").
+		Select("id", "experiment_id", "group_id", "graded_auto_score", "manual_score", "bonus_score",
+			"member_snapshot", "review_comment", "reviewed_at").
 		Where("experiment_id IN ? AND is_final = TRUE AND reviewed_at IS NOT NULL", experimentIDs).
 		Order("id ASC").
 		Find(&finals).Error; err != nil {
@@ -101,7 +108,7 @@ func finalScoresTx(db *gorm.DB, experimentIDs []int64, userID int64,
 	}
 	for i := range finals {
 		sub := &finals[i]
-		if _, done := scores[sub.ExperimentID]; done {
+		if _, done := grades[sub.ExperimentID]; done {
 			continue
 		}
 		score, err := finalScoreForStudent(sub, userID, scoreCaps[sub.ExperimentID])
@@ -109,8 +116,22 @@ func finalScoresTx(db *gorm.DB, experimentIDs []int64, userID int64,
 			return nil, err
 		}
 		if score != nil {
-			scores[sub.ExperimentID] = score
+			grades[sub.ExperimentID] = studentGrade{Submission: sub, Score: score}
 		}
+	}
+	return grades, nil
+}
+
+// finalScoresTx 是 reviewedGradesTx 的分数视图，供提交响应与提交历史复用。
+func finalScoresTx(db *gorm.DB, experimentIDs []int64, userID int64,
+	scoreCaps map[int64]*float64) (map[int64]*float64, error) {
+	grades, err := reviewedGradesTx(db, experimentIDs, userID, scoreCaps)
+	if err != nil {
+		return nil, err
+	}
+	scores := make(map[int64]*float64, len(grades))
+	for experimentID, grade := range grades {
+		scores[experimentID] = grade.Score
 	}
 	return scores, nil
 }

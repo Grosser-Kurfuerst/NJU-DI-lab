@@ -180,17 +180,12 @@ func buildGradeRows(exp *model.Experiment, roster []model.CourseRoster, users []
 			rows = append(rows, row)
 			continue
 		}
-		groupID, inGroup := groupByUserID[user.ID]
-		if !inGroup {
-			row.Status = GradeStatusNoGroup
-			rows = append(rows, row)
-			continue
-		}
-		group := groupByID[groupID]
-		row.GroupNo = &group.GroupNo
-		row.GroupName = group.Name
-
+		// 成绩归属优先按正式已批阅快照判定：即使学生已被调组或移出小组，
+		// 仍保留其有效批阅成绩，且组号/组名必须来自成绩所属提交。
 		if reviewed, owned := ownership[entry.StudentID]; owned {
+			ownerGroup := groupByID[reviewed.GroupID]
+			row.GroupNo = &ownerGroup.GroupNo
+			row.GroupName = ownerGroup.Name
 			score, err := finalScoreForStudent(reviewed, user.ID, exp.ScoreCap)
 			if err != nil {
 				return nil, err
@@ -213,6 +208,15 @@ func buildGradeRows(exp *model.Experiment, roster []model.CourseRoster, users []
 			rows = append(rows, row)
 			continue
 		}
+		groupID, inGroup := groupByUserID[user.ID]
+		if !inGroup {
+			row.Status = GradeStatusNoGroup
+			rows = append(rows, row)
+			continue
+		}
+		group := groupByID[groupID]
+		row.GroupNo = &group.GroupNo
+		row.GroupName = group.Name
 
 		final := finalByGroup[groupID]
 		if final == nil {

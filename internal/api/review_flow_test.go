@@ -76,7 +76,7 @@ func TestReviewEndpointsAuthorization(t *testing.T) {
 			t.Fatalf("学生切版应 403，实际 %d", rec.Code)
 		}
 		if rec, _ := e.do(t, http.MethodPost, reviewPath, token,
-			map[string]any{"expected_run_seq": 1, "manual_score": 10}); rec.Code != http.StatusForbidden {
+			map[string]any{"expected_run_seq": 1, "manual_score": 10, "bonus_score": 0}); rec.Code != http.StatusForbidden {
 			t.Fatalf("学生批阅应 403，实际 %d", rec.Code)
 		}
 	}
@@ -180,7 +180,7 @@ func TestSetFinalConflictHTTPDetails(t *testing.T) {
 	// A 组批阅当前提交。
 	reviewPath := fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID)
 	if rec, resp := e.do(t, http.MethodPost, reviewPath, f.adminToken,
-		map[string]any{"expected_run_seq": 1, "manual_score": 10}); rec.Code != http.StatusOK {
+		map[string]any{"expected_run_seq": 1, "manual_score": 10, "bonus_score": 0}); rec.Code != http.StatusOK {
 		t.Fatalf("A 组批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
 	}
 	// A 组再交一版并切为正式版（未批阅）。
@@ -213,7 +213,7 @@ func TestSetFinalConflictHTTPDetails(t *testing.T) {
 		t.Fatal(err)
 	}
 	if rec, resp := e.do(t, http.MethodPost, fmt.Sprintf("/api/admin/submissions/%d/review", subB),
-		f.adminToken, map[string]any{"expected_run_seq": storedB.RunSeq, "manual_score": 20}); rec.Code != http.StatusOK {
+		f.adminToken, map[string]any{"expected_run_seq": storedB.RunSeq, "manual_score": 20, "bonus_score": 0}); rec.Code != http.StatusOK {
 		t.Fatalf("B 组批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
 	}
 
@@ -264,7 +264,7 @@ func TestSetFinalAcceptsChunkedBody(t *testing.T) {
 	e := f.env
 	if rec, resp := e.do(t, http.MethodPost,
 		fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID), f.adminToken,
-		map[string]any{"expected_run_seq": 1, "manual_score": 10}); rec.Code != http.StatusOK {
+		map[string]any{"expected_run_seq": 1, "manual_score": 10, "bonus_score": 0}); rec.Code != http.StatusOK {
 		t.Fatalf("批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
 	}
 	path := fmt.Sprintf("/api/admin/submissions/%d/set-final", f.submissionID)
@@ -352,5 +352,127 @@ func TestExportGradesHTTP(t *testing.T) {
 	rec, resp := e.do(t, http.MethodGet, path+"?format=pdf", f.taToken, nil)
 	if rec.Code != http.StatusBadRequest || resp.Code != response.CodeBadRequest {
 		t.Fatalf("非法格式应 400 业务错误，实际 %d/%d", rec.Code, resp.Code)
+	}
+}
+
+// TestReviewRejectsNullAndMissingScores 验证 null 与缺失必填字段返回 400 且不覆盖既有评分。
+func TestReviewRejectsNullAndMissingScores(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	path := fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID)
+	if rec, resp := e.do(t, http.MethodPost, path, f.adminToken, map[string]any{
+		"expected_run_seq": 1, "manual_score": 24, "bonus_score": 2, "review_comment": "原始评语",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("首次批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+
+	bodies := []map[string]any{
+		{"expected_run_seq": 1, "manual_score": nil, "bonus_score": 0},
+		{"expected_run_seq": 1, "manual_score": 0, "bonus_score": nil},
+		{"expected_run_seq": nil, "manual_score": 0, "bonus_score": 0},
+		{"expected_run_seq": 1, "bonus_score": 0},
+		{"expected_run_seq": 1, "manual_score": 0},
+		{"manual_score": 0, "bonus_score": 0},
+		{"review_comment": "覆盖尝试"},
+	}
+	for i, body := range bodies {
+		rec, resp := e.do(t, http.MethodPost, path, f.adminToken, body)
+		if rec.Code != http.StatusBadRequest || resp.Code != response.CodeBadRequest {
+			t.Fatalf("用例 %d 应 400/40001，实际 %d/%d %s", i, rec.Code, resp.Code, resp.Message)
+		}
+		var stored model.Submission
+		if err := e.db.First(&stored, f.submissionID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if stored.ManualScore == nil || *stored.ManualScore != 24 || stored.BonusScore != 2 ||
+			stored.ReviewComment != "原始评语" || !stored.IsFinal || stored.ReviewedAt == nil {
+			t.Fatalf("用例 %d 不得覆盖既有评分与正式版: %+v", i, stored)
+		}
+	}
+
+	// 显式 0 分合法。
+	if rec, resp := e.do(t, http.MethodPost, path, f.adminToken, map[string]any{
+		"expected_run_seq": 1, "manual_score": 0, "bonus_score": 0, "review_comment": "",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("显式 0 分应可保存: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var stored model.Submission
+	if err := e.db.First(&stored, f.submissionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.ManualScore == nil || *stored.ManualScore != 0 || stored.BonusScore != 0 {
+		t.Fatalf("显式 0 分应生效: %+v", stored)
+	}
+}
+
+// TestMyGradesEndpoint 验证学生个人成绩接口独立于本组提交历史，且不泄露其他小组提交。
+func TestMyGradesEndpoint(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	if rec, resp := e.do(t, http.MethodPost,
+		fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID), f.adminToken,
+		map[string]any{"expected_run_seq": 1, "manual_score": 12, "bonus_score": 3,
+			"review_comment": "批阅完成"}); rec.Code != http.StatusOK {
+		t.Fatalf("批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	// 学生调入一个没有任何提交的新小组。
+	var student model.User
+	if err := e.db.Where("student_id = ?", "20260001").First(&student).Error; err != nil {
+		t.Fatal(err)
+	}
+	newGroup := model.LabGroup{GroupNo: 7, Name: "第七组", ExpectedWatermarks: []string{}}
+	if err := e.db.Create(&newGroup).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Model(&model.LabGroupMember{}).Where("user_id = ?", student.ID).
+		Update("group_id", newGroup.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 本组提交历史为空，但个人成绩仍可见。
+	rec, resp := e.do(t, http.MethodGet,
+		fmt.Sprintf("/api/submissions/group?experiment_id=%d", f.experiment.ID), f.studentToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("读取提交历史失败: %d", rec.Code)
+	}
+	var items []service.SubmissionDTO
+	decodeData(t, resp, &items)
+	if len(items) != 0 {
+		t.Fatalf("新组无提交，历史应为空: %+v", items)
+	}
+
+	rec, resp = e.do(t, http.MethodGet,
+		fmt.Sprintf("/api/submissions/my-grades?experiment_id=%d", f.experiment.ID), f.studentToken, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("读取个人成绩失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var grades []service.MyGradeDTO
+	decodeData(t, resp, &grades)
+	if len(grades) != 1 {
+		t.Fatalf("应有 1 条个人成绩: %+v", grades)
+	}
+	grade := grades[0]
+	// 客观 10（该夹具规则下实时分）+ 主观 12 + 加分 3 = 25
+	if grade.FinalScore == nil || *grade.FinalScore != 25 {
+		t.Fatalf("个人成绩应为 25，实际 %v", grade.FinalScore)
+	}
+	if grade.GroupNo != 1 || grade.GroupID != f.group.ID || grade.SubmissionID != f.submissionID {
+		t.Fatalf("归属应指向原批阅小组: %+v", grade)
+	}
+	if grade.ReviewComment != "批阅完成" {
+		t.Fatalf("应带评语: %+v", grade)
+	}
+	// 只暴露自己的成绩，不含其他小组提交明细或文件路径。
+	if strings.Contains(string(resp.Data), "report_filename") ||
+		strings.Contains(string(resp.Data), "offline_files") ||
+		strings.Contains(string(resp.Data), "validation_results") {
+		t.Fatalf("个人成绩接口泄露了提交明细: %s", resp.Data)
+	}
+	// 助教与学生以外角色不可访问该学生接口。
+	if rec, _ := e.do(t, http.MethodGet, "/api/submissions/my-grades", f.taToken, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("助教访问学生个人成绩接口应 403，实际 %d", rec.Code)
+	}
+	if rec, _ := e.do(t, http.MethodGet, "/api/submissions/my-grades", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录应 401，实际 %d", rec.Code)
 	}
 }

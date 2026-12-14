@@ -210,7 +210,7 @@ func TestReviewRequiresResolutionForCrossGroupStudent(t *testing.T) {
 				ownerGroup = e.groupID
 			}
 			dto, err := e.review.Review(e.ctx, e.staffID(), subB.ID, ReviewInput{
-				ExpectedRunSeq: 1, ManualScore: 20,
+				ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(20), BonusScore: reviewScore(0),
 				ConflictResolutions: []ConflictResolution{
 					{StudentID: student.StudentID, OwnerGroupID: ownerGroup},
 				},

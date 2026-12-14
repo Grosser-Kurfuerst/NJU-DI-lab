@@ -202,3 +202,75 @@ func toSubmissionDTO(sub *model.Submission, submitterName string) SubmissionDTO 
 		CreatedAt: sub.CreatedAt,
 	}
 }
+
+// MyGradeDTO 是学生在某实验的个人最终成绩与归属，独立于当前小组的提交历史。
+// 只暴露该学生自己的成绩与归属小组信息，不含其他小组的提交记录或文件。
+type MyGradeDTO struct {
+	ExperimentID    int64      `json:"experiment_id"`
+	SubmissionID    int64      `json:"submission_id"`
+	GroupID         int64      `json:"group_id"`
+	GroupNo         int        `json:"group_no"`
+	GroupName       string     `json:"group_name"`
+	FinalScore      *float64   `json:"final_score"`
+	GradedAutoScore *float64   `json:"graded_auto_score"`
+	ManualScore     *float64   `json:"manual_score"`
+	BonusScore      float64    `json:"bonus_score"`
+	ReviewComment   string     `json:"review_comment"`
+	ReviewedAt      *time.Time `json:"reviewed_at"`
+}
+
+// MyGrades 返回学生的实验维度个人成绩：按已批阅正式版成员快照归属，
+// 覆盖批后调组、新组无提交/未批阅、已被移出小组等场景。
+func (s *SubmissionService) MyGrades(ctx context.Context, userID int64, experimentID *int64) ([]MyGradeDTO, error) {
+	db := s.db.WithContext(ctx)
+	var experimentIDs []int64
+	if experimentID != nil {
+		experimentIDs = []int64{*experimentID}
+	} else {
+		if err := db.Model(&model.Submission{}).
+			Where("is_final = TRUE AND reviewed_at IS NOT NULL").
+			Distinct().Order("experiment_id ASC").Pluck("experiment_id", &experimentIDs).Error; err != nil {
+			return nil, err
+		}
+	}
+	scoreCaps, err := s.scoreCaps(ctx, experimentIDs)
+	if err != nil {
+		return nil, err
+	}
+	grades, err := reviewedGradesTx(db, experimentIDs, userID, scoreCaps)
+	if err != nil {
+		return nil, err
+	}
+	if len(grades) == 0 {
+		return []MyGradeDTO{}, nil
+	}
+	groupIDs := make([]int64, 0, len(grades))
+	for _, grade := range grades {
+		groupIDs = append(groupIDs, grade.Submission.GroupID)
+	}
+	var groups []model.LabGroup
+	if err := db.Select("id", "group_no", "name").Where("id IN ?", groupIDs).Find(&groups).Error; err != nil {
+		return nil, err
+	}
+	groupByID := make(map[int64]model.LabGroup, len(groups))
+	for i := range groups {
+		groupByID[groups[i].ID] = groups[i]
+	}
+	items := make([]MyGradeDTO, 0, len(grades))
+	for _, experimentID := range experimentIDs {
+		grade, ok := grades[experimentID]
+		if !ok {
+			continue
+		}
+		sub := grade.Submission
+		group := groupByID[sub.GroupID]
+		items = append(items, MyGradeDTO{
+			ExperimentID: experimentID, SubmissionID: sub.ID,
+			GroupID: sub.GroupID, GroupNo: group.GroupNo, GroupName: group.Name,
+			FinalScore: grade.Score, GradedAutoScore: sub.GradedAutoScore,
+			ManualScore: sub.ManualScore, BonusScore: sub.BonusScore,
+			ReviewComment: sub.ReviewComment, ReviewedAt: sub.ReviewedAt,
+		})
+	}
+	return items, nil
+}

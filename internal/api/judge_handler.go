@@ -279,16 +279,26 @@ func (h *JudgeHandler) judgeResult(c *gin.Context) {
 // groupSubmissions 返回本组提交历史。
 func (h *JudgeHandler) groupSubmissions(c *gin.Context) {
 	user := middleware.CurrentUser(c)
-	var experimentID *int64
-	if raw := strings.TrimSpace(c.Query("experiment_id")); raw != "" {
-		id, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || id <= 0 {
-			response.Fail(c, response.BadRequest("experiment_id 不合法"))
-			return
-		}
-		experimentID = &id
+	experimentID, ok := optionalExperimentIDQuery(c)
+	if !ok {
+		return
 	}
 	items, err := h.subs.GroupSubmissions(c.Request.Context(), user.ID, experimentID)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, items)
+}
+
+// myGrades 返回当前学生的实验维度个人成绩（独立于本组提交历史）。
+func (h *JudgeHandler) myGrades(c *gin.Context) {
+	user := middleware.CurrentUser(c)
+	experimentID, ok := optionalExperimentIDQuery(c)
+	if !ok {
+		return
+	}
+	items, err := h.subs.MyGrades(c.Request.Context(), user.ID, experimentID)
 	if err != nil {
 		response.Fail(c, err)
 		return
@@ -317,6 +327,20 @@ func (h *JudgeHandler) serveSubmissionFile(c *gin.Context, kind string, inline b
 		return
 	}
 	serveStoredFile(c, h.store, rel, name, inline, contentType)
+}
+
+// optionalExperimentIDQuery 解析可选的 experiment_id 查询参数。
+func optionalExperimentIDQuery(c *gin.Context) (*int64, bool) {
+	raw := strings.TrimSpace(c.Query("experiment_id"))
+	if raw == "" {
+		return nil, true
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		response.Fail(c, response.BadRequest("experiment_id 不合法"))
+		return nil, false
+	}
+	return &id, true
 }
 
 func parseSubmissionID(c *gin.Context) (int64, bool) {

@@ -63,9 +63,15 @@ func judgeOutcomeSystemError(claimed judge.Claimed) judge.Outcome {
 
 // reviewInput 构造一份合法评分请求。
 func reviewInput(runSeq int, manual, bonus float64) ReviewInput {
-	return ReviewInput{ExpectedRunSeq: runSeq, ManualScore: manual, BonusScore: bonus,
-		ReviewComment: "完成度良好"}
+	return ReviewInput{ExpectedRunSeq: reviewSeq(runSeq), ManualScore: reviewScore(manual),
+		BonusScore: reviewScore(bonus), ReviewComment: "完成度良好"}
 }
+
+// reviewSeq 构造必填序号指针。
+func reviewSeq(v int) *int { return &v }
+
+// reviewScore 构造必填分值指针。
+func reviewScore(v float64) *float64 { return &v }
 
 // TestReviewProgressCoversAllGroups 验证进度总览覆盖未提交/待批阅/已批阅并支持筛选。
 func TestReviewProgressCoversAllGroups(t *testing.T) {
@@ -171,7 +177,7 @@ func TestReviewFreezesObjectiveAndSurvivesRetest(t *testing.T) {
 	}
 
 	dto, err := e.review.Review(e.ctx, e.staffID(), submissionID, ReviewInput{
-		ExpectedRunSeq: 1, ManualScore: 10, BonusScore: 5, ReviewComment: "很好",
+		ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(10), BonusScore: reviewScore(5), ReviewComment: "很好",
 		MemberAdjustments: map[string]model.MemberAdjustment{
 			fmt.Sprintf("%d", e.userID): {Weight: 0.8, Offset: -2},
 		},
@@ -375,23 +381,37 @@ func TestReviewValidatesScoreRanges(t *testing.T) {
 	submissionID, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
 	outsider := e.newOtherStudent(t)
 
+	// 每个用例基于合法请求只改一处，确保命中目标校验而非必填校验。
 	cases := []struct {
-		name string
-		in   ReviewInput
+		name  string
+		patch func(in *ReviewInput)
 	}{
-		{"主观分超上限", ReviewInput{ExpectedRunSeq: 1, ManualScore: 41}},
-		{"主观分为负", ReviewInput{ExpectedRunSeq: 1, ManualScore: -1}},
-		{"加分超上限", ReviewInput{ExpectedRunSeq: 1, BonusScore: 10000}},
-		{"权重超范围", ReviewInput{ExpectedRunSeq: 1, MemberAdjustments: map[string]model.MemberAdjustment{
-			fmt.Sprintf("%d", e.userID): {Weight: 2.5}}}},
-		{"加减分超范围", ReviewInput{ExpectedRunSeq: 1, MemberAdjustments: map[string]model.MemberAdjustment{
-			fmt.Sprintf("%d", e.userID): {Weight: 1, Offset: 101}}}},
-		{"非本组成员", ReviewInput{ExpectedRunSeq: 1, MemberAdjustments: map[string]model.MemberAdjustment{
-			fmt.Sprintf("%d", outsider): {Weight: 1}}}},
+		{"主观分超上限", func(in *ReviewInput) { in.ManualScore = reviewScore(41) }},
+		{"主观分为负", func(in *ReviewInput) { in.ManualScore = reviewScore(-1) }},
+		{"加分超上限", func(in *ReviewInput) { in.BonusScore = reviewScore(10000) }},
+		{"加分为负", func(in *ReviewInput) { in.BonusScore = reviewScore(-1) }},
+		{"权重超范围", func(in *ReviewInput) {
+			in.MemberAdjustments = map[string]model.MemberAdjustment{
+				fmt.Sprintf("%d", e.userID): {Weight: 2.5}}
+		}},
+		{"加减分超范围", func(in *ReviewInput) {
+			in.MemberAdjustments = map[string]model.MemberAdjustment{
+				fmt.Sprintf("%d", e.userID): {Weight: 1, Offset: 101}}
+		}},
+		{"非本组成员", func(in *ReviewInput) {
+			in.MemberAdjustments = map[string]model.MemberAdjustment{
+				fmt.Sprintf("%d", outsider): {Weight: 1}}
+		}},
+		{"缺少序号", func(in *ReviewInput) { in.ExpectedRunSeq = nil }},
+		{"缺少主观分", func(in *ReviewInput) { in.ManualScore = nil }},
+		{"缺少加分", func(in *ReviewInput) { in.BonusScore = nil }},
+		{"序号为负", func(in *ReviewInput) { in.ExpectedRunSeq = reviewSeq(-1) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := e.review.Review(e.ctx, e.staffID(), submissionID, tc.in)
+			in := reviewInput(1, 10, 0)
+			tc.patch(&in)
+			_, err := e.review.Review(e.ctx, e.staffID(), submissionID, in)
 			asAppError(t, err, response.CodeBadRequest)
 		})
 	}

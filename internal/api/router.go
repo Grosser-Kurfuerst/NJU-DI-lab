@@ -92,6 +92,7 @@ func NewRouter(db *gorm.DB, tokens *auth.Manager, authSvc *service.AuthService, 
 
 	authed.POST("/experiments/:id/submit", middleware.RequireRoles(model.RoleStudent), judgeH.submit)
 	authed.GET("/submissions/group", middleware.RequireRoles(model.RoleStudent), judgeH.groupSubmissions)
+	authed.GET("/submissions/my-grades", middleware.RequireRoles(model.RoleStudent), judgeH.myGrades)
 	authed.GET("/submissions/:id/report", judgeH.submissionReport)
 	authed.GET("/submissions/:id/code", judgeH.submissionCode)
 
