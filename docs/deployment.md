@@ -12,15 +12,37 @@
 
 ```text
 中心机（1 台，建议 4C8G+，独立数据盘）
-├── /opt/njudilab/deploy/            # 本仓库 deploy/ 目录内容（含 .env、docker-certs/）
-│   ├── docker-compose.yml           # postgres + backend + nginx 三服务，项目名固定 deploy
-│   └── .env                         # 生产环境变量（权限 600，严禁提交）
-├── /opt/njudilab/backups/           # 备份根目录（默认，权限 700）
-├── Docker 卷 deploy_pgdata          # PostgreSQL 数据
-└── Docker 卷 deploy_files           # 应用文件卷（挂载到 backend /data/files）
+├── /opt/njudilab/                       # 完整仓库源码（构建上下文 = 仓库根目录）
+│   ├── cmd/  internal/  migrations/     # Go 后端源码（backend.Dockerfile 构建所需）
+│   ├── web/                             # 前端源码（frontend.Dockerfile 构建所需）
+│   ├── go.mod  go.sum
+│   └── deploy/
+│       ├── docker-compose.yml           # postgres + backend + nginx 三服务，项目名固定 deploy
+│       ├── backend.Dockerfile           # 构建上下文为上一级目录（仓库根）
+│       ├── frontend.Dockerfile
+│       ├── nginx.conf
+│       ├── host-init/                   # 学生宿主机初始化脚本
+│       ├── scripts/                     # backup_restore.sh 与自测脚本
+│       ├── docker-certs/                # 宿主机 TLS 证书（按需创建，权限 600）
+│       └── .env                         # 生产环境变量（权限 600，严禁提交）
+├── /opt/njudilab/backups/               # 备份根目录（默认，权限 700）
+├── Docker 卷 deploy_pgdata              # PostgreSQL 数据
+└── Docker 卷 deploy_files               # 应用文件卷（挂载到 backend /data/files）
 
 学生宿主机（4 台）执行 deploy/host-init/init_host.sh，托管各组实验容器
 ```
+
+> **必须部署完整源码，不能只复制 `deploy/`**：两个 Dockerfile 的构建上下文都是 `deploy/` 的上一级
+> 目录（`docker-compose.yml` 中 `context: ..`），缺少 `cmd/`、`internal/`、`migrations/`、`web/`、
+> `go.mod`/`go.sum` 会导致 `docker compose build` 直接失败。
+>
+> ```bash
+> # 推荐方式：整仓拉取到 /opt/njudilab 后，所有构建/启动/备份命令都在 deploy 目录内执行
+> sudo mkdir -p /opt/njudilab && sudo chown "$USER" /opt/njudilab
+> git clone <仓库地址> /opt/njudilab
+> cd /opt/njudilab/deploy        # 后续 docker compose 与脚本都在此目录执行
+> ls /opt/njudilab               # 应能看到 cmd/ internal/ migrations/ web/ deploy/
+> ```
 
 - 只有 `backend` 挂载 `deploy_files`；`nginx` 不持有文件卷。
 - `postgres` 端口默认绑定 `127.0.0.1`，仅中心机本机可连；`nginx` 暴露 `80` 对外提供服务。
@@ -141,11 +163,19 @@
 
 ```bash
 # 1) 在干净环境准备同版本 .env（同一 CREDENTIAL_ENC_KEY 与数据库密码）
-# 2) 清空容器与数据卷（仅在确认是空环境/演练环境时执行！生产慎用）
-docker compose -p deploy down -v
-
-# 3) 恢复
+# 2) 直接恢复（脚本会自行只启动 PostgreSQL、校验空环境、恢复数据，最后启动应用）
 /opt/njudilab/deploy/scripts/backup_restore.sh restore --from /opt/njudilab/backups/<时间戳>
+```
+
+> **重复演练才需要的破坏性清理**：`docker compose -p deploy down -v` 会**删除数据库与文件卷**，
+> 只能在确认目标机器无任何真实数据、或已完整备份并明确要重演时执行；正常恢复流程**不需要**它。
+
+```bash
+# 仅演练环境、且确认可以丢弃本机数据时使用（破坏性，逐条确认后再执行）
+cd /opt/njudilab/deploy
+docker compose -p deploy ps                        # 确认没有在途业务
+docker compose -p deploy down -v                   # 删除容器 + deploy_pgdata + deploy_files
+docker compose -p deploy up -d postgres            # 可选：提前拉起空库
 ```
 
 脚本行为：校验 `SHA256SUMS` → 仅启动 PostgreSQL 并等待健康 → 确认数据库表数与 files 卷条目均为 0
@@ -175,7 +205,10 @@ docker run --rm -v deploy_files:/data:ro alpine:3.20 sh -c 'find /data -type f |
 # 凭据解密验证（必须用对应角色）：
 #   · 学生账号 GET /api/env/my 返回解密后的 SSH 密码与端口，确认历史环境凭据可解密；
 #   · 管理员账号 GET /api/admin/hosts/:id/environments 查看托管环境；
-#   · 学生端 ClickHouse 凭据：重新提交一次在线作业并触发预检，确认可连通。
+#   · 历史 ClickHouse 凭据（关键）：不能靠“重新提交/重新填密码”，那只会验证新凭据。
+#     正确做法：找到恢复前已存在的在线提交 → 不修改任何 ClickHouse 凭据 →
+#     由助教对这条历史提交触发“重新测试”→ 评测正常完成（说明历史密文可用原密钥解密）→
+#     同时确认该提交原有的批阅固化客观分/明细未被重测覆盖。
 TOKEN=$(curl -fsS -X POST http://127.0.0.1/api/auth/login \
   -H 'Content-Type: application/json' \
   -d '{"student_id":"<组内学生学号>","password":"<该学生密码>"}' | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
@@ -211,14 +244,19 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
 
 ## 七、UC-01 ~ UC-06 端到端验收
 
+编号与 [需求文档](requirements.md) 用例严格对齐；**登录注册属前置准备**（不再占用 UC 编号），
+**灾备恢复属独立验收项**（见第五节）。
+
 | 用例 | 步骤 | 通过标准 |
 | --- | --- | --- |
-| UC-01 登录与名册 | 管理员登录 → 导入名册 → 学生用学号+姓名注册 | 名册幂等、错学号/姓名被拒、首个管理员可登录 |
-| UC-02 建组与环境 | 学生建组/入组 → 开通托管环境 → 预检 ClickHouse | 成员与组号唯一、环境 `RUNNING`、预检三阶段通过 |
-| UC-03 提交作业 | 在线/离线各提交一次（PDF+源码+水印+CSV/凭据） | 落盘不可覆盖、组自动锁定、历史可见 |
-| UC-04 自动评测 | 触发评测 → 轮询结果 → 重测 | 状态机流转正确、重测保分、正式版唯一 |
-| UC-05 批阅与导出 | 进度页 → 全宽批阅 → 保存评分 → 切版冲突裁定 → 导出 | 40910/40911 按契约、固化分不被重测改写、CSV/XLSX 与学生端一致 |
-| UC-06 停复与备份 | 备份 → 空环境恢复 → 验收核对 | 校验和通过、数据/文件/凭据完整、服务可用 |
+| 前置：登录与名册 | 管理员登录 → 导入课程名册 → 学生用学号+姓名注册 | 首个管理员可登录；名册幂等；错学号/姓名被拒 |
+| UC-01 自助建组与加入小组 | 学生建组 / 加入小组 → 查看组内成员与组号 | 成员与组号唯一，容量与并发限制生效 |
+| UC-02 开通纯净容器与动态端口映射 | 开通托管环境 → 修改自定义端口 → 访问环境 | 环境进入 `RUNNING`；端口映射生效且 SSH 不断线 |
+| UC-03 ClickHouse 评测连接预检 | 在提交弹窗/控制台执行预检 | 三阶段（连通/认证/表名）通过，整次 ≤3s，同组 3s 冷却 |
+| UC-04 在线直连模式提交与自动评测 | 在线提交（PDF+源码+水印+凭据）→ 触发评测 → 轮询结果 | 落盘不可覆盖、组自动锁定、状态机流转正确、正式版唯一 |
+| UC-05 离线 CSV 模式提交与自动评测 | 离线提交（PDF+源码+水印+CSV）→ 触发评测 | 双模判定一致；重测保分；有效 0 分与未测区分 |
+| UC-06 在线批阅与全班成绩导出 | 进度页 → 全宽批阅 → 保存评分 → 切版冲突裁定 → 导出 CSV/XLSX | 40910/40911 按契约；固化分不被重测改写；CSV/XLSX 与学生端逐人一致 |
+| 独立验收：灾备恢复 | 第五节备份 → 空环境恢复 → 恢复后验证 | 校验和通过；数据/文件/SSH 与历史 ClickHouse 凭据可解；成绩快照完整 |
 
 ## 八、故障处置要点
 

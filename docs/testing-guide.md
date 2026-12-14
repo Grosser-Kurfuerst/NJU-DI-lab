@@ -206,7 +206,7 @@ M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机�
    - 覆盖同组先后批两版切正式版、批后调组导致同生跨两组时分别测试 `conflict_resolutions` 选择“保留原组”与“移交本组”；
    - 构造覆盖“未注册、未入组、零提交、未测试、系统异常、未批阅、已批零分、多版本最高分、批后调组裁定、个人系数微调”的全场景测试名册，逐人比对导出 CSV、XLSX 与学生端页面，确认三方对同一学号的归属、状态与最终得分 100% 一致。
 2. **全栈生产部署与配套灾备恢复（M3-4）**：
-   - 从空环境一键拉起中心 `deploy/docker-compose.yml`（项目名 `deploy`，PostgreSQL 默认仅绑定 `127.0.0.1`）配合宿主机清单端到端走通 `UC-01 ~ UC-06`：完整部署、环境变量、升级/停止/日志、宿主机检查清单与用例通过标准见 [生产部署与灾备操作手册](deployment.md)；
+   - 从空环境一键拉起中心 `deploy/docker-compose.yml`（项目名 `deploy`，PostgreSQL 默认仅绑定 `127.0.0.1`）配合宿主机清单端到端走通 `UC-01 ~ UC-06`（编号与需求文档一致：建组 / 开通容器 / 预检 / 在线评测 / 离线评测 / 批阅导出；登录注册为前置，灾备恢复为独立验收项）：完整部署、环境变量、升级/停止/日志、宿主机检查清单与用例通过标准见 [生产部署与灾备操作手册](deployment.md)；
    - 执行 `deploy/scripts/backup_restore.sh backup` 在一致停写窗口内完成 PostgreSQL + `deploy_files` 卷备份（脚本自动校验 dump 可读并生成 `SHA256SUMS`；`CREDENTIAL_ENC_KEY` 不进入备份包，须独立保管）；
    - 在干净空环境执行 `backup_restore.sh restore --from <备份目录>`：只启动 PostgreSQL、确认库与卷为空后恢复，最后才启动应用；随后按 deployment.md §5.4 核对数据库记录、提交 PDF/源码、成绩快照与凭据解密；
    - 脚本自检（无 Docker 环境也可执行）：`bash -n deploy/scripts/backup_restore.sh`、`deploy/scripts/test_backup_restore.sh`（假 docker 桩覆盖停写顺序、失败清理、损坏备份、库/卷非空、缺卷补建、无标签卷、文件数不一致）、`docker compose -p deploy config`（用临时变量，避免输出真实密钥）。
