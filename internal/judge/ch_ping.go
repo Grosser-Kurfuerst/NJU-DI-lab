@@ -11,7 +11,7 @@ import (
 // 预检诊断提示。
 const (
 	hintConnect  = "请排查容器内 ClickHouse 是否已启动且配置 listen_host 0.0.0.0"
-	hintReadonly = "若使用自建只读账号，请将 users.xml 中 readonly 设为 2 或改用 default 账号"
+	hintReadonly = "请使用仅授予所需 SELECT 权限、且未固定 readonly 的专用评测账号；平台请求会强制 readonly=1 与查询限额，账号级固定 readonly（1 或 2）会与请求冲突"
 	hintDeadline = "预检超过 3 秒预算，请确认 ClickHouse 负载与网络后重试"
 	hintCanceled = "请求已取消，请重新发起预检"
 )

@@ -389,7 +389,7 @@ func TestPingerStagesAndCooldown(t *testing.T) {
 		}
 	})
 
-	t.Run("认证失败提示只读账号排查", func(t *testing.T) {
+	t.Run("账号固定 readonly=2 提示改用仅授 SELECT 的专用账号", func(t *testing.T) {
 		endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, "Code: 164. DB::Exception: Cannot modify 'readonly' setting in readonly mode")
@@ -397,8 +397,30 @@ func TestPingerStagesAndCooldown(t *testing.T) {
 		result := NewPinger(NewClickHouseClient(), 3*time.Second).Ping(context.Background(), PingRequest{
 			Endpoint: endpoint, Auth: testAuth(),
 		})
-		if result.OK || result.Stage != StageAuth || !strings.Contains(result.Hint, "readonly 设为 2") {
-			t.Fatalf("只读账号诊断不正确: %+v", result)
+		if result.OK || result.Stage != StageAuth {
+			t.Fatalf("应停留 AUTH 阶段: %+v", result)
+		}
+		if !strings.Contains(result.Hint, "专用评测账号") || !strings.Contains(result.Hint, "未固定 readonly") {
+			t.Fatalf("提示应引导使用未固定 readonly 的专用账号，实际 %q", result.Hint)
+		}
+		if strings.Contains(result.Hint, "设为 2") || strings.Contains(result.Hint, "default 账号") {
+			t.Fatalf("提示不得再建议 readonly=2 或 default 账号，实际 %q", result.Hint)
+		}
+	})
+
+	t.Run("账号固定 readonly=1 拒绝设置 max_execution_time", func(t *testing.T) {
+		endpoint, _ := newMockClickHouse(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, "Code: 164. DB::Exception: Cannot modify 'max_execution_time' setting in readonly mode")
+		})
+		result := NewPinger(NewClickHouseClient(), 3*time.Second).Ping(context.Background(), PingRequest{
+			Endpoint: endpoint, Auth: testAuth(),
+		})
+		if result.OK || result.Stage != StageAuth {
+			t.Fatalf("应停留 AUTH 阶段: %+v", result)
+		}
+		if !strings.Contains(result.Hint, "仅授予所需 SELECT 权限") {
+			t.Fatalf("提示应引导使用最小 SELECT 权限的专用账号，实际 %q", result.Hint)
 		}
 	})
 

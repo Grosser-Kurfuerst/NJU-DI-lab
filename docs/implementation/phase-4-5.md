@@ -268,7 +268,7 @@ CREATE INDEX idx_submissions_pending_queue
   - 请求方式固定为 **`POST`（SQL 置于请求体 `text/plain`）**，URL 查询参数通过 `url.Values` 严格编码：`default_format=JSONEachRow&readonly=1&max_execution_time=3&max_result_rows=1000` 及绑定参数 `param_db=<database>`；
   - 认证使用 `X-ClickHouse-User`、`X-ClickHouse-Key`、`X-ClickHouse-Database` 请求头；
   - 响应读取强制包裹 **`io.LimitReader(resp.Body, 4*1024*1024+1)`**（单条查询响应上限 `4MB`，防止恶意或失控单行撑爆内存）；非 HTTP `200` 截断前 512 字节错误文本上报，逐行解析 `JSONEachRow` 并校验扫描无截断错误；
-  - **课程 ClickHouse 实况契约（已确认）**：学生容器安装 ClickHouse ≥ 22.x，开启 `/etc/clickhouse-server/config.xml` 中 `<listen_host>0.0.0.0</listen_host>`，保持默认端口 `8123`（HTTP）/ `9000`（TCP），账号使用 `default`（或 `<readonly>2</readonly>` 的专用只读账号）；若个别学生自建只读账号误配 `<readonly>1</readonly>` 导致 ClickHouse 返回 `Cannot modify ... setting in readonly mode`，预检在 `AUTH` 阶段透传该错误并附带明确排查提示（`若使用自建只读账号，请将 users.xml 中 readonly 设为 2 或改用 default 账号`）。
+  - **课程 ClickHouse 实况契约（已确认，v1.4 修订）**：学生容器安装 ClickHouse ≥ 22.x（已实测 25.8），开启 `/etc/clickhouse-server/config.xml` 中 `<listen_host>0.0.0.0</listen_host>`，保持默认端口 `8123`（HTTP）/ `9000`（TCP）；**统一推荐使用仅授予所需业务表与系统表 SELECT 权限、且不在账号级固定 `readonly` 的专用评测账号**（不推荐使用管理员账号）。平台请求本身会强制施加 `readonly=1`、`max_execution_time` 与结果限额，因此账号级 `readonly` 会与请求冲突：固定为 `2` 时拒绝平台传 `readonly=1`，固定为 `1` 时拒绝平台设置 `max_execution_time`，两者均返回 `Code: 164`（`Cannot modify ... setting in readonly mode`）。预检在 `AUTH` 阶段透传该错误并附带排查提示（`请使用仅授予所需 SELECT 权限、且未固定 readonly 的专用评测账号`），平台不做自动降级或重试。
 - **同步预检（`POST /api/judge/ping-clickhouse`）**：
   - 同组 `3s` 内存冷却限流（超频返回 HTTP `429` + 业务码 `42901`）；
   - **整次请求共享 `ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)`**（涵盖端点解析、连接、认证、查表与读响应全链路），零 DB 写操作：
@@ -442,7 +442,7 @@ CREATE INDEX idx_submissions_pending_queue
   - 覆盖双模断言单测矩阵：含 ClickHouse `UInt64` 字符串 `"10"` vs SQLite 整数 `10`、前导零字符串 `"001"` 不等于 `"1"`、`NULL`/缺列/空结果、同表多分片/空表/缺表/重复汇总行，验证在线与离线得分 100% 一致；
   - 验证 `TestUnit` 与 `ExperimentService.Update` 按 `test_units → experiments` 全局锁序执行双向兼容性复核且无死锁。
 - **子步 M3-1B（ClickHouse HTTP 客户端与双入口同步预检）**：
-  - 用课程真实 ClickHouse（`default` / `readonly=2` 及误配 `readonly=1` 排查提示）实测 URL 限额参数与三阶段预检（连通失败、认证失败、表名缺失、控制台无 `experiment_id` 成功、3s 总预算与 `42901` 限流），零提交记录；
+  - 用课程真实 ClickHouse（仅授 SELECT 且未固定 readonly 的专用账号，及误配 `readonly=1`/`readonly=2` 触发 Code 164 的排查提示）实测 URL 限额参数与三阶段预检（连通失败、认证失败、表名缺失、控制台无 `experiment_id` 成功、3s 总预算与 `42901` 限流），零提交记录；
   - 验证 `ChPingButton.vue` 在 `MyEnv.vue` 与 `SubmitDialog.vue` 共享生效。
 - **子步 M3-2A（双模提交、不可覆盖落盘、自动锁组与提交历史）**：
   - 无容器小组完成离线提交并锁组；纯人工实验（`auto_max_score = 0`）无 `TestUnit` 直接完成提交；

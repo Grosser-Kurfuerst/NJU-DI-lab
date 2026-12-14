@@ -158,7 +158,8 @@ func classifyFailure(status int, message string) string {
 	return StageQuery
 }
 
-// isReadonlySettingFailure 识别自建只读账号下发送 readonly 参数被拒的 ClickHouse 错误。
+// isReadonlySettingFailure 识别账号级固定 readonly 时拒绝平台请求设置的 ClickHouse 错误
+// （Code 164：账号固定 readonly=2 拒绝 readonly=1；固定 readonly=1 拒绝 max_execution_time）。
 func isReadonlySettingFailure(message string) bool {
 	lower := strings.ToLower(message)
 	return strings.Contains(lower, "readonly") && strings.Contains(lower, "setting")
