@@ -45,7 +45,7 @@
 2. 部署前自检（占位符清零、密码一致、密钥可解码）：
 
    ```bash
-   grep -n '<' .env || echo "占位符已全部替换"
+   grep -n '^[^#]*<' .env || echo "占位符已全部替换"
    python3 - <<'PY'
    import base64, os, re, urllib.parse
    env = dict(
@@ -55,7 +55,7 @@
    pw = env['POSTGRES_PASSWORD']
    dsn = env['DB_DSN']
    assert pw not in ('', 'test_pass_change_me'), '仍是弱密码'
-   assert urllib.parse.urlparse(dsn).password == pw, 'DB_DSN 密码与 POSTGRES_PASSWORD 不一致'
+   assert urllib.parse.unquote(urllib.parse.urlparse(dsn).password) == pw, 'DB_DSN 密码与 POSTGRES_PASSWORD 不一致'
    assert len(base64.b64decode(env['CREDENTIAL_ENC_KEY'])) == 32, 'CREDENTIAL_ENC_KEY 不是 32 字节'
    assert len(env['JWT_SECRET']) >= 32, 'JWT_SECRET 少于 32 字节'
    print('环境变量自检通过')
@@ -152,7 +152,15 @@ docker compose -p deploy down -v
 （否则拒绝覆盖并退出）→ 恢复数据库与文件卷 → 最后启动 backend/nginx。
 任何一步失败都会明确报错，并保持应用停止，避免处于「半恢复」状态对外服务。
 
-### 5.3 恢复后验证
+### 5.3 脚本自检（无 Docker 亦可执行）
+
+```bash
+bash -n deploy/scripts/backup_restore.sh
+deploy/scripts/test_backup_restore.sh   # 假 docker 桩：停写顺序、失败清理、损坏备份、
+                                        # 库/卷非空拒绝、缺卷补建、文件数不一致等 23 项断言
+```
+
+### 5.4 恢复后验证
 
 ```bash
 # 数据库记录与成绩快照
@@ -179,7 +187,7 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
 
 浏览器侧核对：历史提交 PDF/源码可下载、批阅页固化成绩与明细可读、成绩导出一致。
 
-### 5.4 备份范围边界
+### 5.5 备份范围边界
 
 - 备份范围：中心机 PostgreSQL 数据库 + `deploy_files` 文件卷（报告、源码、离线 CSV、水印）。
 - **不包含**：远端学生宿主机的实验容器数据（`/data/lab_groups/env_{id}/workspace`）、宿主机网关配置

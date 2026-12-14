@@ -89,6 +89,9 @@ ensure_files_volume() {
     --label "com.docker.compose.project=${PROJECT}" \
     --label "com.docker.compose.volume=files" \
     "${PROJECT}_files" >/dev/null
+  # 同名卷已存在但缺 Compose 标签时 create 不会补标签，这里明确暴露而不是静默继续。
+  [[ -n "$(files_volume)" ]] ||
+    die "${PROJECT}_files 已存在但缺少 Compose 标签，请手动删除该空卷后重试"
 }
 
 wait_postgres_healthy() {
@@ -123,7 +126,8 @@ start_backend() {
   [[ "${BACKEND_WAS_RUNNING}" == "1" && "${BACKEND_STARTED}" != "1" ]] || return 0
   BACKEND_STARTED=1
   log "恢复 backend 运行"
-  compose start backend >/dev/null
+  compose start backend >/dev/null ||
+    log "警告：backend 启动失败，请手动执行 docker compose -p ${PROJECT} start backend"
 }
 
 # dump_database 输出自定义格式备份到标准输出（供重定向落盘与校验）。
@@ -189,7 +193,8 @@ backup() {
   log "归档 /data/files 数据卷"
   archive_files >"${target}/files.tar.gz"
   [[ -s "${target}/files.tar.gz" ]] || die "文件卷归档为空"
-  tar -tzf "${target}/files.tar.gz" | grep -v '/$' | wc -l >"${target}/files.count"
+  # 与恢复端比对口径一致：直接统计卷内普通文件数（仅元数据扫描，不解包归档）。
+  volume_file_count >"${target}/files.count"
 
   (cd "${target}" && sha256sum db.dump files.tar.gz files.count >SHA256SUMS)
   BACKUP_OK=1
@@ -210,7 +215,7 @@ restore() {
   FROM_DIR="$(cd "${FROM_DIR}" && pwd)" || die "备份目录不存在：${FROM_DIR}"
   local db_dump="${FROM_DIR}/db.dump" files_tar="${FROM_DIR}/files.tar.gz"
   [[ -f "${db_dump}" && -f "${files_tar}" && -f "${FROM_DIR}/SHA256SUMS" ]] ||
-    die "备份目录不完整（需 db.dump、files.tar.gz、SHA256SUMS、files.count）"
+    die "备份目录不完整（需 db.dump、files.tar.gz、SHA256SUMS；files.count 为可选基线）"
   (cd "${FROM_DIR}" && sha256sum -c SHA256SUMS >/dev/null) || die "备份校验失败，拒绝恢复"
 
   require_credential_key
