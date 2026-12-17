@@ -10,6 +10,8 @@
 
 ## 一、部署拓扑与目录约定
 
+下文的构建命令适用于源码部署。正式中心机在 M3 升级时使用已验收的前后端镜像，保留原 PostgreSQL 端口映射。维护该实例前先核对现场 Compose 文件、镜像标签及端口，见 [M3 正式部署记录](m3-acceptance.md#正式中心机升级与人工验收)。
+
 ```text
 中心机（1 台，建议 4C8G+，独立数据盘）
 ├── /opt/njudilab/                       # 完整仓库源码（构建上下文 = 仓库根目录）
@@ -165,6 +167,8 @@
 纸质封存），恢复时必须使用同一密钥，否则历史 SSH/ClickHouse 凭据无法解密。
 
 ### 5.2 空环境恢复
+
+本机 Docker Socket 模式换机恢复时，备份包不含机器专属的 `deploy/docker-compose.override.yml`。执行 `restore` 前，按第九节在目标机重新创建该文件，配置 `.env` 中的 `LOCAL_DOCKER_HOST_ADDR`，并按 9.5 核对 Socket 挂载、宿主机映射和地址。
 
 ```bash
 # 1) 在干净环境准备同版本 .env（同一 CREDENTIAL_ENC_KEY 与数据库密码）
@@ -326,10 +330,11 @@ docker compose -p deploy up -d
 ```bash
 cd /opt/njudilab/deploy
 # 1) 保留原有 docker-compose.override.yml 里的 docker.sock 挂载，仅补 extra_hosts（若尚未有）
-# 2) .env 追加一行：LOCAL_DOCKER_HOST_ADDR=host.docker.internal
-# 3) 升级代码与镜像（升级命令同第三节，均不带 -f）
+# 2) 在 .env 中设置 LOCAL_DOCKER_HOST_ADDR=host.docker.internal
+# 3) 按第五节完成备份后，依次构建后端和包含前端静态资源的 nginx 镜像
 git pull
 docker compose -p deploy build backend
+docker compose -p deploy build nginx
 docker compose -p deploy up -d
 ```
 

@@ -4,6 +4,7 @@
 | --- | --- |
 | **文档版本** | v1.3（依据二轮数据库复现与评审修订评测终态、重测保分、切版冲突与数值类型语义） |
 | **所属里程碑** | M3（合并实施系统设计中的阶段四 + 阶段五，按方案 B 推进） |
+| **交付状态** | 已验收，交付版本 `da9bf10`。实测结果及与原方案的差异见 [M3 验收与交付记录](../m3-acceptance.md)。 |
 | **设计依据** | [需求文档（v1.2）](../requirements.md) · [系统设计文档（v2.3）](../system-design.md) · [阶段一、二实现方案（v1.2）](phase-1-2.md) · [阶段三实现方案（v1.3）](phase-3.md) |
 | **适用范围** | 编码前可直接据以开发规则管理、ClickHouse 同步预检、双模提交与 DB 事实队列评测引擎、全宽 PDF 批阅、名册基准成绩导出与生产部署交付 |
 
@@ -414,7 +415,7 @@ CREATE INDEX idx_submissions_pending_queue
 
 1. **路由、权限与导航入口（`web/src/router/index.ts` & `MainLayout.vue`）**：
    - `/submissions`（`STUDENT`）→ `SubmissionList.vue`：顶栏学生导航新增「我的提交」；`ExperimentDetail.vue` 顶部增加「提交作业」（打开 `SubmitDialog.vue`）与「查看本组提交」（跳 `/submissions?experiment_id=...`）；
-   - `/admin/test-units`（`ADMIN`）→ `TestUnitManage.vue`（承载 `TestUnitEditor.vue`）：顶栏管理员导航新增「评测规则」；`ExperimentManage.vue` 列表操作区增加「绑定规则」与「批阅进度」入口；
+   - `/admin/test-units`（`ADMIN`）→ `TestUnitManage.vue`（承载 `TestUnitEditor.vue`）：管理员导航提供「评测规则」，`ExperimentManage.vue` 列表提供「绑定规则」。原计划在该列表增加的批阅入口转入[后续优化](../optimization/m3-feedback.md#4-在实验管理列表增加批阅入口)；
    - `/admin/experiments/:id/submissions`（`TA`/`ADMIN`）→ `SubmissionProgress.vue`：**在 `ExperimentList.vue` 与 `ExperimentDetail.vue` 中对 `isStaff` 显示「批阅与成绩」按钮**，确保看不到 `/admin/experiments` 的 `TA` 助教有直接的批阅入口；
    - `/admin/submissions/:id/review`（`TA`/`ADMIN`，`meta: { roles: ['TA', 'ADMIN'], fullWidth: true }`）→ `SubmissionReview.vue`：`MainLayout.vue` 检测到 `route.meta.fullWidth` 时放开 `.main-inner` 的 `1240px` 宽度上限，保障全宽 PDF 阅卷体验。
 2. **`ChPingButton.vue`（双入口共享组件）**：同时挂载在 `MyEnv.vue`（托管 `RUNNING` 或静态模式下可见，不含 `experiment_id`）与 `SubmitDialog.vue` 在线 Tab（传入 `experiment_id`），共享同一凭据输入表单与 `{ ok, stage, version, matched_count, missing_tables, hint }` 诊断展示，内置 3s 冷却倒计时。
