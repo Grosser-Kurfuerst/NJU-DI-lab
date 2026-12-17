@@ -23,7 +23,7 @@
 - 复用现有设计系统变量（`var(--ink-primary)`、`var(--ink-muted)`、`var(--line-subtle)` 等）与 `PdfViewer.vue` 既有 `fill` 模式，**不改动 `PdfViewer.vue` 的渲染、懒加载、翻页与缩放 JS 逻辑**（仅补充 1 条 `fill` 模式 CSS 对齐规则；`fitWidth()` 保持点击时计算，不新增 `ResizeObserver`）。
 - 保持 `MainLayout.vue` 的 `.shell.viewport-fit`（`height: 100vh; overflow: hidden;`）视口锁高机制，不引入新的外层滚动条。
 - 同步更新 `web/scripts/verify-m3-ui.mjs` 中受文案调整影响的断言与描述，以及配套文档（`docs/student-guide.md`、`docs/implementation/phase-4-5.md`、`docs/requirements.md`、`docs/system-design.md`、`docs/optimization/m3-feedback.md`）；**保持 `docs/m3-acceptance.md` 历史验收记录原样**。
-- **窄屏范围边界**：`≤ 1024px` 最小验收宽度为 `768×720`（平板/半屏）；暂不修改 `JudgeResultModal.vue:142`（`760px`）与 `ConflictResolutionDialog.vue:37`（`640px`）的固定弹窗宽度（若后续需兼容 `< 768px` 手机端，再为两处补充 `max-width: calc(100vw - 32px)`）。
+- **窄屏范围边界**：**不做完整手机端适配**，最小正式验收视口保持 `768×720`（平板/半屏）；仅通过 2 行 CSS 防止全站固定宽度 `<el-dialog>` 在 `< 768px`（如笔记本半屏 `600px` 或手机临时查看）下横向溢出裁切。
 
 ---
 
@@ -36,7 +36,7 @@
 | `web/src/views/admin/GroupManage.vue` | 调整副标题、按钮、弹窗标题与调人提示文案 | 1 | +4 / -4 |
 | `web/src/views/SubmissionList.vue` | 调整文案 + 列宽（`150px + 192px`）与按钮对齐/长文件名截断 | 1、2 | +32 / -12 |
 | `web/src/views/admin/SubmissionProgress.vue` | 调整客观分副文案 | 1 | +1 / -1 |
-| `web/src/components/JudgeResultModal.vue` | 调整 `sourceNote` 三字段边界、来源提示与切换按钮文案 | 1 | +14 / -10 |
+| `web/src/components/JudgeResultModal.vue` | 调整 `sourceNote` 三字段边界、来源提示与切换按钮文案 + `.score-head` 允许折行 | 1、5 | +15 / -10 |
 | `web/src/utils/judgePolling.ts` | 调整 `scoreView` 批阅分说明文案 | 1 | +1 / -1 |
 | `web/src/utils/review.ts` | 调整 `reviewScoreView` 中的 `run_seq` 展示文案 | 1 | +3 / -3 |
 | `web/scripts/verify-m3-ui.mjs` | 同步第 219、368 行断言及第 204、385 行测试描述 | 1 | +4 / -4 |
@@ -44,12 +44,13 @@
 | `web/src/views/admin/SubmissionReview.vue` | 调整文案与 `scoreView` 空值判断 + 改为左右布局、长报错限高与成员系数网格 | 1、5 | +110 / -58 |
 | `web/src/layouts/MainLayout.vue` | 微调 `.main-inner.full-width` 内边距以释放更多阅卷高度 | 5 | +1 / -0 |
 | `web/src/components/PdfViewer.vue` | 仅为 `fill` 模式 `.scroll-stack` 设置 `align-items: safe center` | 5 | +3 / -0 |
+| `web/src/styles/theme.css` | 为 `.el-dialog` 补充 `max-width: calc(100vw - 24px)` 防止窄屏溢出 | 5 | +1 / -0 |
 | `docs/student-guide.md` | 同步去除“批阅固化 / 固化分值 / 已固化的批阅成绩”等术语 | 1 | +3 / -3 |
 | `docs/implementation/phase-4-5.md` | 同步 `ExperimentManage.vue` 入口与 `SubmissionReview.vue` 布局/文案描述 | 1、4、5 | +10 / -10 |
 | `docs/requirements.md` | 在 `FR-07.2` 补充一句 M3 验收后布局调整说明 | 5 | +1 / -1 |
 | `docs/system-design.md` | 在 `2.4` 补充一句 M3 验收后布局调整说明 | 5 | +1 / -1 |
-| `docs/optimization/m3-feedback.md` | 实施完成后更新第 3 行状态（第 1、2、4、5 项已完成，保留第 3 项待讨论） | 1、2、4、5 | +1 / -1 |
-| **合计** | **13 个代码/测试文件 + 5 个同步文档** | — | **约 +218 / -170** |
+| `docs/optimization/m3-feedback.md` | 实施完成后更新第 3 行状态（第 1、2、4、5 项已完成，保留第 3 项待实施） | 1、2、4、5 | +1 / -1 |
+| **合计** | **14 个代码/测试文件 + 5 个同步文档** | — | **约 +220 / -170** |
 
 ---
 
@@ -69,8 +70,6 @@
 | `graded_run_seq` | `null` / `undefined` | 隐藏批阅来源序号 |
 | `graded_run_seq` | `0` | `纯人工批阅` |
 | `graded_run_seq` | `> 0` | `来自第 N 轮评测` |
-
-> *(注：若更偏好「第 N 次」，实施时可将本节及 `verify-m3-ui.mjs:368` 中的「轮」统一替换为「次」，保持全仓一致即可。)*
 
 #### B. 术语替换对照表
 明确区分 **“当前有效客观分”** 与 **“批阅时的客观分”**（避免在重测异常保留旧分时误将历史分标成“最近一次评测得分”），且不与 **“最终成绩”** 混用：
@@ -135,7 +134,7 @@ const sourceNote = computed(() => {
   - 将「批阅固化的客观分 / 固化结果 / 固化分值 / 已固化的批阅成绩 / 批阅固化记录」同步替换为「批阅时的客观分 / 已批阅结果 / 批阅时的分值 / 已批阅的成绩 / 已批阅记录」。
 
 #### D. 登录页左侧精简（`web/src/views/Login.vue`）
-- **默认方案（保留精简品牌区）**：
+- **已确定方案（保留精简品牌区）**：
   - 第 69 行：将 `hero-badge` 从 `南京大学 · 软件学院课程实验平台` 精简为 `南京大学 · 软件学院`（避免与下方 `hero-title` 重复「实验平台」）；
   - 保留 `hero-title`（`数据集成实验平台`）与 `hero-footer`（`NJU-DI Lab · Data Integration Course`）；
   - 第 71–73 行：将 `hero-desc` 精简为单句 `面向《数据集成》课程的实验教学与评测平台。`；
@@ -143,7 +142,6 @@ const sourceNote = computed(() => {
   - 删除第 5 行未再使用的图标导入 `import { Collection, DataAnalysis, Document } from '@element-plus/icons-vue'`；
   - 删除第 262–299 行对应的 `.feature-list`、`.feature-list li`、`.feature-icon`、`.feature-title`、`.feature-sub` CSS 规则；
   - 将 `.auth-page`（第 206 行）列宽比例微调为 `minmax(340px, 0.9fr) 1.1fr`，视觉重心略向右侧登录卡片倾斜。
-- *(备选：若彻底移除左侧区改为单列居中卡片，可删去 `.hero-panel` 与对应样式，将 `.auth-page` 改为 `display: flex; align-items: center; justify-content: center;`，并显示 `.mobile-brand`。)*
 
 ---
 
@@ -411,7 +409,10 @@ const sourceNote = computed(() => {
      - `1366×768`：PDF 容器约 `954×610px`（实际滚动区约 `558px`）；
      - `1280×720`：PDF 容器约 `868×562px`（实际滚动区约 `510px`）；
      - `≤ 1024px`：自动回退为上下堆叠布局（`review-side` 限高 `45%` 且独立滚动）。
-5. **配套文档同步**：
+5. **全站弹窗窄屏防溢出（不做完整移动端适配）**：
+   - **`web/src/styles/theme.css:198-201`**：在 `.el-dialog` 中追加 `max-width: calc(100vw - 24px);`（该文件在 `main.ts:5` 晚于 Element Plus 默认样式引入，全站 13 个固定宽 `500px`～`900px` 弹窗统一受限，桌面端宽于弹窗时无影响）；
+   - **`web/src/components/JudgeResultModal.vue:239-245`**：在 `.score-head` 中追加 `flex-wrap: wrap;`，避免极窄视口下分数与通过/未通过标签挤在一起。
+6. **配套文档同步**：
    - **`docs/implementation/phase-4-5.md`**：同步第 `91` 行（`「批阅进度」` → `「批阅与成绩」`）、第 `94` 行、第 `418–420` 行（入口与全宽说明）、第 `423–427` 行（文案与左右布局、版本/测试按钮位置）、第 `455–456` 行（子步 M3-3 验收描述）；
    - **`docs/requirements.md:124`**：在 `FR-07.2` 末尾补充简短备注（M3 验收后已调整为桌面端左 PDF / 右侧常驻批阅栏，窄屏回退上下堆叠）；
    - **`docs/system-design.md:159`**：在 `2.4` 补充相同简短备注；
@@ -427,7 +428,7 @@ const sourceNote = computed(() => {
 - **改动点**：`Login.vue`、`MyGroup.vue`、`GroupManage.vue`、`SubmissionList.vue`、`SubmissionProgress.vue`、`JudgeResultModal.vue`、`judgePolling.ts`、`review.ts`、`verify-m3-ui.mjs`、`ExperimentManage.vue`、`SubmissionReview.vue`（仅文案与 `scoreView` 空值判断）、`docs/student-guide.md`。
 - **实现需求**：消除内部术语、补齐三字段序号边界与客观分来源语义、精简登录页、修复「我的提交」按钮对齐且不增宽表格、补齐「实验管理」批阅入口。
 - **验收条件**：
-  1. `rg -n '受控|强制建组|跨组调人|调人|固化|run_seq' web/src docs/student-guide.md` 作为人工核查清单：确认所有命中项仅剩代码注释、API 字段/标识符与非展示文本，无面向用户的残留术语；
+  1. `grep -rnE '受控|强制建组|跨组调人|调人|固化|run_seq' web/src docs/student-guide.md` 作为人工核查清单：确认所有命中项仅剩代码注释、API 字段/标识符与非展示文本，无面向用户的残留术语；
   2. **六种评测状态核查**（未测试、纯人工、有效 0 分、重测中、重测系统异常、批阅后重测）：均不出现「第 0 轮评测」，历史有效分与批阅时客观分来源清晰，未批阅与纯人工批阅不混淆；
   3. 登录页 `1366×768` 与 `1920×1080` 下无 `feature-list`，品牌信息简洁、无 TypeScript 未使用导入警告；
   4. 「我的提交」在 `1280`、`1366`、`1920px` 下「自动评测」两按钮稳定同排、整表不新增横向滚动；在未测试、已测试、可重测、含 `last_error`、下载中 loading 图标、超长文件名状态下，「文件」与「自动评测」两列**顶边对齐、换行后首按钮无 12px 缩进、长文件名省略且悬停显示全名、按钮不横向溢出**；
@@ -436,7 +437,7 @@ const sourceNote = computed(() => {
 - **建议提交信息**：`style(web): 精简页面文案、对齐提交按钮并补充实验管理批阅入口`
 
 ### 阶段 2：批阅页左右布局改造与文档同步（第 5 项）
-- **改动点**：`SubmissionReview.vue`、`MainLayout.vue`、`PdfViewer.vue`、`docs/implementation/phase-4-5.md`、`docs/requirements.md`、`docs/system-design.md`、`docs/optimization/m3-feedback.md`。
+- **改动点**：`SubmissionReview.vue`、`MainLayout.vue`、`PdfViewer.vue`、`web/src/styles/theme.css`、`JudgeResultModal.vue`（`.score-head` 折行）、`docs/implementation/phase-4-5.md`、`docs/requirements.md`、`docs/system-design.md`、`docs/optimization/m3-feedback.md`。
 - **实现需求**：桌面端改为左 PDF / 右侧常驻批阅栏双栏独立滚动，修复连续模式左侧裁切，限高长报错告警，优化成员系数输入框布局，窄屏回退上下堆叠，并同步配套文档。
 - **验收条件**：
   1. 在 **Node 24** 环境下 `npm --prefix web run verify:m3-ui && npm --prefix web run build` 通过；
@@ -456,7 +457,8 @@ const sourceNote = computed(() => {
      - 切换版本与 `F5` 刷新后，PDF、评分表单、保存目标属于同一提交；
      - 重测轮询与 `40910` 刷新保留评分草稿，不自动重新提交；
      - 保存评分与切换正式版两条路径的 `40911` 冲突裁定弹窗均正常工作；
-  4. 配套文档已按 3.4 第 5 条同步，`docs/m3-acceptance.md` 未被修改。
+     - 抽查 `600px` 宽视口打开「评测明细」与「裁定成绩归属」弹窗：弹窗不横向溢出视口、头部不挤压、内部表格可横向滚动；
+  4. 配套文档已按 3.4 第 6 条同步，`docs/m3-acceptance.md` 未被修改。
 - **建议提交信息**：`feat(web): 将批阅页改为桌面端左右分栏独立滚动布局`
 
 ---
