@@ -2,7 +2,6 @@
 import { computed, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Collection, DataAnalysis, Document } from '@element-plus/icons-vue'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import { passwordError } from '@/utils/password'
 import { useAuthStore } from '@/stores/auth'
@@ -66,35 +65,9 @@ async function submitRegister() {
     <aside class="hero-panel">
       <div class="hero-bg" aria-hidden="true" />
       <div class="hero-content">
-        <div class="hero-badge">南京大学 · 软件学院课程实验平台</div>
+        <div class="hero-badge">南京大学 · 软件学院</div>
         <h1 class="hero-title">数据集成实验平台</h1>
-        <p class="hero-desc">
-          面向《数据集成》课程的一体化实验工作台，支持名册核验、小组协作、实验指导书在线流式阅读与数据源探活。
-        </p>
-
-        <ul class="feature-list">
-          <li>
-            <span class="feature-icon"><el-icon><Document /></el-icon></span>
-            <div>
-              <div class="feature-title">受控实验文档与附件分发</div>
-              <div class="feature-sub">支持 Markdown 代码高亮一键复制、PDF 分片流式浏览与安全下载</div>
-            </div>
-          </li>
-          <li>
-            <span class="feature-icon"><el-icon><Collection /></el-icon></span>
-            <div>
-              <div class="feature-title">实验小组协同管理</div>
-              <div class="feature-sub">自助建组、开放大厅入组，自动生成每组专属 Kafka 消费组标识</div>
-            </div>
-          </li>
-          <li>
-            <span class="feature-icon"><el-icon><DataAnalysis /></el-icon></span>
-            <div>
-              <div class="feature-title">内网数据源实时探活</div>
-              <div class="feature-sub">持续监测课程 Hive / Kafka 连通性与延迟，实验环境状态一目了然</div>
-            </div>
-          </li>
-        </ul>
+        <p class="hero-desc">面向《数据集成》课程的实验教学与评测平台。</p>
 
         <div class="hero-footer mono">NJU-DI Lab · Data Integration Course</div>
       </div>
@@ -203,7 +176,7 @@ async function submitRegister() {
 .auth-page {
   min-height: 100vh;
   display: grid;
-  grid-template-columns: minmax(380px, 1.05fr) 1fr;
+  grid-template-columns: minmax(340px, 0.9fr) 1.1fr;
   background: var(--surface-page);
 }
 
@@ -257,45 +230,6 @@ async function submitRegister() {
   font-size: 15px;
   line-height: 1.7;
   color: rgba(255, 255, 255, 0.82);
-}
-
-.feature-list {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.feature-list li {
-  display: flex;
-  align-items: flex-start;
-  gap: 14px;
-}
-
-.feature-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.14);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 17px;
-  flex-shrink: 0;
-}
-
-.feature-title {
-  font-size: 14.5px;
-  font-weight: 600;
-}
-
-.feature-sub {
-  margin-top: 2px;
-  font-size: 13px;
-  color: rgba(255, 255, 255, 0.72);
 }
 
 .hero-footer {

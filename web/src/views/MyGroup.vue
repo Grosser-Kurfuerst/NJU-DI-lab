@@ -138,7 +138,7 @@ onMounted(async () => {
       <div class="staff-icon"><el-icon><UserFilled /></el-icon></div>
       <div class="staff-body">
         <h3>助教 / 管理员无需自助加入学生小组</h3>
-        <p>你可以直接前往「小组管理」查看全班分组、强制建组、跨组调人、锁定小组或批量导入 Kafka 水印。</p>
+        <p>你可以前往「小组管理」查看全班分组，创建小组、调整成员、锁定或解锁小组，导入 Kafka 水印。</p>
         <el-button type="primary" @click="router.push('/admin/groups')">前往小组管理</el-button>
       </div>
     </section>

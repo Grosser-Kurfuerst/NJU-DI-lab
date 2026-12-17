@@ -155,7 +155,7 @@ onMounted(load)
     <div class="page-header">
       <div>
         <h1 class="page-title">小组管理</h1>
-        <p class="page-subtitle">查看全班实验小组与成员明细，支持强制建组、跨组调人、锁定状态控制与 Kafka 水印导入</p>
+        <p class="page-subtitle">查看全班分组，创建小组、调整成员、锁定或解锁小组，导入 Kafka 水印。</p>
       </div>
       <div class="page-actions">
         <el-button @click="openWatermark">
@@ -168,7 +168,7 @@ onMounted(load)
         </el-button>
         <el-button type="primary" @click="openCreate">
           <el-icon><Plus /></el-icon>
-          <span>强制建组</span>
+          <span>创建小组</span>
         </el-button>
       </div>
     </div>
@@ -274,7 +274,7 @@ onMounted(load)
       </el-table>
     </div>
 
-    <el-dialog v-model="createVisible" title="强制建组" width="500px">
+    <el-dialog v-model="createVisible" title="创建小组" width="500px">
       <el-form label-position="top">
         <el-form-item label="小组名称">
           <el-input v-model="createForm.name" maxlength="64" placeholder="请输入小组名称" />
@@ -297,7 +297,7 @@ onMounted(load)
     </el-dialog>
 
     <el-dialog v-model="moveVisible" title="调整成员归属" width="500px">
-      <p class="dialog-hint">助教/管理员调人可越过小组锁定状态，但目标小组仍受最大人数限制。</p>
+      <p class="dialog-hint">助教和管理员可调整已锁定小组的成员，目标小组仍受人数上限限制。</p>
       <el-form label-position="top">
         <el-form-item label="选择学生">
           <el-select v-model="moveForm.user_id" filterable placeholder="按姓名或学号检索" style="width: 100%">

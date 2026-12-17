@@ -219,7 +219,7 @@ async function submitReview(resolutions?: ConflictChoice[]) {
       ),
       conflict_resolutions: resolutions ? toConflictResolutions(resolutions) : undefined,
     })
-    ElMessage.success('评分已保存并固化为正式版')
+    ElMessage.success('评分已保存，当前版本已设为正式版')
     conflictVisible.value = false
     await load({ resetForm: true })
   } catch (error) {
@@ -351,17 +351,19 @@ onMounted(() => load({ resetForm: true }))
     <div class="review-scorebar surface-card">
       <div class="score-line">
         <div class="score-block">
-          <span class="score-k">客观分</span>
+          <span class="score-k">当前有效客观分</span>
           <span class="score-v tabular">{{ scoreView?.objective ?? '—' }}</span>
           <span class="score-note">{{ scoreView?.objectiveNote }}</span>
-          <span class="score-note">
-            当前 run_seq {{ current?.run_seq }} · 有效版本 {{ current?.valid_run_seq ?? '无' }}
-          </span>
         </div>
-        <div v-if="scoreView?.graded !== null" class="score-block">
-          <span class="score-k">批阅固化客观分</span>
+        <div v-if="scoreView && scoreView.graded !== null" class="score-block">
+          <span class="score-k">批阅时的客观分</span>
           <span class="score-v tabular">{{ scoreView?.graded }}</span>
-          <span class="score-note">固化版本 run_seq {{ current?.graded_run_seq }}</span>
+          <span
+            v-if="current?.graded_run_seq !== null && current?.graded_run_seq !== undefined"
+            class="score-note"
+          >
+            {{ current.graded_run_seq === 0 ? '纯人工批阅' : `来自第 ${current.graded_run_seq} 轮评测` }}
+          </span>
         </div>
         <div class="score-block">
           <span class="score-k">小组总评</span>

@@ -56,7 +56,7 @@ export function reviewScoreView(record: ReviewSubmissionRecord, pureManual: bool
       objectiveNote:
         record.valid_run_seq === null
           ? '本次评测进行中，暂无有效成绩'
-          : `评测进行中，展示 run_seq ${record.valid_run_seq} 的历史有效成绩`,
+          : `评测进行中，展示第 ${record.valid_run_seq} 轮评测的有效得分`,
       graded,
       canReview: false,
       blockedReason: '该提交正在排队或评测中，请等待本次评测完成',
@@ -78,7 +78,7 @@ export function reviewScoreView(record: ReviewSubmissionRecord, pureManual: bool
   if (record.test_status === 'SYSTEM_ERROR') {
     return {
       objective: record.auto_score,
-      objectiveNote: `最新重测系统异常，按 run_seq ${record.valid_run_seq} 的历史有效成绩批阅`,
+      objectiveNote: `最新重测系统异常，按第 ${record.valid_run_seq} 轮评测的有效得分批阅`,
       graded,
       canReview: true,
       blockedReason: '',
@@ -87,7 +87,7 @@ export function reviewScoreView(record: ReviewSubmissionRecord, pureManual: bool
   return {
     objective: record.auto_score,
     objectiveNote:
-      record.auto_score === 0 ? '有效评测 0 分' : `最新有效评测（run_seq ${record.valid_run_seq}）`,
+      record.auto_score === 0 ? '有效评测 0 分' : `最近一次有效评测（第 ${record.valid_run_seq} 轮）`,
     graded,
     canReview: true,
     blockedReason: '',

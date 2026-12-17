@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRouter } from 'vue-router'
 import { Document, FolderOpened, Plus, Upload } from '@element-plus/icons-vue'
 import {
   createExperiment,
@@ -16,6 +17,7 @@ import { errorMessage, isForbiddenHandled } from '@/api/http'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import type { ExperimentSummary, TestUnit } from '@/api/types'
 
+const router = useRouter()
 const items = ref<ExperimentSummary[]>([])
 const loading = ref(false)
 const dialogVisible = ref(false)
@@ -289,7 +291,7 @@ onMounted(load)
     <div class="page-header">
       <div>
         <h1 class="page-title">实验管理</h1>
-        <p class="page-subtitle">发布与维护各阶段实验文档，独立上传或替换受控 PDF 与附件压缩包</p>
+        <p class="page-subtitle">发布和编辑实验，上传或替换 PDF 指导书和附件。</p>
       </div>
       <div class="page-actions">
         <el-button type="primary" @click="openCreate">
@@ -363,11 +365,21 @@ onMounted(load)
         </el-table-column>
         <el-table-column label="操作" width="400" align="right">
           <template #default="{ row }">
-            <el-button size="small" plain @click="openEdit(row)">编辑</el-button>
-            <el-button size="small" plain @click="openRule(row)">绑定规则</el-button>
-            <el-button size="small" plain @click="openUpload(row, 'pdf')">PDF</el-button>
-            <el-button size="small" plain @click="openUpload(row, 'attachment')">附件</el-button>
-            <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
+            <div class="row-actions">
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                @click="router.push(`/admin/experiments/${row.id}/submissions`)"
+              >
+                批阅与成绩
+              </el-button>
+              <el-button size="small" plain @click="openEdit(row)">编辑</el-button>
+              <el-button size="small" plain @click="openRule(row)">绑定规则</el-button>
+              <el-button size="small" plain @click="openUpload(row, 'pdf')">PDF</el-button>
+              <el-button size="small" plain @click="openUpload(row, 'attachment')">附件</el-button>
+              <el-button size="small" type="danger" text @click="remove(row)">删除</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -515,6 +527,18 @@ onMounted(load)
 <style scoped>
 .table-wrap {
   padding: 6px;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+}
+
+.row-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 .exp-name {

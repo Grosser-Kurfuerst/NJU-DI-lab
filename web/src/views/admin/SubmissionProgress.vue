@@ -166,7 +166,7 @@ onMounted(load)
           <template #default="{ row }">
             <div class="tabular score-main">{{ objectiveText(row) }}</div>
             <div v-if="row.final_submission?.graded_auto_score !== null && row.final_submission" class="group-meta tabular">
-              固化 {{ row.final_submission.graded_auto_score }}
+              批阅时 {{ row.final_submission.graded_auto_score }}
             </div>
           </template>
         </el-table-column>

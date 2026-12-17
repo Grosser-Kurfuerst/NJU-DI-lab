@@ -201,7 +201,7 @@ check(
     !isPureManualExperiment({ auto_max_score: 30, test_unit_id: 1 }),
 )
 
-console.log('客观分口径（未评测/有效零分/历史有效成绩/最新分/批阅固化分）')
+console.log('客观分口径（未评测/有效零分/历史有效成绩/最新分/批阅时客观分）')
 const unreviewed = { test_status: 'NOT_TESTED', auto_score: 0, valid_run_seq: null, graded_auto_score: null, reviewed_at: null }
 check('未评测显示未评测', scoreView(unreviewed).main === '-' && scoreView(unreviewed).note === '未评测')
 const zero = { test_status: 'FAILED', auto_score: 0, valid_run_seq: 1, graded_auto_score: null, reviewed_at: null }
@@ -216,7 +216,7 @@ check(
 const noValid = { test_status: 'SYSTEM_ERROR', auto_score: 0, valid_run_seq: null, graded_auto_score: null, reviewed_at: null }
 check('无有效成绩的系统异常不显示 0 分', scoreView(noValid).main === '-' && scoreView(noValid).note.includes('系统异常'))
 const reviewed = { test_status: 'PASSED', auto_score: 30, valid_run_seq: 2, graded_auto_score: 28, reviewed_at: '2026-01-01T00:00:00Z' }
-check('批阅固化分与最新评测分分开标注', scoreView(reviewed).note.includes('批阅固化 28'))
+check('批阅时客观分与最近一次评测分分开标注', scoreView(reviewed).note.includes('批阅时 28'))
 const latest = { test_status: 'PARTIAL_PASSED', auto_score: 20, valid_run_seq: 3, graded_auto_score: null, reviewed_at: null }
 check('最新重测分标注来源', scoreView(latest).main === '20' && scoreView(latest).note === '最新评测')
 
@@ -365,7 +365,7 @@ check('有效零分标注来源', reviewScoreView(reviewRecord({ auto_score: 0 }
 const review_retesting = reviewScoreView(reviewRecord({ test_status: 'TESTING', valid_run_seq: 1, auto_score: 28 }), false)
 check(
   '重测中不可批阅且展示历史有效分',
-  !review_retesting.canReview && review_retesting.objective === 28 && review_retesting.objectiveNote.includes('历史有效成绩'),
+  !review_retesting.canReview && review_retesting.objective === 28 && review_retesting.objectiveNote === '评测进行中，展示第 1 轮评测的有效得分',
 )
 const review_sysError = reviewScoreView(reviewRecord({ test_status: 'SYSTEM_ERROR', valid_run_seq: 1, auto_score: 28 }), false)
 check(
@@ -382,7 +382,7 @@ check('未测试不可批阅', !review_notTested.canReview && review_notTested.o
 const review_pureManual = reviewScoreView(reviewRecord({ test_status: 'NOT_TESTED', valid_run_seq: null, auto_score: 0 }), true)
 check('纯人工实验可直接批阅且客观分 0', review_pureManual.canReview && review_pureManual.objective === 0)
 const review_reviewedRecord = reviewScoreView(reviewRecord({ reviewed_at: '2026-01-01T00:00:00Z', graded_auto_score: 24 }), false)
-check('固化分与实时分分开返回', review_reviewedRecord.graded === 24 && review_reviewedRecord.objective === 30)
+check('批阅时客观分与实时分分开返回', review_reviewedRecord.graded === 24 && review_reviewedRecord.objective === 30)
 
 console.log('导出 JSON Blob 业务错误还原')
 {

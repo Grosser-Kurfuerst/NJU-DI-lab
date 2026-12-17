@@ -104,7 +104,7 @@ export function scoreView(record: ScoreRecord): ScoreView {
     return { main, note: '历史有效成绩（重测中）', tone: 'warn' }
   }
   if (record.reviewed_at !== null && record.graded_auto_score !== null) {
-    return { main, note: `最新评测（批阅固化 ${record.graded_auto_score}）`, tone: 'normal' }
+    return { main, note: `最近一次评测（批阅时 ${record.graded_auto_score}）`, tone: 'normal' }
   }
   if (record.auto_score === 0) {
     return { main, note: '有效零分', tone: 'warn' }

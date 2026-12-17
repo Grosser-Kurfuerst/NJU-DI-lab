@@ -176,7 +176,7 @@ onMounted(load)
       <div>
         <h1 class="page-title">我的提交</h1>
         <p class="page-subtitle">
-          本组提交历史与正式计分版本；客观分在评测完成后更新，批阅固化分由助教批阅后确定
+          查看本组历次提交和计分版本。重新评测会更新测试结果，不会改变本次提交已批阅的成绩。
         </p>
       </div>
       <div class="page-actions">
@@ -228,10 +228,10 @@ onMounted(load)
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="评测状态" width="170">
+        <el-table-column label="评测状态" width="150">
           <template #default="{ row }">
             <el-tag :type="statusOf(row).type" effect="light" size="small">{{ statusOf(row).label }}</el-tag>
-            <div class="sub-meta tabular">run_seq {{ row.run_seq }}</div>
+            <div v-if="row.run_seq > 0" class="sub-meta tabular">第 {{ row.run_seq }} 轮评测</div>
             <div v-if="pending(row)" class="sub-meta">自动刷新中…</div>
           </template>
         </el-table-column>
@@ -249,7 +249,7 @@ onMounted(load)
               <el-tag size="small" type="success" effect="plain">已批阅</el-tag>
               <div v-if="row.review_comment" class="sub-meta">{{ row.review_comment }}</div>
               <div class="sub-meta tabular">
-                固化客观分 {{ row.graded_auto_score ?? '-' }} · 主观分 {{ row.manual_score ?? '-' }}
+                批阅时客观分 {{ row.graded_auto_score ?? '-' }} · 主观分 {{ row.manual_score ?? '-' }}
               </div>
             </template>
             <span v-else class="muted">未批阅</span>
@@ -260,17 +260,21 @@ onMounted(load)
             <div class="file-cell">
               <el-button size="small" plain :loading="downloadingId === row.id" @click="download(row, 'report')">
                 <el-icon><Download /></el-icon>
-                <span>{{ row.report_filename || '报告' }}</span>
+                <span class="file-btn-name" :title="row.report_filename || '报告'">{{
+                  row.report_filename || '报告'
+                }}</span>
               </el-button>
               <el-button size="small" plain :loading="downloadingId === row.id" @click="download(row, 'code')">
                 <el-icon><Download /></el-icon>
-                <span>{{ row.code_filename || '源码' }}</span>
+                <span class="file-btn-name" :title="row.code_filename || '源码'">{{
+                  row.code_filename || '源码'
+                }}</span>
               </el-button>
             </div>
             <div v-if="row.last_error" class="sub-meta error">{{ row.last_error }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="自动评测" width="170">
+        <el-table-column label="自动评测" width="192">
           <template #default="{ row }">
             <div class="file-cell">
               <el-button
@@ -379,9 +383,36 @@ onMounted(load)
   font-size: 12.5px;
 }
 
+.table-wrap :deep(.el-table td.el-table__cell) {
+  vertical-align: top;
+}
+
 .file-cell {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+}
+
+.file-cell :deep(.el-button) {
+  margin-left: 0;
+  max-width: 100%;
+}
+
+.file-cell :deep(.el-button > span) {
+  min-width: 0;
+}
+
+.file-btn-name {
+  display: inline-block;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.file-cell + .sub-meta {
+  margin-top: 4px;
 }
 </style>

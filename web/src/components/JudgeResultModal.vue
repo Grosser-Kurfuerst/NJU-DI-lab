@@ -59,13 +59,20 @@ const scoreDisplay = computed(() => {
 
 const sourceNote = computed(() => {
   if (showingGraded.value) {
-    return `批阅固化明细（固化版本 run_seq ${props.gradedRunSeq ?? 0}）`
+    if (props.gradedRunSeq === null || props.gradedRunSeq === undefined) return '批阅时的评测明细'
+    if (props.gradedRunSeq === 0) return '批阅时的评测明细（纯人工批阅）'
+    return `批阅时的评测明细（第 ${props.gradedRunSeq} 轮评测）`
   }
   const current = result.value
   if (!current) return ''
-  return `最新评测明细（run_seq ${current.run_seq}${
-    current.valid_run_seq !== null ? `，有效版本 ${current.valid_run_seq}` : ''
-  }）`
+  if (current.run_seq <= 0) return '评测明细'
+  const validPart =
+    current.valid_run_seq === null
+      ? '，暂无有效结果'
+      : current.valid_run_seq !== current.run_seq
+        ? `，有效结果来自第 ${current.valid_run_seq} 轮`
+        : ''
+  return `评测明细（第 ${current.run_seq} 轮${validPart}）`
 })
 
 const passedCount = computed(() => activeItems.value.filter((item) => item.status === 'PASS').length)
@@ -76,10 +83,10 @@ const validHint = computed(() => {
   const current = result.value
   if (!current || current.valid_run_seq === null) return ''
   if (current.test_status === 'TESTING' || current.test_status === 'QUEUED') {
-    return `本次重测仍在进行，当前展示的是 run_seq ${current.valid_run_seq} 的有效成绩`
+    return `本次重测仍在进行，当前展示的是第 ${current.valid_run_seq} 轮评测的有效得分`
   }
   if (current.test_status === 'SYSTEM_ERROR') {
-    return `最新重测系统异常，已保留 run_seq ${current.valid_run_seq} 的有效成绩 ${current.auto_score} 分`
+    return `最新重测系统异常，已保留第 ${current.valid_run_seq} 轮评测的有效得分 ${current.auto_score} 分`
   }
   return ''
 })
@@ -151,7 +158,7 @@ defineExpose({ reload: load })
       <template v-if="result">
         <el-radio-group v-if="hasGraded" v-model="view" size="small" class="view-switch">
           <el-radio-button value="latest">最新评测明细</el-radio-button>
-          <el-radio-button value="graded">批阅固化明细</el-radio-button>
+          <el-radio-button value="graded">批阅时的明细</el-radio-button>
         </el-radio-group>
         <div class="score-head">
           <div>
