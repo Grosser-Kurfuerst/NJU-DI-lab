@@ -404,6 +404,7 @@ async function handleLogout() {
   max-width: none;
   height: 100%;
   min-height: 0;
+  padding: 14px 20px 16px;
   display: flex;
   flex-direction: column;
 }

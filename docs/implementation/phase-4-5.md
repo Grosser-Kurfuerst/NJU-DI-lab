@@ -88,10 +88,10 @@ njudilab/
 │       ├── ExperimentDetail.vue             # 学生侧挂「提交作业 / 查看本组提交」；TA/ADMIN 挂「批阅与成绩」入口
 │       ├── SubmissionList.vue               # 本组提交历史、正式版徽章、个人最终成绩展示、开始测试/重测
 │       └── admin/
-│           ├── ExperimentManage.vue         # 增加「绑定规则」与「批阅进度」操作入口
+│           ├── ExperimentManage.vue         # 增加「绑定规则」与「批阅与成绩」操作入口
 │           ├── TestUnitManage.vue           # 评测规则管理页（承载 TestUnitEditor.vue）
 │           ├── SubmissionProgress.vue       # 全量小组进度总览（独立展示最新提交时间与正式版时间）+ 导出
-│           └── SubmissionReview.vue         # 全宽 PdfViewer(pdfUrl) + 顶部/底部常驻批阅栏（含冲突归属裁定弹窗）
+│           └── SubmissionReview.vue         # 桌面端左侧 PdfViewer(pdfUrl) + 右侧常驻批阅栏（独立滚动，窄屏回退上下堆叠；含冲突归属裁定弹窗）
 └── deploy/
     ├── docker-compose.yml                   # 补充 JUDGE_WORKERS，将 postgres 端口收紧为 ${POSTGRES_BIND_ADDR:-127.0.0.1}:5432:5432
     └── scripts/backup_restore.sh            # 对齐生产 /opt/njudilab/deploy 与 -p deploy 约定的 PG + /data/files 配套备份恢复脚本
@@ -415,16 +415,16 @@ CREATE INDEX idx_submissions_pending_queue
 
 1. **路由、权限与导航入口（`web/src/router/index.ts` & `MainLayout.vue`）**：
    - `/submissions`（`STUDENT`）→ `SubmissionList.vue`：顶栏学生导航新增「我的提交」；`ExperimentDetail.vue` 顶部增加「提交作业」（打开 `SubmitDialog.vue`）与「查看本组提交」（跳 `/submissions?experiment_id=...`）；
-   - `/admin/test-units`（`ADMIN`）→ `TestUnitManage.vue`（承载 `TestUnitEditor.vue`）：管理员导航提供「评测规则」，`ExperimentManage.vue` 列表提供「绑定规则」。原计划在该列表增加的批阅入口转入[后续优化](../optimization/m3-feedback.md#4-在实验管理列表增加批阅入口)；
+   - `/admin/test-units`（`ADMIN`）→ `TestUnitManage.vue`（承载 `TestUnitEditor.vue`）：管理员导航提供「评测规则」，`ExperimentManage.vue` 列表提供「绑定规则」与「批阅与成绩」入口（操作列首位，`width="400"` 不变，见[前端体验优化方案](../optimization/m3-frontend-polish-plan.md)）；
    - `/admin/experiments/:id/submissions`（`TA`/`ADMIN`）→ `SubmissionProgress.vue`：**在 `ExperimentList.vue` 与 `ExperimentDetail.vue` 中对 `isStaff` 显示「批阅与成绩」按钮**，确保看不到 `/admin/experiments` 的 `TA` 助教有直接的批阅入口；
-   - `/admin/submissions/:id/review`（`TA`/`ADMIN`，`meta: { roles: ['TA', 'ADMIN'], fullWidth: true }`）→ `SubmissionReview.vue`：`MainLayout.vue` 检测到 `route.meta.fullWidth` 时放开 `.main-inner` 的 `1240px` 宽度上限，保障全宽 PDF 阅卷体验。
+   - `/admin/submissions/:id/review`（`TA`/`ADMIN`，`meta: { roles: ['TA', 'ADMIN'], fullWidth: true }`）→ `SubmissionReview.vue`：`MainLayout.vue` 检测到 `route.meta.fullWidth` 时放开 `.main-inner` 的 `1240px` 宽度上限并收紧内边距；桌面端为左 PDF / 右批阅栏双栏各自独立滚动，`≤ 1024px` 回退上下堆叠。
 2. **`ChPingButton.vue`（双入口共享组件）**：同时挂载在 `MyEnv.vue`（托管 `RUNNING` 或静态模式下可见，不含 `experiment_id`）与 `SubmitDialog.vue` 在线 Tab（传入 `experiment_id`），共享同一凭据输入表单与 `{ ok, stage, version, matched_count, missing_tables, hint }` 诊断展示，内置 3s 冷却倒计时。
 3. **`SubmitDialog.vue`**：直接消费 `GET /api/experiments/:id` 返回的 `submission_spec` 动态渲染在线/离线表单、离线 CSV 槽位、单文件/总大小上限校验、标准一键导表命令及上传进度条；当 `submission_spec.pure_manual === true` 时仅展示报告与源码上传区。
-4. **`SubmissionList.vue` & `JudgeResultModal.vue`**：`usePolling.ts`（`TESTING` 1s / `QUEUED` 3s，组件卸载清理）；列表高亮正式计分版并明确展示当前学生个人最终成绩（若批阅后后台曾重测，分开标注“批阅固化客观分”与“最新重测分”）。
-5. **`admin/SubmissionReview.vue`（非分屏全宽阅读）**：
-   - 主区域 100% 宽度复用 M1 的 `PdfViewer.vue`（传入 `pdfUrl="/api/submissions/${id}/report"`），页面直接 `F5` 刷新时先通过 `GET /api/judge/result/:id` 反查 `experiment_id`/`group_id` 加载同组版本列表；
-   - 顶部常驻工具栏（组号、版本切换器 +「设为正式版」、**「开始测试 / 重新测试」**按钮并接入 `usePolling` 轮询、下载源码包按钮、展开固化/实时客观明细抽屉）；点击「设为正式版」若遇 `40911` 复用相同冲突裁定弹窗附 `conflict_resolutions` 重新提交；
-   - 底部常驻打分栏（展示当前成员与权重、自动分只读；若最新重测为 `SYSTEM_ERROR` 且保留上一次有效分，醒目提示 `last_error` 并标明当前基准 `valid_run_seq`；主观分/加分/评语、可折叠个人系数微调、保存评分按钮）；遇 `40910` 提示刷新核对新分，遇 `40911` 弹窗逐人勾选“移交本组”或“保留原组”后附 `conflict_resolutions` 重新提交。
+4. **`SubmissionList.vue` & `JudgeResultModal.vue`**：`usePolling.ts`（`TESTING` 1s / `QUEUED` 3s，组件卸载清理）；列表高亮正式计分版并明确展示当前学生个人最终成绩（若批阅后后台曾重测，分开标注“当前有效客观分/最近一次评测”与“批阅时的客观分”；评测轮次统一以「第 N 轮评测」展示，未测试不显示「第 0 轮」）。
+5. **`admin/SubmissionReview.vue`（桌面端左 PDF / 右批阅栏）**：
+   - 左侧 `.review-body` 复用 M1 的 `PdfViewer.vue`（传入 `pdfUrl="/api/submissions/${id}/report"`，`fill` 模式独立滚动）；页面直接 `F5` 刷新时先通过 `GET /api/judge/result/:id` 反查 `experiment_id`/`group_id` 加载同组版本列表；
+   - 顶部工具栏（返回进度、组号与名称、正式版/已批阅标签、评测明细、下载源码包按钮）；长 `last_error` 告警限高内滚，避免压扁 PDF 区域；
+   - 右侧常驻 `.review-side` 批阅面板（独立滚动，宽 360px，`≤ 1279px` 收窄至 320px，`≤ 1024px` 回退上下堆叠并限高 45%）：提交版本切换器 +「设为正式版」/「开始测试 / 重新测试」（纯人工实验仅隐藏测试按钮，仍可设为正式版，接入 `usePolling` 轮询）、分数汇总（当前有效客观分 / 批阅时的客观分 / 小组总评）、主观分/加分/评语、可折叠个人系数微调、保存评分按钮；若最新重测为 `SYSTEM_ERROR` 且保留上一次有效分，醒目提示 `last_error` 并标明当前基准轮次；点击「设为正式版」若遇 `40911` 复用相同冲突裁定弹窗附 `conflict_resolutions` 重新提交；遇 `40910` 提示刷新核对新分，遇 `40911` 弹窗逐人勾选“移交本组”或“保留原组”后附 `conflict_resolutions` 重新提交。
 
 ---
 
@@ -452,8 +452,8 @@ CREATE INDEX idx_submissions_pending_queue
   - 两组连续上传同名表不同数据（含带 UTF-8 BOM 的 Excel CSV）互不串数据；
   - 覆盖边界场景：终态判定表全分支（`PASSED`/`PARTIAL_PASSED`/`FAILED`/`SYSTEM_ERROR`）、有效 0 分优于未测、全未测选最新、**已有高分 A 重测中或重测落 `SYSTEM_ERROR` 时保留 `valid_run_seq`/`auto_score` 不被低分 B 取代**、规则不兼容变更入队返 `40005`、规则更新后旧入队任务恢复仍用旧快照、60s 孤儿重置递增 `run_seq` 拒收僵尸 Worker、重测中并发写回与人工切版无死锁、正常停机按顺序退出 Worker 且不误标超时、15s 耗尽后独立上下文成功落库不卡 `TESTING`、超期学生触发评测返 `40303`、非本组触发返 `40301`；
   - **压测验收**：在线、离线分别以 **10 组并发**同时触发典型作业三规则（1 水印 + 10 SQL、CSV ≤ 20MB），分别记录排队、纯执行、终态写回三段耗时，验证纯执行 ≤ 5s、P95 端到端 ≤ 15s。
-- **子步 M3-3（全宽 PDF 批阅、历史切版冲突裁定与名册导出）**：
-  - `TA` 角色从实验大厅进入批阅进度页与全宽 PDF 批阅页（支持直接 `F5` 刷新与顶部「开始测试/重新测试」）；
+- **子步 M3-3（PDF 批阅、历史切版冲突裁定与名册导出）**：
+  - `TA` 角色从实验大厅/实验详情进入、`ADMIN` 可从「实验管理」列表进入批阅进度页与左右分栏 PDF 批阅页（支持直接 `F5` 刷新与侧栏「开始测试/重新测试」）；
   - 验证 **四步历史切版冲突复现场景**（A 组批 v1 → 切未批 v2 → 张三调 B 组并批阅 → A 组切回已批 v1 必须返回 `40911` 并经 `conflict_resolutions` 裁定后消除双归属）；
   - 验证纯人工实验提交直接归类「未批阅」并可 `NOT_TESTED` 直接批阅、`score_cap == NULL` 与非空封顶公式、并发重测触发 `40910`；
   - 用涵盖“未注册、未入组、零提交、未测试、系统异常、未批阅、已批零分、多版本最高分、批后调组裁定、个人系数微调”的测试名册核对 CSV（含 UTF-8 BOM）、XLSX 与学生端页面，三方对同一学号的归属与最终成绩 100% 一致。

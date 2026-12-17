@@ -198,6 +198,7 @@ pre,
 .el-dialog {
   border-radius: var(--radius-lg);
   overflow: hidden;
+  max-width: calc(100vw - 24px);
 }
 
 .el-dialog__header {

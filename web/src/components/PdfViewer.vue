@@ -508,6 +508,10 @@ onBeforeUnmount(async () => {
   gap: 18px;
 }
 
+.pdf-viewer.fill .scroll-stack {
+  align-items: safe center;
+}
+
 .page-slot {
   display: flex;
   flex-direction: column;

@@ -1,6 +1,6 @@
 # M3 使用反馈与优化清单
 
-记录日期为 2026-12-17，作为 [M3 验收](../m3-acceptance.md)后的优化事项单独跟踪。以下五项均尚未实施代码改动：第 1、2、4、5 项见[前端体验优化实现方案](m3-frontend-polish-plan.md)，第 3 项见[增量更新提交材料实现方案](m3-incremental-submission-plan.md)。
+记录日期为 2026-12-17，作为 [M3 验收](../m3-acceptance.md)后的优化事项单独跟踪。第 1、2、4、5 项已按[前端体验优化实现方案](m3-frontend-polish-plan.md)实施；第 3 项已确认规则、待实施，方案见[增量更新提交材料实现方案](m3-incremental-submission-plan.md)。
 
 ## 1. 精简页面文案
 

@@ -275,46 +275,13 @@ onMounted(() => load({ resetForm: true }))
         <span v-if="currentGroup" class="group-label">
           第 {{ currentGroup.group_no }} 组 · {{ currentGroup.name }}
         </span>
-        <el-select
-          :model-value="currentId"
-          style="width: 260px"
-          placeholder="选择提交版本"
-          @change="switchVersion"
-        >
-          <el-option
-            v-for="version in versions"
-            :key="version.id"
-            :value="version.id"
-            :label="`#${version.id} · ${version.test_status}${version.is_final ? ' · 正式版' : ''}`"
-          />
-        </el-select>
         <el-tag v-if="current?.is_final" type="success" effect="light" size="small">正式版</el-tag>
         <el-tag v-if="current?.reviewed_at" type="success" effect="plain" size="small">已批阅</el-tag>
       </div>
       <div class="toolbar-right">
-        <el-button
-          v-if="!progress?.pure_manual"
-          type="primary"
-          plain
-          :icon="VideoPlay"
-          :loading="running"
-          :disabled="current ? isPendingStatus(current.test_status) : true"
-          @click="triggerJudge"
-        >
-          {{ current?.test_status === 'NOT_TESTED' ? '开始测试' : '重新测试' }}
-        </el-button>
         <el-button plain @click="resultVisible = true">评测明细</el-button>
         <el-button :loading="downloading" :icon="Download" plain @click="download('code')">
           源码包
-        </el-button>
-        <el-button
-          :loading="switching"
-          type="warning"
-          plain
-          :disabled="!current || current.is_final"
-          @click="markFinal()"
-        >
-          设为正式版
         </el-button>
       </div>
     </div>
@@ -330,7 +297,7 @@ onMounted(() => load({ resetForm: true }))
     </el-alert>
     <el-alert
       v-if="current?.last_error"
-      class="review-alert"
+      class="review-alert review-error-alert"
       type="error"
       :closable="false"
       :title="`最新评测系统异常：${current.last_error}`"
@@ -343,106 +310,168 @@ onMounted(() => load({ resetForm: true }))
       :title="scoreView.blockedReason"
     />
 
-    <div class="review-body">
-      <PdfViewer v-if="current" :pdf-url="pdfUrl" fill />
-      <el-empty v-else description="提交不存在或无权访问" />
-    </div>
-
-    <div class="review-scorebar surface-card">
-      <div class="score-line">
-        <div class="score-block">
-          <span class="score-k">当前有效客观分</span>
-          <span class="score-v tabular">{{ scoreView?.objective ?? '—' }}</span>
-          <span class="score-note">{{ scoreView?.objectiveNote }}</span>
-        </div>
-        <div v-if="scoreView && scoreView.graded !== null" class="score-block">
-          <span class="score-k">批阅时的客观分</span>
-          <span class="score-v tabular">{{ scoreView?.graded }}</span>
-          <span
-            v-if="current?.graded_run_seq !== null && current?.graded_run_seq !== undefined"
-            class="score-note"
-          >
-            {{ current.graded_run_seq === 0 ? '纯人工批阅' : `来自第 ${current.graded_run_seq} 轮评测` }}
-          </span>
-        </div>
-        <div class="score-block">
-          <span class="score-k">小组总评</span>
-          <span class="score-v tabular">{{ groupTotal ?? '—' }}</span>
-          <span v-if="progress?.score_cap !== null" class="score-note">
-            封顶 {{ progress?.score_cap }}
-          </span>
-        </div>
+    <div class="review-main">
+      <div class="review-body">
+        <PdfViewer v-if="current" :pdf-url="pdfUrl" fill />
+        <el-empty v-else description="提交不存在或无权访问" />
       </div>
 
-      <div class="score-form">
-        <el-input-number
-          v-model="manualScore"
-          :min="0"
-          :max="progress?.manual_max_score ?? 0"
-          :precision="2"
-          controls-position="right"
+      <aside class="review-side surface-card">
+        <div class="side-section version-section">
+          <span class="side-title">提交版本</span>
+          <el-select
+            :model-value="currentId"
+            style="width: 100%"
+            placeholder="选择提交版本"
+            @change="switchVersion"
+          >
+            <el-option
+              v-for="version in versions"
+              :key="version.id"
+              :value="version.id"
+              :label="`#${version.id} · ${version.test_status}${version.is_final ? ' · 正式版' : ''}`"
+            />
+          </el-select>
+          <div class="side-btn-row">
+            <el-button
+              :loading="switching"
+              type="warning"
+              plain
+              :disabled="!current || current.is_final"
+              @click="markFinal()"
+            >
+              设为正式版
+            </el-button>
+            <el-button
+              v-if="!progress?.pure_manual"
+              type="primary"
+              plain
+              :icon="VideoPlay"
+              :loading="running"
+              :disabled="current ? isPendingStatus(current.test_status) : true"
+              @click="triggerJudge"
+            >
+              {{ current?.test_status === 'NOT_TESTED' ? '开始测试' : '重新测试' }}
+            </el-button>
+          </div>
+        </div>
+
+        <div class="score-grid">
+          <div class="score-block">
+            <span class="score-k">当前有效客观分</span>
+            <span class="score-v tabular">{{ scoreView?.objective ?? '—' }}</span>
+            <span class="score-note">{{ scoreView?.objectiveNote }}</span>
+          </div>
+          <div v-if="scoreView && scoreView.graded !== null" class="score-block">
+            <span class="score-k">批阅时的客观分</span>
+            <span class="score-v tabular">{{ scoreView?.graded }}</span>
+            <span
+              v-if="current?.graded_run_seq !== null && current?.graded_run_seq !== undefined"
+              class="score-note"
+            >
+              {{ current.graded_run_seq === 0 ? '纯人工批阅' : `来自第 ${current.graded_run_seq} 轮评测` }}
+            </span>
+          </div>
+          <div class="score-block wide">
+            <span class="score-k">小组总评</span>
+            <span class="score-v tabular">{{ groupTotal ?? '—' }}</span>
+            <span v-if="progress?.score_cap !== null" class="score-note">
+              封顶 {{ progress?.score_cap }}
+            </span>
+          </div>
+        </div>
+
+        <div class="score-fields">
+          <div class="field-item">
+            <span class="form-label">主观分（满分 {{ progress?.manual_max_score ?? 0 }}）</span>
+            <el-input-number
+              v-model="manualScore"
+              :min="0"
+              :max="progress?.manual_max_score ?? 0"
+              :precision="2"
+              controls-position="right"
+              style="width: 100%"
+            />
+          </div>
+          <div class="field-item">
+            <span class="form-label">加分</span>
+            <el-input-number
+              v-model="bonusScore"
+              :min="0"
+              :max="9999.99"
+              :precision="2"
+              controls-position="right"
+              style="width: 100%"
+            />
+          </div>
+        </div>
+
+        <el-input
+          v-model="reviewComment"
+          type="textarea"
+          :rows="4"
+          placeholder="评语（学生可见）"
+          class="comment-input"
         />
-        <span class="form-label">主观分（满分 {{ progress?.manual_max_score ?? 0 }}）</span>
-        <el-input-number
-          v-model="bonusScore"
-          :min="0"
-          :max="9999.99"
-          :precision="2"
-          controls-position="right"
-        />
-        <span class="form-label">加分</span>
-        <el-button text type="primary" @click="showAdjustments = !showAdjustments">
+
+        <el-button text type="primary" class="adjust-toggle" @click="showAdjustments = !showAdjustments">
           {{ showAdjustments ? '收起个人系数' : '展开个人系数' }}
         </el-button>
-        <el-button
-          type="primary"
-          :loading="saving"
-          :disabled="!canSave"
-          @click="submitReview()"
-        >
-          保存评分
-        </el-button>
-        <span v-if="manualScore === null || bonusScore === null" class="form-label">
-          请填写主观分与加分：清空或留空时无法保存，0 分需显式填写
-        </span>
-      </div>
 
-      <el-input
-        v-model="reviewComment"
-        type="textarea"
-        :rows="2"
-        placeholder="评语（学生可见）"
-        class="comment-input"
-      />
-
-      <div v-if="showAdjustments" class="adjustments">
-        <div v-for="member in currentGroup?.members ?? []" :key="member.user_id" class="adjust-row">
-          <span class="adjust-name">{{ member.real_name }}</span>
-          <span class="mono adjust-id">{{ member.student_id }}</span>
-          <el-input-number
-            :model-value="adjustmentOf(member.user_id).weight"
-            :min="0"
-            :max="2"
-            :step="0.1"
-            :precision="2"
-            size="small"
-            controls-position="right"
-            @update:model-value="(value: number | undefined) => updateAdjustment(member.user_id, { weight: value ?? 1 })"
-          />
-          <span class="form-label">权重</span>
-          <el-input-number
-            :model-value="adjustmentOf(member.user_id).offset"
-            :min="-100"
-            :max="100"
-            :step="1"
-            :precision="2"
-            size="small"
-            controls-position="right"
-            @update:model-value="(value: number | undefined) => updateAdjustment(member.user_id, { offset: value ?? 0 })"
-          />
-          <span class="form-label">加减分</span>
+        <div v-if="showAdjustments" class="adjustments">
+          <div v-for="member in currentGroup?.members ?? []" :key="member.user_id" class="adjust-row">
+            <div class="adjust-head">
+              <span class="adjust-name">{{ member.real_name }}</span>
+              <span class="mono adjust-id">{{ member.student_id }}</span>
+            </div>
+            <div class="score-fields">
+              <div class="field-item">
+                <span class="form-label">权重</span>
+                <el-input-number
+                  :model-value="adjustmentOf(member.user_id).weight"
+                  :min="0"
+                  :max="2"
+                  :step="0.1"
+                  :precision="2"
+                  size="small"
+                  controls-position="right"
+                  style="width: 100%"
+                  @update:model-value="(value: number | undefined) => updateAdjustment(member.user_id, { weight: value ?? 1 })"
+                />
+              </div>
+              <div class="field-item">
+                <span class="form-label">加减分</span>
+                <el-input-number
+                  :model-value="adjustmentOf(member.user_id).offset"
+                  :min="-100"
+                  :max="100"
+                  :step="1"
+                  :precision="2"
+                  size="small"
+                  controls-position="right"
+                  style="width: 100%"
+                  @update:model-value="(value: number | undefined) => updateAdjustment(member.user_id, { offset: value ?? 0 })"
+                />
+              </div>
+            </div>
+          </div>
         </div>
-      </div>
+
+        <div class="side-footer">
+          <el-button
+            type="primary"
+            :loading="saving"
+            :disabled="!canSave"
+            style="width: 100%"
+            @click="submitReview()"
+          >
+            保存评分
+          </el-button>
+          <span v-if="manualScore === null || bonusScore === null" class="form-label">
+            请填写主观分与加分：清空或留空时无法保存，0 分需显式填写
+          </span>
+        </div>
+      </aside>
     </div>
 
     <JudgeResultModal
@@ -501,35 +530,84 @@ onMounted(() => load({ resetForm: true }))
   margin: 0;
 }
 
-/* PDF 阅读区占据剩余高度，仅其内部滚动。 */
-.review-body {
+/* 超长 last_error 限高内滚，避免把 PDF 区域压扁。 */
+.review-error-alert {
+  max-height: 96px;
+  overflow-y: auto;
+  align-items: flex-start;
+}
+
+.review-error-alert :deep(.el-alert__content),
+.review-error-alert :deep(.el-alert__title) {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.review-main {
   flex: 1;
   min-height: 0;
-  width: 100%;
+  display: flex;
+  gap: 12px;
+}
+
+/* 左侧 PDF 阅读区，仅其内部滚动。 */
+.review-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
 
-.review-scorebar {
+.review-side {
+  width: 360px;
   flex-shrink: 0;
-  max-height: 45%;
+  min-height: 0;
   overflow-y: auto;
-  padding: 12px 14px;
+  padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
-.score-line {
+.side-section {
   display: flex;
-  gap: 24px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.side-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.side-btn-row {
+  display: flex;
+  gap: 8px;
+}
+
+.side-btn-row :deep(.el-button) {
+  flex: 1;
+  margin-left: 0;
+}
+
+.score-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 
 .score-block {
   display: flex;
-  align-items: baseline;
-  gap: 6px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.score-block.wide {
+  grid-column: 1 / -1;
 }
 
 .score-k {
@@ -548,11 +626,17 @@ onMounted(() => load({ resetForm: true }))
   color: var(--ink-muted);
 }
 
-.score-form {
+.score-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.field-item {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 
 .form-label {
@@ -564,27 +648,60 @@ onMounted(() => load({ resetForm: true }))
   width: 100%;
 }
 
+.adjust-toggle {
+  align-self: flex-start;
+}
+
 .adjustments {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .adjust-row {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-subtle);
+}
+
+.adjust-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
 }
 
 .adjust-name {
   font-weight: 600;
-  min-width: 80px;
 }
 
 .adjust-id {
   font-size: 12px;
   color: var(--ink-muted);
-  min-width: 90px;
+}
+
+.side-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+@media (max-width: 1279px) {
+  .review-side {
+    width: 320px;
+  }
+}
+
+@media (max-width: 1024px) {
+  .review-main {
+    flex-direction: column;
+  }
+  .review-side {
+    width: 100%;
+    max-height: 45%;
+  }
 }
 </style>
