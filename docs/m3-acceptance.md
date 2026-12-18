@@ -148,3 +148,26 @@
 ## 收尾回归
 
 对 `da9bf10` 使用独立 PostgreSQL 16 运行 `go test -count=1 ./...`，全量通过。`npm --prefix web run verify:m3-ui`、前端类型检查和生产构建通过。备份恢复脚本语法检查通过，`deploy/scripts/test_backup_restore.sh` 的 59 项模拟断言全部通过。真实空库恢复的证据见上文第二轮。
+
+---
+
+## M3 优化升级与验收记录（2026-12-18，`v1.0-m3-opt`）
+
+[M3 使用反馈与优化清单](optimization/m3-feedback.md)中的全部 6 项优化（页面文案精简、提交按钮对齐、增量更新提交材料、实验管理批阅入口、批阅页桌面端左右分栏、轻量主客观分离计分）均已完成独立代码、数据库（PostgreSQL 16）、真实 ClickHouse、隔离灾备恢复及 Chromium 浏览器验收（含 `1280×720`、`1366×768`、`1920×1080`）。本次相对 `da9bf10` 无 `deploy/` 配置或环境变量变更，4 台学生宿主机（`ECS-DI-A~D`）未改动或重启。
+
+### 正式中心机升级（`di-homework4`）
+
+- **在途与停写备份**：升级前确认数据库中 `submissions`（`QUEUED` / `TESTING`）与 `group_environments`（`PROVISIONING` / `RESETTING`）均为 `0` 条。先执行 `docker compose -p deploy stop backend` 进入连续停写，再运行 `/opt/njudilab/deploy/scripts/backup_restore.sh backup` 完成一致性备份与 `SHA256SUMS` 校验（`backend` 全程保持停止）。
+- **镜像与迁移（`da9bf10 → b3720f1`）**：在 `njudilabTest` 串行构建并核对传输包 `SHA-256`（`a0417b2284fcb475b5ba852f97c7723149180971396ae26e23b5dced3563193d`）及完整 Image ID，仅替换 `backend` 与 `nginx` 镜像并分步执行 `up -d --no-build --no-deps`。`backend` 启动自动应用迁移 `0005_incremental_submissions.sql` 并进入 `healthy`；`postgres` 未重启，原 `5432:5432` 映射、数据卷、文件卷、`.env` 与 mTLS 证书全部保留；既有 3 条提交记录与 2 个学生容器完好无损。
+- **验收后微调（前端 `d62cd84`）**：人工验收反馈学生端「我的最终成绩」卡片中 `批阅时 X` 冗余，经 `d62cd84` 调整为仅在跨版本取分时显示来源提交（如 `客观 10（来自 #3）`），同步更新 `verify-m3-ui.mjs`（210 项全通过）与[学生指南](student-guide.md)。仅重打并替换 `nginx` 镜像（传输包 `SHA-256`：`678f90117b82192cd4bf45797192dd4d3f2d2f665842f3a03f9e5b8e51119c98`），`backend` 与 `postgres` 未重启。
+
+| 服务 | 线上镜像 | Image ID | 说明 |
+| --- | --- | --- | --- |
+| `backend` | `njudilab/backend:b3720f1` | `sha256:dfce4a40cb23ee18de2877c55bf7b3740387ee744f2cc7cfbe04bebe213dee44` | 含 `0005` 迁移、第 3 项与第 6 项后端 |
+| `nginx` | `njudilab/nginx:d62cd84` | `sha256:e6b1ff04f4e4e69665f09b1b143a191e8d036181918253f787ecfd82cbd91b9a` | 入口资源 `assets/index-CiYf3tGk.js` |
+
+### 冒烟与人工验收
+
+- **基础冒烟**：`http://10.60.254.44/` 与 `assets/index-CiYf3tGk.js` 返回 HTTP 200；未登录访问 `/api/admin/test-units`、`/api/submissions/my-grades`、`/api/submissions/group` 均返回 HTTP 401；`schema_migrations` 共 5 条（含 `0005`）。
+- **人工复核通过**：4 台远程宿主机 mTLS 探活正常；实验管理列表出现「批阅与成绩」入口；实验 #1 导出 15 列 CSV/XLSX 正常、第一组总评仍为 18；在专用测试小组与独立验收实验上按 `V1 批阅 → V2 仅换 CSV（总评自动按最高客观分重算，助教进度显示「仅更新评测材料」）→ V3 基于 V2 仅换 PDF（免重测继承客观分，助教进度显示「有新报告」，批阅页出现「查看新报告」）` 验证通过，桌面端左右分栏布局正常。
+- **清理**：按运维确认，清理了 `njudilabTest` 的历史镜像、传包与构建缓存（`/` 占用 `18G → 12G`），以及中心机的临时镜像包、历史升级与备份目录和旧版平台镜像（仅保留运行中的 `backend:b3720f1`、`nginx:d62cd84`、`postgres:16-alpine`、`alpine:3.20` 及宿主机无关镜像）。
