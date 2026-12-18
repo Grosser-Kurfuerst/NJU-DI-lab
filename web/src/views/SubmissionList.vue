@@ -6,9 +6,11 @@ import { ArrowLeft, Download, VideoPlay } from '@element-plus/icons-vue'
 import { downloadSubmissionFile, listGroupSubmissions, listMyGrades } from '@/api/submission'
 import { runJudge } from '@/api/judge'
 import { gradeObjectiveNote } from '@/utils/review'
-import { listExperiments } from '@/api/experiment'
+import { getExperiment, listExperiments } from '@/api/experiment'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import JudgeResultModal from '@/components/JudgeResultModal.vue'
+import SubmitDialog from '@/components/SubmitDialog.vue'
+import { formatChangedFields } from '@/utils/submissionUpdate'
 import { usePolling } from '@/composables/usePolling'
 import {
   isPendingStatus,
@@ -19,7 +21,7 @@ import {
   scoreView,
   statusSnapshot,
 } from '@/utils/judgePolling'
-import type { ExperimentSummary, MyGrade, SubmissionRecord } from '@/api/types'
+import type { ExperimentDetail, ExperimentSummary, MyGrade, SubmissionRecord } from '@/api/types'
 
 const route = useRoute()
 const router = useRouter()
@@ -35,6 +37,10 @@ const runningId = ref<number | null>(null)
 const resultVisible = ref(false)
 const resultSubmissionId = ref<number | null>(null)
 const modal = ref<InstanceType<typeof JudgeResultModal> | null>(null)
+const loadingUpdateId = ref<number | null>(null)
+const updateVisible = ref(false)
+const updateExperiment = ref<ExperimentDetail | null>(null)
+const updateBaseId = ref<number | null>(null)
 
 const experimentFilter = ref<number | null>(
   route.query.experiment_id ? Number(route.query.experiment_id) : null,
@@ -134,7 +140,11 @@ async function load() {
     // 刷新页面后依据数据恢复轮询（存在 QUEUED/TESTING 才会继续）。
     polling.resume(history)
   } catch (error) {
-    if (seq === loadSeq && !isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+    if (seq === loadSeq) {
+      // 切换实验失败时清空旧记录，避免旧实验提交与「重新测试」按钮残留。
+      submissions.value = []
+      if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+    }
     return
   } finally {
     if (seq === loadSeq) loading.value = false
@@ -182,6 +192,33 @@ function openResult(record: SubmissionRecord) {
   resultVisible.value = true
 }
 
+/** 列表行快捷入口：归档、未绑定规则的非纯人工实验与本地已过截止时间均隐藏。 */
+function canShowUpdate(record: SubmissionRecord) {
+  const experiment = experiments.value.find((item) => item.id === record.experiment_id)
+  if (!experiment) return false
+  if (experiment.archived) return false
+  if (!isPureManualExperiment(experiment) && experiment.test_unit_id === null) return false
+  if (experiment.deadline) {
+    const deadline = new Date(experiment.deadline).getTime()
+    if (!Number.isNaN(deadline) && Date.now() >= deadline) return false
+  }
+  return true
+}
+
+async function openUpdate(record: SubmissionRecord) {
+  if (loadingUpdateId.value !== null || pending(record)) return
+  loadingUpdateId.value = record.id
+  try {
+    const detail = await getExperiment(record.experiment_id)
+    updateBaseId.value = record.id
+    updateExperiment.value = detail
+    updateVisible.value = true
+  } catch (error) {
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+  } finally {
+    loadingUpdateId.value = null
+  }
+}
 
 async function download(record: SubmissionRecord, kind: 'report' | 'code') {
   downloadingId.value = record.id
@@ -291,6 +328,12 @@ onBeforeUnmount(() => {
               #{{ row.id }} · {{ row.used_eval_mode }} · {{ row.submitter_name }} ·
               {{ formatTime(row.created_at) }}
             </div>
+            <div v-if="row.base_submission_id !== null" class="sub-meta">
+              {{ `基于 #${row.base_submission_id} 更新：${formatChangedFields(row.changed_fields)}` }}
+              <template v-if="row.score_inherited_from_id !== null">
+                · 成绩沿用自 #{{ row.score_inherited_from_id }}
+              </template>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="评测状态" width="150">
@@ -336,6 +379,18 @@ onBeforeUnmount(() => {
                 }}</span>
               </el-button>
             </div>
+            <div v-if="canShowUpdate(row)" class="sub-actions">
+              <el-button
+                size="small"
+                plain
+                :loading="loadingUpdateId === row.id"
+                :disabled="pending(row) || loadingUpdateId !== null"
+                :title="pending(row) ? '评测完成后再更新' : undefined"
+                @click="openUpdate(row)"
+              >
+                基于此版更新
+              </el-button>
+            </div>
             <div v-if="row.last_error" class="sub-meta error">{{ row.last_error }}</div>
           </template>
         </el-table-column>
@@ -368,6 +423,13 @@ onBeforeUnmount(() => {
       ref="modal"
       v-model="resultVisible"
       :submission-id="resultSubmissionId"
+    />
+    <SubmitDialog
+      v-if="updateExperiment"
+      v-model="updateVisible"
+      :experiment="updateExperiment"
+      :initial-base-id="updateBaseId"
+      @submitted="load"
     />
   </div>
 </template>
@@ -486,5 +548,17 @@ onBeforeUnmount(() => {
 
 .file-cell + .sub-meta {
   margin-top: 4px;
+}
+
+.sub-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.sub-actions :deep(.el-button) {
+  margin-left: 0;
 }
 </style>

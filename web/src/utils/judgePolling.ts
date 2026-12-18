@@ -71,8 +71,19 @@ export interface ScoreRecord {
   test_status: string
   auto_score: number
   valid_run_seq: number | null
+  score_inherited_from_id?: number | null
   graded_auto_score: number | null
   reviewed_at: string | null
+}
+
+/** 在既有来源说明后追加免重测继承来源；无继承时原样返回。 */
+export function withInheritedSource(
+  note: string,
+  sourceId: number | null | undefined,
+): string {
+  if (sourceId == null) return note
+  if (note.includes('（') || note.includes('）')) return `${note} · 沿用自 #${sourceId}`
+  return `${note}（沿用自 #${sourceId}）`
 }
 
 /** 评分展示结果：main 为主分数，note 明确分数来源。 */
@@ -97,19 +108,35 @@ export function scoreView(record: ScoreRecord): ScoreView {
     return { main: '-', note: '未评测', tone: 'muted' }
   }
   const main = `${record.auto_score}`
+  const sourceId = record.score_inherited_from_id
   if (record.test_status === 'SYSTEM_ERROR') {
-    return { main, note: '历史有效成绩（最新重测系统异常）', tone: 'danger' }
+    return {
+      main,
+      note: withInheritedSource('历史有效成绩（最新重测系统异常）', sourceId),
+      tone: 'danger',
+    }
   }
   if (isPendingStatus(record.test_status)) {
-    return { main, note: '历史有效成绩（重测中）', tone: 'warn' }
+    return {
+      main,
+      note: withInheritedSource('历史有效成绩（重测中）', sourceId),
+      tone: 'warn',
+    }
   }
   if (record.reviewed_at !== null && record.graded_auto_score !== null) {
-    return { main, note: `最近一次评测（批阅时 ${record.graded_auto_score}）`, tone: 'normal' }
+    return {
+      main,
+      note: withInheritedSource(
+        `最近一次评测（批阅时 ${record.graded_auto_score}）`,
+        sourceId,
+      ),
+      tone: 'normal',
+    }
   }
   if (record.auto_score === 0) {
-    return { main, note: '有效零分', tone: 'warn' }
+    return { main, note: withInheritedSource('有效零分', sourceId), tone: 'warn' }
   }
-  return { main, note: '最新评测', tone: 'normal' }
+  return { main, note: withInheritedSource('最新评测', sourceId), tone: 'normal' }
 }
 
 /** 评测明细弹窗的分数展示：未产生有效成绩时只显示占位符，绝不显示 0/0。 */

@@ -10,6 +10,15 @@ import {
 } from '../src/utils/submissionUpload.ts'
 import { buildSubmissionForm } from '../src/utils/submissionForm.ts'
 import {
+  canReuseCHAuth,
+  evaluateIncrementalState,
+  formatChangedFields,
+  mergedOfflineCandidates,
+  postReviewBadgeView,
+  resolveInitialEvalMode,
+  shouldSendCHAuth,
+} from '../src/utils/submissionUpdate.ts'
+import {
   buildPingRequest,
   isStaleResponse,
   pingView,
@@ -32,6 +41,7 @@ import {
   reviewStatusView,
   toConflictResolutions,
 } from '../src/utils/review.ts'
+import { withInheritedSource as withReviewInheritedSource } from '../src/utils/review.ts'
 import {
   isJudgeTerminal,
   isPendingStatus,
@@ -43,6 +53,7 @@ import {
   pollingInterval,
   scoreView,
   statusSnapshot,
+  withInheritedSource,
 } from '../src/utils/judgePolling.ts'
 
 let failures = 0
@@ -564,6 +575,423 @@ check(
     JSON.stringify([{ student_id: '20260001', owner_group_id: 10 }]),
 )
 check('非冲突错误无明细', ownershipConflicts(new Error('x')).length === 0)
+
+
+console.log('增量提交表单（base_submission_id 与凭据发送条件）')
+const incrementalReportForm = buildSubmissionForm({
+  usedEvalMode: 'OFFLINE',
+  baseSubmissionId: 5,
+  report: new File(['%PDF-1.5'], 'v2.pdf', { type: 'application/pdf' }),
+  code: null,
+  offlineCSV: {},
+})
+check('增量提交附加 base_submission_id', incrementalReportForm.get('base_submission_id') === '5')
+check('增量提交只附加本次替换的报告', incrementalReportForm.has('report') && !incrementalReportForm.has('code'))
+check('离线增量不发送凭据字段', !incrementalReportForm.has('ch_database') && !incrementalReportForm.has('ch_password'))
+check('增量提交仍发送 used_eval_mode', incrementalReportForm.get('used_eval_mode') === 'OFFLINE')
+const incrementalOnlineReuseForm = buildSubmissionForm({
+  usedEvalMode: 'ONLINE',
+  baseSubmissionId: 7,
+  sendCHAuth: false,
+  chDatabase: 'di_lab',
+  chUsername: 'reader',
+  chPassword: 'secret',
+  offlineCSV: {},
+})
+check(
+  '在线增量沿用凭据时不发送 ch_*',
+  !incrementalOnlineReuseForm.has('ch_database') && !incrementalOnlineReuseForm.has('ch_username'),
+)
+const incrementalOnlineSendForm = buildSubmissionForm({
+  usedEvalMode: 'ONLINE',
+  baseSubmissionId: 7,
+  sendCHAuth: true,
+  chDatabase: 'di_lab',
+  chUsername: 'reader',
+  chPassword: ' secret ',
+  offlineCSV: {},
+})
+check(
+  '在线增量更新凭据时发送 ch_* 且密码原值提交',
+  incrementalOnlineSendForm.get('ch_database') === 'di_lab' &&
+    incrementalOnlineSendForm.get('ch_username') === 'reader' &&
+    incrementalOnlineSendForm.get('ch_password') === ' secret ',
+)
+check('全新在线提交保持旧行为发送 ch_*', form.has('ch_database') && form.get('ch_username') === 'reader')
+
+console.log('增量提交纯函数（复用、模式、合并与缺项）')
+const offlineBase = {
+  id: 11,
+  used_eval_mode: 'OFFLINE',
+  has_ch_auth: false,
+  report_filename: '报告.pdf',
+  code_filename: 'code.zip',
+  has_watermark: true,
+  offline_files: {
+    tables_summary: { path: 'x', filename: 'tables_summary.csv', size: 1024 * 1024 },
+  },
+  test_status: 'PASSED',
+}
+const onlineBase = {
+  ...offlineBase,
+  id: 12,
+  used_eval_mode: 'ONLINE',
+  has_ch_auth: true,
+  offline_files: {},
+}
+check('在线基准有凭据可沿用', canReuseCHAuth(onlineBase))
+check('离线基准无凭据不可沿用', !canReuseCHAuth(offlineBase))
+check('无基准不可沿用凭据', !canReuseCHAuth(null))
+check('离线模式不发送凭据', !shouldSendCHAuth(false, onlineBase, true))
+check('在线沿用凭据时不发送', !shouldSendCHAuth(true, onlineBase, false))
+check('在线勾选更新凭据时发送', shouldSendCHAuth(true, onlineBase, true))
+check('基准离线在线提交必须发送凭据', shouldSendCHAuth(true, offlineBase, false))
+check('全新在线提交必须发送凭据', shouldSendCHAuth(true, null, false))
+check('纯人工初始模式固定离线', resolveInitialEvalMode({ ...spec, pure_manual: true }, onlineBase) === 'OFFLINE')
+check('基准在线且规则支持保留在线', resolveInitialEvalMode(spec, onlineBase) === 'ONLINE')
+check('基准离线且规则支持保留离线', resolveInitialEvalMode(spec, offlineBase) === 'OFFLINE')
+check(
+  '基准模式不受规则支持时回退规则支持模式',
+  resolveInitialEvalMode({ ...spec, eval_mode: 'ONLINE' }, offlineBase) === 'ONLINE' &&
+    resolveInitialEvalMode({ ...spec, eval_mode: 'OFFLINE' }, onlineBase) === 'OFFLINE',
+)
+check('全新提交按规则回退离线', resolveInitialEvalMode(spec, null) === 'OFFLINE')
+check('仅在线规则回退在线', resolveInitialEvalMode({ ...spec, eval_mode: 'ONLINE' }, null) === 'ONLINE')
+
+const merged = mergedOfflineCandidates(spec, offlineBase, {})
+check(
+  '合并离线候选沿用基准槽位文件',
+  merged.tables_summary?.name === 'tables_summary.csv' && merged.tables_summary?.size === 1024 * 1024,
+)
+const mergedOnlineBase = mergedOfflineCandidates(spec, onlineBase, {})
+check('在线基准不合并离线文件', mergedOnlineBase.tables_summary === null)
+const newCSV = { name: 'new.csv', size: 2 * 1024 * 1024 }
+const mergedReplaced = mergedOfflineCandidates(spec, offlineBase, { tables_summary: newCSV })
+check('本次新选槽位覆盖基准旧文件', mergedReplaced.tables_summary?.name === 'new.csv')
+
+function incrementalInput(patch) {
+  return {
+    spec,
+    submitMode: 'incremental',
+    historyReady: true,
+    base: offlineBase,
+    evalMode: 'OFFLINE',
+    report: null,
+    code: null,
+    watermark: null,
+    replaceCHAuth: false,
+    chDatabase: '',
+    chUsername: '',
+    offlineFiles: {},
+    ...patch,
+  }
+}
+const noChangeState = evaluateIncrementalState(incrementalInput({}))
+check('空增量提交被禁止', !noChangeState.canSubmit && noChangeState.changedFields.length === 0)
+check('沿用齐全时无缺项', noChangeState.missingItems.length === 0 && !noChangeState.offlineTotalExceeded)
+const reportOnlyState = evaluateIncrementalState(
+  incrementalInput({ report: { name: 'v2.pdf', size: 1024 } }),
+)
+check(
+  '仅替换报告不触发重测',
+  reportOnlyState.canSubmit && !reportOnlyState.evalChanged &&
+    JSON.stringify(reportOnlyState.changedFields) === JSON.stringify(['report']),
+)
+const codeOnlyState = evaluateIncrementalState(
+  incrementalInput({ code: { name: 'v2.zip', size: 1024 } }),
+)
+check(
+  '仅替换源码不触发重测',
+  codeOnlyState.canSubmit && !codeOnlyState.evalChanged &&
+    JSON.stringify(codeOnlyState.changedFields) === JSON.stringify(['code']),
+)
+const csvOnlyState = evaluateIncrementalState(
+  incrementalInput({
+    offlineFiles: { tables_summary: { name: 't.csv', size: 2 * 1024 * 1024 } },
+  }),
+)
+check(
+  '仅替换离线 CSV 计入评测变更',
+  csvOnlyState.canSubmit && csvOnlyState.evalChanged &&
+    JSON.stringify(csvOnlyState.changedFields) === JSON.stringify(['csv:tables_summary']),
+)
+
+const twoSlotSpec = {
+  ...spec,
+  offline_slots: [
+    { slot_key: 'beta', filename: 'beta.csv', required: true, max_rows: 10, columns: [] },
+    { slot_key: 'alpha', filename: 'alpha.csv', required: true, max_rows: 10, columns: [] },
+  ],
+}
+const twoSlotBase = {
+  ...offlineBase,
+  offline_files: {
+    alpha: { path: 'a', filename: 'alpha.csv', size: 8 * 1024 * 1024 },
+    beta: { path: 'b', filename: 'beta.csv', size: 12 * 1024 * 1024 },
+  },
+}
+const boundary20 = evaluateIncrementalState(
+  incrementalInput({ spec: twoSlotSpec, base: twoSlotBase }),
+)
+check(
+  '沿用文件合计恰好 20MB 不超限且无缺项',
+  !boundary20.offlineTotalExceeded && boundary20.missingItems.length === 0,
+)
+const replace15 = evaluateIncrementalState(
+  incrementalInput({
+    spec: twoSlotSpec,
+    base: twoSlotBase,
+    offlineFiles: { alpha: { name: 'alpha.csv', size: 15 * 1024 * 1024 } },
+  }),
+)
+check(
+  '替换槽位按新文件重算合计（15+12=27MB 超限）',
+  replace15.offlineTotalExceeded && !replace15.canSubmit &&
+    JSON.stringify(replace15.changedFields) === JSON.stringify(['csv:alpha']),
+)
+const replace8 = evaluateIncrementalState(
+  incrementalInput({
+    spec: twoSlotSpec,
+    base: twoSlotBase,
+    offlineFiles: { alpha: { name: 'alpha.csv', size: 8 * 1024 * 1024 } },
+  }),
+)
+check('替换后合计恰好 20MB 允许', !replace8.offlineTotalExceeded && replace8.canSubmit)
+const sortedSlots = evaluateIncrementalState(
+  incrementalInput({
+    spec: twoSlotSpec,
+    base: twoSlotBase,
+    offlineFiles: {
+      beta: { name: 'beta.csv', size: 1024 },
+      alpha: { name: 'alpha.csv', size: 1024 },
+    },
+  }),
+)
+check(
+  '多个 CSV 槽位按字典序输出',
+  JSON.stringify(sortedSlots.changedFields) === JSON.stringify(['csv:alpha', 'csv:beta']),
+)
+const noLimit = evaluateIncrementalState(
+  incrementalInput({
+    spec: { ...twoSlotSpec, offline_csv_total_max_mb: undefined },
+    base: twoSlotBase,
+    offlineFiles: { alpha: { name: 'alpha.csv', size: 100 * 1024 * 1024 } },
+  }),
+)
+check('未配置 CSV 总上限视为不限', !noLimit.offlineTotalExceeded && noLimit.canSubmit)
+
+const onlineReuseState = evaluateIncrementalState(
+  incrementalInput({
+    base: onlineBase,
+    evalMode: 'ONLINE',
+    report: { name: 'v2.pdf', size: 1024 },
+  }),
+)
+check(
+  '在线沿用凭据不算改动且可提交',
+  onlineReuseState.canSubmit && !onlineReuseState.sendCHAuth &&
+    JSON.stringify(onlineReuseState.changedFields) === JSON.stringify(['report']) &&
+    !onlineReuseState.evalChanged,
+)
+const replaceCredsState = evaluateIncrementalState(
+  incrementalInput({
+    base: onlineBase,
+    evalMode: 'ONLINE',
+    report: { name: 'v2.pdf', size: 1024 },
+    replaceCHAuth: true,
+    chDatabase: '',
+    chUsername: '',
+  }),
+)
+check(
+  '勾选更新凭据时缺数据库与用户名并计入改动',
+  replaceCredsState.sendCHAuth && replaceCredsState.evalChanged &&
+    replaceCredsState.missingItems.includes('ClickHouse 数据库名与用户名') &&
+    replaceCredsState.changedFields.includes('ch_auth') && !replaceCredsState.canSubmit,
+)
+const onlineWithCreds = evaluateIncrementalState(
+  incrementalInput({
+    base: offlineBase,
+    evalMode: 'ONLINE',
+    chDatabase: 'di_lab',
+    chUsername: 'reader',
+  }),
+)
+check(
+  '离线基准切在线发送凭据并计入模式与凭据改动',
+  onlineWithCreds.sendCHAuth && onlineWithCreds.canSubmit &&
+    JSON.stringify(onlineWithCreds.changedFields) === JSON.stringify(['mode', 'ch_auth']) &&
+    onlineWithCreds.evalChanged,
+)
+const onlineSwitchOfflineState = evaluateIncrementalState(
+  incrementalInput({ base: onlineBase, evalMode: 'OFFLINE', offlineFiles: {} }),
+)
+check(
+  '在线基准切离线需补传必传 CSV',
+  onlineSwitchOfflineState.missingItems.length === 1 &&
+    onlineSwitchOfflineState.missingItems[0].includes('tables_summary.csv') &&
+    !onlineSwitchOfflineState.canSubmit,
+)
+const pendingState = evaluateIncrementalState(
+  incrementalInput({
+    base: { ...offlineBase, test_status: 'QUEUED' },
+    report: { name: 'v2.pdf', size: 1024 },
+  }),
+)
+check('基准在途禁止提交', pendingState.basePending && !pendingState.canSubmit)
+const notReadyState = evaluateIncrementalState(
+  incrementalInput({ historyReady: false, report: { name: 'v2.pdf', size: 1024 } }),
+)
+check('历史未就绪禁止增量提交', !notReadyState.canSubmit)
+const baseMissingState = evaluateIncrementalState(
+  incrementalInput({ historyReady: true, base: null, report: { name: 'v2.pdf', size: 1024 } }),
+)
+check('增量模式缺少基准禁止提交', !baseMissingState.canSubmit)
+const fullEmptyState = evaluateIncrementalState(
+  incrementalInput({
+    submitMode: 'full',
+    spec: { ...spec, pure_manual: true },
+    base: null,
+    offlineFiles: {},
+  }),
+)
+check(
+  '全新纯人工提交只需报告与源码',
+  !fullEmptyState.canSubmit &&
+    JSON.stringify(fullEmptyState.missingItems) === JSON.stringify(['实验报告 PDF', '源码包']),
+)
+const fullReadyState = evaluateIncrementalState(
+  incrementalInput({
+    submitMode: 'full',
+    base: null,
+    report: { name: '报告.pdf', size: 1024 },
+    code: { name: 'code.zip', size: 1024 },
+    watermark: { name: 'wm.txt', size: 16 },
+    offlineFiles: { tables_summary: { name: 'tables_summary.csv', size: 1024 } },
+  }),
+)
+check('全新提交齐备后允许提交', fullReadyState.canSubmit && fullReadyState.missingItems.length === 0)
+const pureManualState = evaluateIncrementalState(
+  incrementalInput({
+    spec: { ...spec, pure_manual: true, requires_watermark: true, offline_slots: [] },
+    base: { ...offlineBase, has_watermark: false },
+    report: { name: 'v2.pdf', size: 1024 },
+  }),
+)
+check(
+  '纯人工增量只统计报告且不要求水印与 CSV',
+  pureManualState.canSubmit && !pureManualState.evalChanged &&
+    JSON.stringify(pureManualState.changedFields) === JSON.stringify(['report']) &&
+    pureManualState.missingItems.length === 0,
+)
+const missingWatermarkState = evaluateIncrementalState(
+  incrementalInput({
+    base: { ...offlineBase, has_watermark: false },
+    report: { name: 'v2.pdf', size: 1024 },
+  }),
+)
+check(
+  '规则新增必传水印且基准缺失时提示补交',
+  missingWatermarkState.missingItems.includes('水印文本') && !missingWatermarkState.canSubmit,
+)
+check(
+  '缺项与在途提示模式变化标记',
+  evaluateIncrementalState(
+    incrementalInput({
+      base: { ...offlineBase, used_eval_mode: 'OFFLINE' },
+      spec: { ...spec, eval_mode: 'ONLINE' },
+      evalMode: 'ONLINE',
+      chDatabase: 'di_lab',
+      chUsername: 'reader',
+    }),
+  ).modeForcedChanged,
+)
+
+console.log('改动字段文案与批阅后更新徽章')
+check('空改动显示全新提交', formatChangedFields([]) === '全新提交')
+check('报告与 CSV 槽位文案', formatChangedFields(['report', 'csv:orders']) === '报告、CSV（orders）')
+check(
+  '全部改动类型文案齐全',
+  formatChangedFields(['code', 'mode', 'watermark', 'ch_auth']) ===
+    '源码、评测模式、水印、ClickHouse 凭据',
+)
+const badgeReport = postReviewBadgeView('REPORT')
+const badgeCode = postReviewBadgeView('CODE')
+const badgeEval = postReviewBadgeView('EVAL_ONLY')
+check('有新报告为警告徽章', badgeReport?.label === '有新报告' && badgeReport?.type === 'warning')
+check('有新源码为信息徽章', badgeCode?.label === '有新源码' && badgeCode?.type === 'info')
+check('仅更新评测材料为静默文字', badgeEval?.label === '仅更新评测材料' && badgeEval?.type === 'muted')
+check('无批阅后更新不展示徽章', postReviewBadgeView('NONE') === null)
+
+console.log('免重测继承客观分来源文案（全部有效分分支）')
+check(
+  '带括号说明追加间隔符来源',
+  withInheritedSource('历史有效成绩（重测中）', 8) === '历史有效成绩（重测中） · 沿用自 #8',
+)
+check('无括号说明追加括号来源', withInheritedSource('最新评测', 8) === '最新评测（沿用自 #8）')
+check('无来源时文案不变', withInheritedSource('最新评测', null) === '最新评测')
+check(
+  'review 模块来源追加函数一致',
+  withReviewInheritedSource('有效评测 0 分', 8) === '有效评测 0 分（沿用自 #8）',
+)
+check(
+  '重测中展示继承来源',
+  scoreView({ ...retesting, score_inherited_from_id: 8 }).note ===
+    '历史有效成绩（重测中） · 沿用自 #8',
+)
+check(
+  '系统异常保留有效分展示继承来源',
+  scoreView({ ...failedRetest, score_inherited_from_id: 8 }).note ===
+    '历史有效成绩（最新重测系统异常） · 沿用自 #8',
+)
+check(
+  '已批阅记录展示继承来源',
+  scoreView({ ...reviewed, score_inherited_from_id: 8 }).note ===
+    '最近一次评测（批阅时 28） · 沿用自 #8',
+)
+check(
+  '有效零分展示继承来源',
+  scoreView({ ...zero, score_inherited_from_id: 8 }).note === '有效零分（沿用自 #8）',
+)
+check(
+  '正常有效分展示继承来源',
+  scoreView({ ...latest, score_inherited_from_id: 8 }).note === '最新评测（沿用自 #8）',
+)
+check(
+  '未评测分支不追加继承来源',
+  scoreView({ ...unreviewed, score_inherited_from_id: 8 }).note === '未评测',
+)
+check(
+  '批阅页正常有效分展示继承来源',
+  reviewScoreView(reviewRecord({ score_inherited_from_id: 8 }), false).objectiveNote ===
+    '最近一次有效评测（第 2 轮） · 沿用自 #8',
+)
+check(
+  '批阅页有效零分展示继承来源',
+  reviewScoreView(reviewRecord({ auto_score: 0, score_inherited_from_id: 8 }), false).objectiveNote ===
+    '有效评测 0 分（沿用自 #8）',
+)
+check(
+  '批阅页重测中展示继承来源',
+  reviewScoreView(
+    reviewRecord({ test_status: 'TESTING', valid_run_seq: 1, auto_score: 28, score_inherited_from_id: 8 }),
+    false,
+  ).objectiveNote === '评测进行中，展示第 1 轮评测的有效得分（沿用自 #8）',
+)
+check(
+  '批阅页系统异常展示继承来源',
+  reviewScoreView(
+    reviewRecord({ test_status: 'SYSTEM_ERROR', valid_run_seq: 1, auto_score: 28, score_inherited_from_id: 8 }),
+    false,
+  ).objectiveNote === '最新重测系统异常，按第 1 轮评测的有效得分批阅（沿用自 #8）',
+)
+check(
+  '批阅页无有效成绩的系统异常不追加继承来源',
+  reviewScoreView(
+    reviewRecord({ test_status: 'SYSTEM_ERROR', valid_run_seq: null, auto_score: 0, score_inherited_from_id: 8 }),
+    false,
+  ).objectiveNote === '系统异常，暂无有效成绩',
+)
 
 if (failures > 0) {
   console.error(`\n${failures} 项校验失败`)

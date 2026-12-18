@@ -12,6 +12,7 @@ import { getExperimentProgress, saveReview, setFinalSubmission } from '@/api/rev
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import { usePolling } from '@/composables/usePolling'
 import { isPendingStatus, pollingInterval } from '@/utils/judgePolling'
+import { formatChangedFields } from '@/utils/submissionUpdate'
 import {
   businessCode,
   canSaveReview,
@@ -75,6 +76,16 @@ const currentGroup = computed(() => {
 })
 
 const versions = computed<ReviewSubmissionRecord[]>(() => currentGroup.value?.submissions ?? [])
+
+// 仅当前查看的是已批阅正式版且之后出现新报告时提示助教查看。
+const newReportId = computed<number | null>(() => {
+  const group = currentGroup.value
+  if (!group || group.post_review_update !== 'REPORT' || group.latest_report_submission_id == null) {
+    return null
+  }
+  if (current.value?.id !== group.final_submission?.id) return null
+  return group.latest_report_submission_id
+})
 
 const scoreView = computed(() =>
   current.value
@@ -321,6 +332,15 @@ onMounted(() => load({ resetForm: true }))
       :closable="false"
       :title="scoreView.blockedReason"
     />
+    <el-alert
+      v-if="newReportId !== null"
+      class="review-alert"
+      type="warning"
+      :closable="false"
+      title="该已批阅正式版之后提交了新报告"
+    >
+      <el-button size="small" plain @click="switchVersion(newReportId)">查看新报告</el-button>
+    </el-alert>
 
     <div class="review-main">
       <div class="review-body">
@@ -341,7 +361,7 @@ onMounted(() => load({ resetForm: true }))
               v-for="version in versions"
               :key="version.id"
               :value="version.id"
-              :label="`#${version.id} · ${version.test_status}${version.is_final ? ' · 正式版' : ''}`"
+              :label="`#${version.id} · ${version.test_status}${version.is_final ? ' · 正式版' : ''}${version.base_submission_id !== null ? ` · 更新：${formatChangedFields(version.changed_fields)}` : ''}`"
             />
           </el-select>
           <div class="side-btn-row">

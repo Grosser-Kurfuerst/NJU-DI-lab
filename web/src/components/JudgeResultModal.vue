@@ -65,14 +65,20 @@ const sourceNote = computed(() => {
   }
   const current = result.value
   if (!current) return ''
-  if (current.run_seq <= 0) return '评测明细'
-  const validPart =
-    current.valid_run_seq === null
-      ? '，暂无有效结果'
-      : current.valid_run_seq !== current.run_seq
-        ? `，有效结果来自第 ${current.valid_run_seq} 轮`
-        : ''
-  return `评测明细（第 ${current.run_seq} 轮${validPart}）`
+  let base = '评测明细'
+  if (current.run_seq > 0) {
+    const validPart =
+      current.valid_run_seq === null
+        ? '，暂无有效结果'
+        : current.valid_run_seq !== current.run_seq
+          ? `，有效结果来自第 ${current.valid_run_seq} 轮`
+          : ''
+    base = `评测明细（第 ${current.run_seq} 轮${validPart}）`
+  }
+  if (current.score_inherited_from_id != null) {
+    return `${base}（沿用自 #${current.score_inherited_from_id}）`
+  }
+  return base
 })
 
 const passedCount = computed(() => activeItems.value.filter((item) => item.status === 'PASS').length)

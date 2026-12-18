@@ -6,6 +6,7 @@ import { ArrowLeft, Download, Refresh } from '@element-plus/icons-vue'
 import { exportGrades, getExperimentProgress } from '@/api/review'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import { businessCode, conflictSummary, ownershipConflicts, reviewStatusView } from '@/utils/review'
+import { postReviewBadgeView } from '@/utils/submissionUpdate'
 import type { ExperimentProgress, GroupProgress } from '@/api/types'
 
 const route = useRoute()
@@ -141,11 +142,28 @@ onMounted(load)
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="批阅状态" width="120">
+        <el-table-column label="批阅状态" width="148">
           <template #default="{ row }">
             <el-tag :type="reviewStatusView(row.review_status).type" effect="light" size="small">
               {{ reviewStatusView(row.review_status).label }}
             </el-tag>
+            <template v-if="row.review_status === 'REVIEWED' && postReviewBadgeView(row.post_review_update)">
+              <div
+                v-if="postReviewBadgeView(row.post_review_update)?.type === 'muted'"
+                class="group-meta post-update-note"
+              >
+                {{ postReviewBadgeView(row.post_review_update)?.label }}
+              </div>
+              <el-tag
+                v-else
+                class="post-update-tag"
+                size="small"
+                effect="light"
+                :type="postReviewBadgeView(row.post_review_update)?.type === 'warning' ? 'warning' : 'info'"
+              >
+                {{ postReviewBadgeView(row.post_review_update)?.label }}
+              </el-tag>
+            </template>
           </template>
         </el-table-column>
         <el-table-column label="最新提交时间" min-width="170">
@@ -252,5 +270,10 @@ onMounted(load)
 .member-line {
   font-size: 12.5px;
   color: var(--ink-secondary);
+}
+
+.post-update-tag,
+.post-update-note {
+  margin-top: 4px;
 }
 </style>

@@ -5,6 +5,7 @@
 | **文档版本** | v1.3（依据二轮数据库复现与评审修订评测终态、重测保分、切版冲突与数值类型语义） |
 | **所属里程碑** | M3（合并实施系统设计中的阶段四 + 阶段五，按方案 B 推进） |
 | **交付状态** | 已验收，交付版本 `da9bf10`。实测结果及与原方案的差异见 [M3 验收与交付记录](../m3-acceptance.md)。 |
+| **后续优化** | 第 1、2、4、5 项前端体验优化、第 6 项轻量主客观分离计分与第 3 项增量更新提交材料已按对应优化方案实施，见 [M3 使用反馈与优化清单](../optimization/m3-feedback.md)。 |
 | **设计依据** | [需求文档（v1.2）](../requirements.md) · [系统设计文档（v2.3）](../system-design.md) · [阶段一、二实现方案（v1.2）](phase-1-2.md) · [阶段三实现方案（v1.3）](phase-3.md) |
 | **适用范围** | 编码前可直接据以开发规则管理、ClickHouse 同步预检、双模提交与 DB 事实队列评测引擎、全宽 PDF 批阅、名册基准成绩导出与生产部署交付 |
 
@@ -40,7 +41,8 @@
 njudilab/
 ├── cmd/server/main.go                       # 接线：注入真实 SubmissionChecker、并集 GroupProtector、WorkerPool 与优雅停机顺序
 ├── migrations/
-│   └── 0004_phase4_5_judge_and_review.sql   # test_units, test_unit_snapshots, submissions + 复合 FK + experiments FK
+│   ├── 0004_phase4_5_judge_and_review.sql   # test_units, test_unit_snapshots, submissions + 复合 FK + experiments FK
+│   └── 0005_incremental_submissions.sql     # submissions 增量更新 3 列与 4 条 CHECK 约束
 ├── internal/
 │   ├── config/config.go                     # 新增 JUDGE_WORKERS（默认 6，校验 1~32）
 │   ├── pkg/
@@ -191,6 +193,8 @@ CREATE INDEX idx_submissions_pending_queue
     ON submissions(queued_at ASC, id ASC)
     WHERE test_status IN ('QUEUED', 'TESTING');
 ```
+
+> **增量更新迁移 `0005_incremental_submissions.sql`**：在 `submissions` 上新增 `base_submission_id`（基准提交，`ON DELETE RESTRICT`）、`changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb`（本次相对基准的改动字段：`report`/`code`/`mode`/`watermark`/`ch_auth`/`csv:<slot_key>`）与 `score_inherited_from_id`（免重测沿用的客观分根实测提交来源，有效终态写回时清空、`SYSTEM_ERROR` 保留）。4 条 `CHECK` 约束保证基准不为自身、无基准时改动字段为空数组、有基准时至少一项改动且非数组被拒绝、继承来源必须基于历史提交且存在有效评测序号；历史 `0004` 数据自动满足约束且迁移幂等。
 
 ---
 
@@ -393,18 +397,18 @@ CREATE INDEX idx_submissions_pending_queue
 | Method & Path | 角色 | 请求参数 | 核心响应 / 说明 |
 | --- | --- | --- | --- |
 | `POST /api/judge/ping-clickhouse` | `STUDENT` | `{ database, username, password, experiment_id? }` | 整次 3s 预算 + 3s 限流（`42901`），无 `experiment_id` 返 `{ ok, stage:"AUTH", version }`，有则含 `TABLES` 匹配结果 |
-| `POST /api/experiments/:id/submit` | `STUDENT` | `multipart/form-data`（`used_eval_mode`, `report`, `code`, `watermark`, 凭据或离线 `csv_*`） | 事务内复核归属/归档/模式/截止（`40303`）；不可覆盖落盘 + 锁组 + `RecomputeFinalSubmissionTx`；`201` |
-| `GET /api/submissions/group` | `STUDENT` | Query: `experiment_id?` | 返回本组提交历史（每条提交的 `auto_score` 保持自身实时分，另含 `is_final`、固化 `graded_auto_score`、**当前登录学生的折算最终成绩**与评语；短 `REPEATABLE READ` 只读事务；不含密文） |
+| `POST /api/experiments/:id/submit` | `STUDENT` | `multipart/form-data`（`used_eval_mode`, 可选 `base_submission_id`, `report`, `code`, `watermark`, 凭据或离线 `csv_*`） | 事务内复核归属/归档/模式/截止（`40303`）；不可覆盖落盘 + 锁组 + `RecomputeFinalSubmissionTx`；`201`。增量更新可省略沿用报告/源码，按最新规则校验并克隆沿用文件；空改动 `40001`、在途基准 `40909`、跨组 `40301`；在线未传 `ch_*` 复用基准凭据，显式空字段 `40001`；仅替换报告/源码且规则/水印一致时免重测继承根实测有效客观分与明细（`score_inherited_from_id`），响应 DTO 新增 `base_submission_id`/`changed_fields`/`has_ch_auth`/`score_inherited_from_id` |
+| `GET /api/submissions/group` | `STUDENT` | Query: `experiment_id?` | 返回本组提交历史（每条提交的 `auto_score` 保持自身实时分，另含 `is_final`、固化 `graded_auto_score`、`base_submission_id`/`changed_fields`/`has_ch_auth`/`score_inherited_from_id`、**当前登录学生的折算最终成绩**与评语；短 `REPEATABLE READ` 只读事务；不含密文） |
 | `GET /api/submissions/my-grades` | `STUDENT` | Query: `experiment_id?` | 实验维度个人最终成绩与归属（小组号/名、提交 ID、生效客观分 `auto_score` 与来源 `auto_source_submission_id`、批阅时 `graded_auto_score`、主观/加分构成、评语），按已批阅 `member_snapshot` 归属，独立于本组提交历史；不含他人提交与文件 |
 | `POST /api/judge/run` | 已登录 | `{ submission_id }` | 同事务校验学生归属（非本组 `40301`）与截止（`40303`）、槽位完备（`40005`）、固化快照入队；重复 `40909` |
-| `GET /api/judge/result/:submissionId` | 已登录 | 无 | 本组成员或 `TA`/`ADMIN`；返回 `experiment_id`、`group_id`、状态、`run_seq`、`valid_run_seq`、`last_error`、实时分/固化分与逐项诊断明细（不含水印原文） |
+| `GET /api/judge/result/:submissionId` | 已登录 | 无 | 本组成员或 `TA`/`ADMIN`；返回 `experiment_id`、`group_id`、状态、`run_seq`、`valid_run_seq`、`last_error`、实时分/固化分、`score_inherited_from_id` 与逐项诊断明细（不含水印原文） |
 | `GET /api/submissions/:id/report` | 已登录 | 无（支持 `Range`） | 共享受控端点：本组成员或 `TA`/`ADMIN`（非本组学生 `40301`）；二进制 `200`/`206` PDF 流 |
 | `GET /api/submissions/:id/code` | 已登录 | 无 | 共享受控端点：本组成员或 `TA`/`ADMIN`（非本组学生 `40301`）；二进制流下载源码包 |
 | `GET /api/admin/test-units` | `ADMIN` | 无 | 获取全部测试单元及当前版本号 |
 | `POST /api/admin/test-units` | `ADMIN` | `TestUnit` JSON | 校验同构 `check_id`/标识符正则，创建并写首版不可变快照（`201`） |
 | `PUT /api/admin/test-units/:id` | `ADMIN` | `TestUnit` JSON | 复核已绑实验兼容后递增 `version` 并写入新快照 |
 | `PUT /api/admin/experiments/:id/test-unit` | `ADMIN` | `{ test_unit_id }` | 校验规则满分与评测模式匹配后绑定 |
-| `GET /api/admin/experiments/:id/submissions` | `TA`/`ADMIN` | Query: `status`, `keyword` | 全量小组进度（独立 `latest_submitted_at`、正式版、`best_auto_score`/`best_auto_submission_id`、`effective_auto_score`/`effective_auto_source_id`、全部历史提交、成员及默认权重） |
+| `GET /api/admin/experiments/:id/submissions` | `TA`/`ADMIN` | Query: `status`, `keyword` | 全量小组进度（独立 `latest_submitted_at`、正式版、`best_auto_score`/`best_auto_submission_id`、`effective_auto_score`/`effective_auto_source_id`、`post_review_update`/`latest_report_submission_id`、全部历史提交、成员及默认权重）；按最近批阅时间派生批阅后更新提示（`REPORT > CODE > EVAL_ONLY > NONE`），纯人工实验自动选版按最近提交 |
 | `POST /api/admin/submissions/:id/set-final` | `TA`/`ADMIN` | `{ conflict_resolutions? }`（可选） | 实验咨询锁 + 组行锁切换唯一正式计分版；若目标为已批阅历史版则同步执行跨组归属冲突校验（`40911`） |
 | `POST /api/admin/submissions/:id/review` | `TA`/`ADMIN` | `{ expected_run_seq, manual_score, bonus_score, review_comment, member_adjustments?, conflict_resolutions? }` | 校验 `run_seq` + 可批终态（`40910`）与同生双归属（`40911`），固化分数与成员快照 |
 | `GET /api/admin/experiments/:id/export-grades` | `TA`/`ADMIN` | Query: `format=csv\|xlsx` | `REPEATABLE READ` 事务内以 `course_roster` 为左表复核归属、查询各组最高有效客观分并导出 15 列二进制成绩单 |

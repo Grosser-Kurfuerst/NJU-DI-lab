@@ -2,9 +2,17 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { UploadFilled } from '@element-plus/icons-vue'
-import { submitExperiment } from '@/api/submission'
+import { listGroupSubmissions, submitExperiment } from '@/api/submission'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import ChPingButton from '@/components/ChPingButton.vue'
+import { isPendingStatus } from '@/utils/judgePolling'
+import {
+  canReuseCHAuth,
+  evaluateIncrementalState,
+  formatChangedFields,
+  mergedOfflineCandidates,
+  resolveInitialEvalMode,
+} from '@/utils/submissionUpdate'
 import {
   checkCodeFile,
   checkOfflineReplacement,
@@ -12,9 +20,18 @@ import {
   checkWatermarkFile,
   type FileCheck,
 } from '@/utils/submissionUpload'
-import type { ClickHouseCredentials, ExperimentDetail, SubmissionSpec } from '@/api/types'
+import type {
+  ClickHouseCredentials,
+  ExperimentDetail,
+  SubmissionRecord,
+  SubmissionSpec,
+} from '@/api/types'
 
-const props = defineProps<{ modelValue: boolean; experiment: ExperimentDetail }>()
+const props = defineProps<{
+  modelValue: boolean
+  experiment: ExperimentDetail
+  initialBaseId?: number | null
+}>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; submitted: [number] }>()
 
 const visible = computed({
@@ -44,43 +61,284 @@ const form = reactive({
   report: null as File | null,
   code: null as File | null,
   watermark: null as File | null,
+  replaceCHAuth: false,
 })
 
 const offlineFiles = reactive<Record<string, File | null>>({})
 const uploading = ref(false)
 const progress = ref(0)
 
-watch(
-  () => props.modelValue,
-  (open) => {
-    if (!open) return
-    form.mode = supportsOffline.value ? 'OFFLINE' : 'ONLINE'
-    form.report = null
-    form.code = null
-    form.watermark = null
-    chCredentials.database = 'default'
-    chCredentials.username = 'default'
-    chCredentials.password = ''
-    progress.value = 0
-    for (const slot of spec.value?.offline_slots ?? []) {
-      offlineFiles[slot.slot_key] = null
-    }
-  },
+// 历史版本加载与选择状态：加载失败绝不当成无历史，必须显式重试或切换全新提交。
+const history = ref<SubmissionRecord[]>([])
+const loadingHistory = ref(false)
+const historyError = ref('')
+const historyLoaded = ref(false)
+const selectionInitialized = ref(false)
+const selectionNotice = ref('')
+const submitMode = ref<'full' | 'incremental'>('incremental')
+const baseSubmissionId = ref<number | null>(null)
+
+let loadSeq = 0
+
+const currentBase = computed<SubmissionRecord | null>(() => {
+  if (baseSubmissionId.value === null) return null
+  return history.value.find((record) => record.id === baseSubmissionId.value) ?? null
+})
+const isIncremental = computed(() => submitMode.value === 'incremental')
+const historyReady = computed(
+  () => historyLoaded.value && !loadingHistory.value && !historyError.value,
+)
+const showModeSelector = computed(
+  () =>
+    !loadingHistory.value &&
+    (history.value.length > 0 || Boolean(historyError.value) || Boolean(selectionNotice.value)),
 )
 
 const onlineActive = computed(() => form.mode === 'ONLINE' && supportsOnline.value)
 const offlineActive = computed(() => form.mode === 'OFFLINE' && supportsOffline.value)
 
-const canSubmit = computed(() => {
-  if (!form.report || !form.code) return false
-  if (spec.value?.requires_watermark && !form.watermark) return false
-  if (onlineActive.value && (!chCredentials.database.trim() || !chCredentials.username.trim())) return false
-  if (offlineActive.value) {
-    for (const slot of spec.value?.offline_slots ?? []) {
-      if (slot.required && !offlineFiles[slot.slot_key]) return false
+const evaluation = computed(() => {
+  if (!spec.value) return null
+  const meta = (file: File | null) => (file ? { name: file.name, size: file.size } : null)
+  const selected: Record<string, { name: string; size: number } | null> = {}
+  for (const [slotKey, file] of Object.entries(offlineFiles)) {
+    selected[slotKey] = file ? { name: file.name, size: file.size } : null
+  }
+  return evaluateIncrementalState({
+    spec: spec.value,
+    submitMode: submitMode.value,
+    historyReady: historyReady.value,
+    base: currentBase.value,
+    evalMode: form.mode,
+    report: meta(form.report),
+    code: meta(form.code),
+    watermark: meta(form.watermark),
+    replaceCHAuth: form.replaceCHAuth,
+    chDatabase: chCredentials.database,
+    chUsername: chCredentials.username,
+    offlineFiles: selected,
+  })
+})
+
+const canSubmit = computed(() => Boolean(spec.value) && Boolean(evaluation.value?.canSubmit))
+
+const activeBase = computed(() => (isIncremental.value ? currentBase.value : null))
+const showReplace = computed(() => isIncremental.value && activeBase.value !== null)
+const baseHasReport = computed(() => Boolean(activeBase.value?.report_filename))
+const baseHasCode = computed(() => Boolean(activeBase.value?.code_filename))
+const baseHasWatermark = computed(() => Boolean(activeBase.value?.has_watermark))
+
+function resetForm() {
+  form.mode = supportsOffline.value ? 'OFFLINE' : 'ONLINE'
+  form.report = null
+  form.code = null
+  form.watermark = null
+  form.replaceCHAuth = false
+  chCredentials.database = 'default'
+  chCredentials.username = 'default'
+  chCredentials.password = ''
+  progress.value = 0
+  for (const key of Object.keys(offlineFiles)) delete offlineFiles[key]
+  for (const slot of spec.value?.offline_slots ?? []) {
+    offlineFiles[slot.slot_key] = null
+  }
+}
+
+function resetModeForBase() {
+  if (!spec.value) return
+  form.mode = resolveInitialEvalMode(spec.value, isIncremental.value ? currentBase.value : null)
+  form.replaceCHAuth = false
+}
+
+function applyInitialSelection(records: SubmissionRecord[]) {
+  selectionInitialized.value = true
+  const initial = props.initialBaseId ?? null
+  if (records.length === 0) {
+    if (initial !== null) {
+      submitMode.value = 'incremental'
+      baseSubmissionId.value = null
+      selectionNotice.value = `指定的基准提交 #${initial} 不存在，请刷新或切换为全新提交`
+    } else {
+      submitMode.value = 'full'
+      baseSubmissionId.value = null
+      selectionNotice.value = ''
+    }
+  } else if (initial !== null) {
+    submitMode.value = 'incremental'
+    if (records.some((record) => record.id === initial)) {
+      baseSubmissionId.value = initial
+      selectionNotice.value = ''
+    } else {
+      baseSubmissionId.value = null
+      selectionNotice.value = `指定的基准提交 #${initial} 不存在，请刷新或手动选择基准版本`
+    }
+  } else {
+    submitMode.value = 'incremental'
+    baseSubmissionId.value = records[0].id
+    selectionNotice.value = ''
+  }
+  resetModeForBase()
+}
+
+async function loadHistory(seq: number, preserveSelection: boolean) {
+  loadingHistory.value = true
+  historyError.value = ''
+  try {
+    const records = await listGroupSubmissions(props.experiment.id)
+    if (seq !== loadSeq) return
+    history.value = records
+    historyLoaded.value = true
+    if (preserveSelection) {
+      if (baseSubmissionId.value !== null) {
+        if (records.some((record) => record.id === baseSubmissionId.value)) {
+          selectionNotice.value = ''
+        } else {
+          selectionNotice.value = `所选基准提交 #${baseSubmissionId.value} 不存在，请刷新或手动选择基准版本`
+          baseSubmissionId.value = null
+        }
+      }
+    } else {
+      applyInitialSelection(records)
+    }
+  } catch (error) {
+    if (seq !== loadSeq) return
+    historyLoaded.value = false
+    historyError.value = errorMessage(error) || '历史提交加载失败'
+  } finally {
+    if (seq === loadSeq) loadingHistory.value = false
+  }
+}
+
+async function initDialog(seq: number) {
+  resetForm()
+  history.value = []
+  loadingHistory.value = true
+  historyError.value = ''
+  historyLoaded.value = false
+  selectionInitialized.value = false
+  selectionNotice.value = ''
+  submitMode.value = 'incremental'
+  baseSubmissionId.value = null
+  await loadHistory(seq, false)
+}
+
+// 首次挂载即打开（列表页 v-if 快捷入口）与关闭后重开都走同一初始化入口；
+// 关闭时递增 loadSeq 丢弃在途历史响应。
+watch(
+  () => [props.modelValue, props.experiment.id, props.initialBaseId] as const,
+  ([open]) => {
+    loadSeq += 1
+    if (!open) return
+    void initDialog(loadSeq)
+  },
+  { immediate: true },
+)
+
+/** 刷新历史/基准状态：保留用户已选基准、文件、凭据与更新凭据勾选，绝不悄悄换版。 */
+async function refreshHistory() {
+  const seq = ++loadSeq
+  await loadHistory(seq, selectionInitialized.value)
+}
+
+function selectBase(id: number | null) {
+  baseSubmissionId.value = id
+  selectionNotice.value = ''
+  selectionInitialized.value = true
+  resetModeForBase()
+}
+
+function onBaseSelect(value: unknown) {
+  selectBase(typeof value === 'number' ? value : null)
+}
+
+function switchSubmitMode(mode: 'full' | 'incremental') {
+  submitMode.value = mode
+  selectionInitialized.value = true
+  if (mode === 'full') {
+    baseSubmissionId.value = null
+    selectionNotice.value = ''
+    resetModeForBase()
+    return
+  }
+  if (!historyLoaded.value) {
+    baseSubmissionId.value = null
+    selectionNotice.value = ''
+  } else if (history.value.length === 0) {
+    baseSubmissionId.value = null
+    selectionNotice.value =
+      props.initialBaseId != null
+        ? `指定的基准提交 #${props.initialBaseId} 不存在，请刷新或切换为全新提交`
+        : ''
+  } else {
+    const initial = props.initialBaseId ?? null
+    const matched = history.value.find((record) => record.id === initial)
+    if (initial !== null && matched) {
+      baseSubmissionId.value = matched.id
+      selectionNotice.value = ''
+    } else if (initial === null) {
+      baseSubmissionId.value = history.value[0].id
+      selectionNotice.value = ''
+    } else {
+      baseSubmissionId.value = null
+      selectionNotice.value = `指定的基准提交 #${initial} 不存在，请刷新或手动选择基准版本`
     }
   }
-  return true
+  resetModeForBase()
+}
+
+function onSubmitModeChange(value: string | number | boolean | undefined) {
+  switchSubmitMode(value === 'incremental' ? 'incremental' : 'full')
+}
+
+function baseOptionLabel(record: SubmissionRecord) {
+  const parts = [`#${record.id}`, record.test_status]
+  if (record.is_final) parts.push('正式版')
+  if (record.base_submission_id !== null) {
+    parts.push(`更新：${formatChangedFields(record.changed_fields)}`)
+  }
+  return parts.join(' · ')
+}
+
+function slotReuse(slotKey: string): { filename: string } | null {
+  const base = activeBase.value
+  if (!base || base.used_eval_mode !== 'OFFLINE') return null
+  const previous = base.offline_files?.[slotKey]
+  return previous ? { filename: previous.filename } : null
+}
+
+function slotLabel(slot: { slot_key: string; filename: string; required: boolean; max_rows: number }) {
+  if (!slot.required) return `${slot.filename}（可选） · 最多 ${slot.max_rows} 行`
+  const suffix = slotReuse(slot.slot_key) ? '可替换' : '必传'
+  return `${slot.filename}（${suffix}） · 最多 ${slot.max_rows} 行`
+}
+
+function clearFile(field: 'report' | 'code' | 'watermark') {
+  form[field] = null
+}
+
+function clearOffline(slotKey: string) {
+  offlineFiles[slotKey] = null
+}
+
+const summary = computed(() => {
+  const state = evaluation.value
+  const base = currentBase.value
+  if (!isIncremental.value || !state?.canSubmit || !base || !spec.value) return ''
+  let text = `将基于 #${base.id} 生成新版本：替换「${formatChangedFields(state.changedFields)}」`
+  const inheritable =
+    !state.evalChanged && ['PASSED', 'PARTIAL_PASSED', 'FAILED'].includes(base.test_status)
+  if (pureManual.value) {
+    text += '；提交后由助教人工批阅'
+  } else if (inheritable) {
+    text += `；若评测规则与水印未变化，可沿用原客观分（${base.auto_score} 分），最终以提交结果为准`
+  } else {
+    text += '；提交后请在「我的提交」点击「开始测试」'
+  }
+  if (base.reviewed_at !== null) {
+    text +=
+      '（原版本已批阅，不会替换已批阅正式版与主观分；若新版本跑出更高客观分，最终总评会自动按最高客观分重算）'
+  }
+  return text
 })
 
 function reject(check: FileCheck) {
@@ -107,6 +365,7 @@ function pickFile(field: 'report' | 'code' | 'watermark', event: Event) {
 }
 
 function pickOffline(slotKey: string, event: Event) {
+  if (!spec.value) return
   const input = event.target as HTMLInputElement
   const file = input.files?.[0] || null
   if (input) input.value = ''
@@ -114,8 +373,9 @@ function pickOffline(slotKey: string, event: Event) {
     offlineFiles[slotKey] = null
     return
   }
-  // 替换校验会把该槽位的旧文件从合计中剔除一次，此处不回写中间态。
-  const check = checkOfflineReplacement(spec.value, offlineFiles, slotKey, file)
+  // 合并基准离线文件后校验替换，避免重复扣减旧文件并支持沿用槽位合计。
+  const candidates = mergedOfflineCandidates(spec.value, activeBase.value, offlineFiles)
+  const check = checkOfflineReplacement(spec.value, candidates, slotKey, file)
   if (!check.ok) {
     reject(check)
     return
@@ -130,7 +390,8 @@ function fileSizeHint(file: File | null, maxMB: number) {
 
 async function submit() {
   if (uploading.value || !spec.value) return
-  if (!canSubmit.value) {
+  const state = evaluation.value
+  if (!canSubmit.value || !state) {
     ElMessage.error('请补齐必传文件后再提交')
     return
   }
@@ -138,6 +399,7 @@ async function submit() {
   for (const [slotKey, file] of Object.entries(offlineFiles)) {
     if (file) offlineCSV[slotKey] = file
   }
+  const wasIncremental = isIncremental.value
   uploading.value = true
   progress.value = 0
   try {
@@ -145,8 +407,11 @@ async function submit() {
       props.experiment.id,
       {
         usedEvalMode: pureManual.value ? 'OFFLINE' : form.mode,
-        report: form.report!,
-        code: form.code!,
+        baseSubmissionId:
+          wasIncremental && baseSubmissionId.value !== null ? baseSubmissionId.value : null,
+        sendCHAuth: state.sendCHAuth,
+        report: form.report,
+        code: form.code,
         watermark: form.watermark,
         chDatabase: chCredentials.database,
         chUsername: chCredentials.username,
@@ -155,7 +420,22 @@ async function submit() {
       },
       (percent) => (progress.value = percent),
     )
-    ElMessage.success(`提交成功（提交 #${record.id}）`)
+    if (record.score_inherited_from_id != null) {
+      ElMessage.success(
+        `更新成功（提交 #${record.id}），已沿用 #${record.score_inherited_from_id} 的客观分（${record.auto_score} 分），无需重新评测`,
+      )
+    } else if (
+      wasIncremental &&
+      !pureManual.value &&
+      !state.evalChanged &&
+      record.test_status === 'NOT_TESTED'
+    ) {
+      ElMessage.success(
+        `提交成功（提交 #${record.id}），因评测规则或水印变更、或原版本无有效终态，未沿用旧成绩，请在「我的提交」点击「开始测试」`,
+      )
+    } else {
+      ElMessage.success(`提交成功（提交 #${record.id}）`)
+    }
     visible.value = false
     emit('submitted', record.id)
   } catch (error) {
@@ -186,6 +466,70 @@ async function submit() {
         :title="`自动评测模式：${spec.eval_mode}；报告 ≤ ${spec.report_max_mb}MB，源码包 ≤ ${spec.code_max_mb}MB`"
       />
 
+      <el-alert
+        v-if="loadingHistory"
+        class="submit-tip"
+        type="info"
+        :closable="false"
+        title="正在加载历史提交…"
+      />
+      <el-alert
+        v-if="historyError"
+        class="submit-tip"
+        type="error"
+        :closable="false"
+        :title="`历史提交加载失败：${historyError}`"
+      >
+        <el-button size="small" plain :loading="loadingHistory" @click="refreshHistory">
+          重试
+        </el-button>
+      </el-alert>
+      <el-alert
+        v-if="selectionNotice"
+        class="submit-tip"
+        type="warning"
+        :closable="false"
+        :title="selectionNotice"
+      />
+      <el-alert
+        v-if="evaluation?.basePending"
+        class="submit-tip"
+        type="warning"
+        :closable="false"
+        :title="`基准提交 #${currentBase?.id} 正在排队或评测中，请等待本次评测完成后再更新`"
+      >
+        <el-button size="small" plain :loading="loadingHistory" @click="refreshHistory">
+          刷新状态
+        </el-button>
+      </el-alert>
+
+      <div v-if="showModeSelector" class="mode-switch">
+        <el-radio-group
+          v-model="submitMode"
+          :disabled="loadingHistory"
+          @change="onSubmitModeChange"
+        >
+          <el-radio-button value="incremental">基于历史版本更新</el-radio-button>
+          <el-radio-button value="full">全新提交</el-radio-button>
+        </el-radio-group>
+        <el-select
+          v-if="isIncremental"
+          v-model="baseSubmissionId"
+          class="base-select"
+          placeholder="请选择基准版本"
+          :disabled="loadingHistory"
+          @change="onBaseSelect"
+        >
+          <el-option
+            v-for="item in history"
+            :key="item.id"
+            :value="item.id"
+            :label="baseOptionLabel(item)"
+            :disabled="isPendingStatus(item.test_status)"
+          />
+        </el-select>
+      </div>
+
       <el-form label-position="top">
         <el-form-item v-if="!pureManual && supportsOnline && supportsOffline" label="评测模式">
           <el-radio-group v-model="form.mode">
@@ -195,36 +539,115 @@ async function submit() {
         </el-form-item>
 
         <div class="file-grid">
-          <el-form-item :label="`实验报告 PDF（上限 ${spec.report_max_mb}MB，必传）`">
+          <el-form-item
+            :label="`实验报告 PDF（上限 ${spec.report_max_mb}MB，${baseHasReport ? '可替换' : '必传'}）`"
+          >
             <label class="file-drop">
               <input type="file" accept=".pdf" @change="pickFile('report', $event)" />
               <el-icon><UploadFilled /></el-icon>
-              <span>{{ form.report ? form.report.name : '点击选择 PDF' }}</span>
-              <small>{{ fileSizeHint(form.report, spec.report_max_mb) }}</small>
+              <template v-if="form.report">
+                <span>{{ showReplace ? `将替换：${form.report.name}` : form.report.name }}</span>
+                <small>{{ fileSizeHint(form.report, spec.report_max_mb) }}</small>
+                <el-button
+                  v-if="showReplace"
+                  size="small"
+                  link
+                  type="primary"
+                  @click.stop.prevent="clearFile('report')"
+                >
+                  清除
+                </el-button>
+              </template>
+              <template v-else-if="activeBase && baseHasReport">
+                <span>沿用：{{ currentBase?.report_filename }}</span>
+                <small>点击选择 PDF 替换</small>
+              </template>
+              <template v-else-if="activeBase">
+                <span class="need-upload">需补传（原版本缺失）</span>
+                <small>{{ fileSizeHint(null, spec.report_max_mb) }}</small>
+              </template>
+              <template v-else>
+                <span>点击选择 PDF</span>
+                <small>{{ fileSizeHint(null, spec.report_max_mb) }}</small>
+              </template>
             </label>
           </el-form-item>
-          <el-form-item :label="`源码包（上限 ${spec.code_max_mb}MB，必传）`">
+          <el-form-item
+            :label="`源码包（上限 ${spec.code_max_mb}MB，${baseHasCode ? '可替换' : '必传'}）`"
+          >
             <label class="file-drop">
               <input type="file" accept=".zip,.tar.gz,.tgz" @change="pickFile('code', $event)" />
               <el-icon><UploadFilled /></el-icon>
-              <span>{{ form.code ? form.code.name : '点击选择 .zip / .tar.gz / .tgz' }}</span>
-              <small>{{ fileSizeHint(form.code, spec.code_max_mb) }}</small>
+              <template v-if="form.code">
+                <span>{{ showReplace ? `将替换：${form.code.name}` : form.code.name }}</span>
+                <small>{{ fileSizeHint(form.code, spec.code_max_mb) }}</small>
+                <el-button
+                  v-if="showReplace"
+                  size="small"
+                  link
+                  type="primary"
+                  @click.stop.prevent="clearFile('code')"
+                >
+                  清除
+                </el-button>
+              </template>
+              <template v-else-if="activeBase && baseHasCode">
+                <span>沿用：{{ currentBase?.code_filename }}</span>
+                <small>点击选择 .zip / .tar.gz / .tgz 替换</small>
+              </template>
+              <template v-else-if="activeBase">
+                <span class="need-upload">需补传（原版本缺失）</span>
+                <small>{{ fileSizeHint(null, spec.code_max_mb) }}</small>
+              </template>
+              <template v-else>
+                <span>点击选择 .zip / .tar.gz / .tgz</span>
+                <small>{{ fileSizeHint(null, spec.code_max_mb) }}</small>
+              </template>
             </label>
           </el-form-item>
         </div>
 
         <template v-if="!pureManual">
-          <el-form-item v-if="spec.requires_watermark" :label="`水印文本（UTF-8，上限 ${spec.watermark_max_mb}MB，必传）`">
+          <el-form-item
+            v-if="spec.requires_watermark"
+            :label="`水印文本（UTF-8，上限 ${spec.watermark_max_mb}MB，${baseHasWatermark ? '可替换' : '必传'}）`"
+          >
             <label class="file-drop slim">
               <input type="file" accept=".txt" @change="pickFile('watermark', $event)" />
               <el-icon><UploadFilled /></el-icon>
-              <span>{{ form.watermark ? form.watermark.name : '点击选择水印 txt 文件' }}</span>
+              <template v-if="form.watermark">
+                <span>{{ showReplace ? `将替换：${form.watermark.name}` : form.watermark.name }}</span>
+                <el-button
+                  v-if="showReplace"
+                  size="small"
+                  link
+                  type="primary"
+                  @click.stop.prevent="clearFile('watermark')"
+                >
+                  清除
+                </el-button>
+              </template>
+              <template v-else-if="activeBase && baseHasWatermark">
+                <span>沿用 #{{ currentBase?.id }} 水印文件</span>
+                <small>点击选择水印 txt 文件替换</small>
+              </template>
+              <template v-else-if="activeBase">
+                <span class="need-upload">需补传（原版本缺失）</span>
+              </template>
+              <template v-else>
+                <span>点击选择水印 txt 文件</span>
+              </template>
             </label>
           </el-form-item>
 
           <template v-if="onlineActive">
+            <div v-if="isIncremental && canReuseCHAuth(activeBase)" class="cred-reuse">
+              <span>沿用 #{{ activeBase?.id }} 已保存的 ClickHouse 凭据</span>
+              <el-checkbox v-model="form.replaceCHAuth">更新凭据</el-checkbox>
+            </div>
             <!-- 凭据只保留这一套输入，预检与正式提交共用同一份对象。 -->
             <ChPingButton
+              v-if="evaluation?.sendCHAuth"
               :experiment-id="experiment.id"
               :credentials="chCredentials"
               @update:credentials="(next) => Object.assign(chCredentials, next)"
@@ -243,12 +666,37 @@ async function submit() {
             <el-form-item
               v-for="slot in spec.offline_slots || []"
               :key="slot.slot_key"
-              :label="`${slot.filename}${slot.required ? '（必传）' : '（可选）'} · 最多 ${slot.max_rows} 行`"
+              :label="slotLabel(slot)"
             >
               <label class="file-drop slim">
                 <input type="file" accept=".csv" @change="pickOffline(slot.slot_key, $event)" />
                 <el-icon><UploadFilled /></el-icon>
-                <span>{{ offlineFiles[slot.slot_key]?.name || '点击选择 CSV' }}</span>
+                <template v-if="offlineFiles[slot.slot_key]">
+                  <span>{{
+                    showReplace
+                      ? `将替换：${offlineFiles[slot.slot_key]?.name}`
+                      : offlineFiles[slot.slot_key]?.name
+                  }}</span>
+                  <el-button
+                    v-if="showReplace"
+                    size="small"
+                    link
+                    type="primary"
+                    @click.stop.prevent="clearOffline(slot.slot_key)"
+                  >
+                    清除
+                  </el-button>
+                </template>
+                <template v-else-if="activeBase && slotReuse(slot.slot_key)">
+                  <span>沿用：{{ slotReuse(slot.slot_key)?.filename }}</span>
+                  <small>点击选择 CSV 替换</small>
+                </template>
+                <template v-else-if="activeBase && slot.required">
+                  <span class="need-upload">需补传（原版本缺失）</span>
+                </template>
+                <template v-else>
+                  <span>点击选择 CSV</span>
+                </template>
               </label>
               <div class="slot-columns">
                 需包含列：
@@ -261,6 +709,13 @@ async function submit() {
         </template>
       </el-form>
 
+      <el-alert
+        v-if="summary"
+        class="submit-tip submit-summary"
+        type="info"
+        :closable="false"
+        :title="summary"
+      />
       <el-progress v-if="uploading" :percentage="progress" :stroke-width="8" />
     </template>
     <el-empty v-else description="该实验暂未开放提交" />
@@ -277,6 +732,19 @@ async function submit() {
 <style scoped>
 .submit-tip {
   margin-bottom: 12px;
+}
+
+.mode-switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.base-select {
+  flex: 1;
+  min-width: 260px;
 }
 
 .file-grid {
@@ -320,6 +788,21 @@ async function submit() {
   color: var(--ink-muted);
 }
 
+.need-upload {
+  color: #b45309;
+  font-weight: 600;
+}
+
+.cred-reuse {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
 .slot-columns {
   margin-top: 6px;
   font-size: 12px;
@@ -332,6 +815,10 @@ async function submit() {
   border-radius: 4px;
   background: var(--surface-muted);
   font-family: var(--font-mono);
+}
+
+.submit-summary {
+  margin-top: 4px;
 }
 
 @media (max-width: 768px) {

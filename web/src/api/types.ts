@@ -358,6 +358,7 @@ export interface JudgeResult {
   valid_run_seq: number | null
   last_error: string
   auto_score: number
+  score_inherited_from_id: number | null
   graded_auto_score: number | null
   validation_results: JudgeCheckItem[]
   queued_at: string | null
@@ -410,6 +411,8 @@ export interface ProgressMember {
 
 export type ReviewStatus = 'NOT_SUBMITTED' | 'PENDING_REVIEW' | 'REVIEWED'
 
+export type PostReviewUpdate = 'NONE' | 'REPORT' | 'CODE' | 'EVAL_ONLY'
+
 export interface GroupProgress {
   group_id: number
   group_no: number
@@ -421,6 +424,8 @@ export interface GroupProgress {
   best_auto_submission_id: number | null
   effective_auto_score: number | null
   effective_auto_source_id: number | null
+  post_review_update: PostReviewUpdate
+  latest_report_submission_id: number | null
   submission_count: number
   review_status: ReviewStatus
   members: ProgressMember[]
@@ -468,6 +473,9 @@ export interface SubmissionRecord {
   submitter_id: number
   submitter_name: string
   used_eval_mode: 'ONLINE' | 'OFFLINE'
+  base_submission_id: number | null
+  changed_fields: string[]
+  has_ch_auth: boolean
   is_final: boolean
   final_manual_selected: boolean
   report_filename: string
@@ -479,6 +487,7 @@ export interface SubmissionRecord {
   valid_run_seq: number | null
   last_error: string
   auto_score: number
+  score_inherited_from_id: number | null
   graded_auto_score: number | null
   graded_run_seq: number | null
   validation_results: JudgeCheckItem[]

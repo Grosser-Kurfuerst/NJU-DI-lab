@@ -6,6 +6,16 @@ import type {
   ReviewSubmissionRecord,
 } from '@/api/types'
 
+/** 在既有来源说明后追加免重测继承来源；无继承时原样返回。 */
+export function withInheritedSource(
+  note: string,
+  sourceId: number | null | undefined,
+): string {
+  if (sourceId == null) return note
+  if (note.includes('（') || note.includes('）')) return `${note} · 沿用自 #${sourceId}`
+  return `${note}（沿用自 #${sourceId}）`
+}
+
 /** 小组批阅状态文案与色调。 */
 export function reviewStatusView(status: ReviewStatus): {
   label: string
@@ -56,7 +66,10 @@ export function reviewScoreView(record: ReviewSubmissionRecord, pureManual: bool
       objectiveNote:
         record.valid_run_seq === null
           ? '本次评测进行中，暂无有效成绩'
-          : `评测进行中，展示第 ${record.valid_run_seq} 轮评测的有效得分`,
+          : withInheritedSource(
+              `评测进行中，展示第 ${record.valid_run_seq} 轮评测的有效得分`,
+              record.score_inherited_from_id,
+            ),
       graded,
       canReview: false,
       blockedReason: '该提交正在排队或评测中，请等待本次评测完成',
@@ -78,7 +91,10 @@ export function reviewScoreView(record: ReviewSubmissionRecord, pureManual: bool
   if (record.test_status === 'SYSTEM_ERROR') {
     return {
       objective: record.auto_score,
-      objectiveNote: `最新重测系统异常，按第 ${record.valid_run_seq} 轮评测的有效得分批阅`,
+      objectiveNote: withInheritedSource(
+        `最新重测系统异常，按第 ${record.valid_run_seq} 轮评测的有效得分批阅`,
+        record.score_inherited_from_id,
+      ),
       graded,
       canReview: true,
       blockedReason: '',
@@ -86,8 +102,10 @@ export function reviewScoreView(record: ReviewSubmissionRecord, pureManual: bool
   }
   return {
     objective: record.auto_score,
-    objectiveNote:
+    objectiveNote: withInheritedSource(
       record.auto_score === 0 ? '有效评测 0 分' : `最近一次有效评测（第 ${record.valid_run_seq} 轮）`,
+      record.score_inherited_from_id,
+    ),
     graded,
     canReview: true,
     blockedReason: '',
