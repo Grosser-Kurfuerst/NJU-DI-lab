@@ -27,6 +27,13 @@ const filters = [
 ]
 
 const groups = computed<GroupProgress[]>(() => progress.value?.groups ?? [])
+const rows = computed(() =>
+  groups.value.map((group) => ({
+    ...group,
+    postReviewBadge:
+      group.review_status === 'REVIEWED' ? postReviewBadgeView(group.post_review_update) : null,
+  })),
+)
 
 async function load() {
   loading.value = true
@@ -132,7 +139,7 @@ onMounted(load)
     </div>
 
     <div v-loading="loading" class="surface-card table-wrap">
-      <el-table :data="groups">
+      <el-table :data="rows">
         <el-table-column label="小组" min-width="160">
           <template #default="{ row }">
             <div class="group-title">第 {{ row.group_no }} 组 · {{ row.name }}</div>
@@ -147,21 +154,21 @@ onMounted(load)
             <el-tag :type="reviewStatusView(row.review_status).type" effect="light" size="small">
               {{ reviewStatusView(row.review_status).label }}
             </el-tag>
-            <template v-if="row.review_status === 'REVIEWED' && postReviewBadgeView(row.post_review_update)">
+            <template v-if="row.postReviewBadge">
               <div
-                v-if="postReviewBadgeView(row.post_review_update)?.type === 'muted'"
+                v-if="row.postReviewBadge.type === 'muted'"
                 class="group-meta post-update-note"
               >
-                {{ postReviewBadgeView(row.post_review_update)?.label }}
+                {{ row.postReviewBadge.label }}
               </div>
               <el-tag
                 v-else
                 class="post-update-tag"
                 size="small"
                 effect="light"
-                :type="postReviewBadgeView(row.post_review_update)?.type === 'warning' ? 'warning' : 'info'"
+                :type="row.postReviewBadge.type === 'warning' ? 'warning' : 'info'"
               >
-                {{ postReviewBadgeView(row.post_review_update)?.label }}
+                {{ row.postReviewBadge.label }}
               </el-tag>
             </template>
           </template>

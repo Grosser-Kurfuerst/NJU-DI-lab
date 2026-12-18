@@ -68,6 +68,75 @@ export function resolveInitialEvalMode(
   return 'ONLINE'
 }
 
+export type SubmitMode = 'full' | 'incremental'
+
+export interface BaseSelection {
+  submitMode: SubmitMode
+  baseSubmissionId: number | null
+  notice: string
+}
+
+function incrementalBaseSelection(
+  records: readonly { id: number }[],
+  initialBaseId: number | null,
+): BaseSelection {
+  if (initialBaseId !== null) {
+    if (records.some((record) => record.id === initialBaseId)) {
+      return { submitMode: 'incremental', baseSubmissionId: initialBaseId, notice: '' }
+    }
+    return {
+      submitMode: 'incremental',
+      baseSubmissionId: null,
+      notice: `指定的基准提交 #${initialBaseId} 不存在，请刷新或手动选择基准版本`,
+    }
+  }
+  return { submitMode: 'incremental', baseSubmissionId: records[0].id, notice: '' }
+}
+
+/** 历史加载成功后的首次基准选择：无历史默认全新提交，有历史默认最近一次。 */
+export function resolveInitialBaseSelection(
+  records: readonly { id: number }[],
+  initialBaseId: number | null,
+): BaseSelection {
+  if (records.length === 0) {
+    if (initialBaseId !== null) {
+      return {
+        submitMode: 'incremental',
+        baseSubmissionId: null,
+        notice: `指定的基准提交 #${initialBaseId} 不存在，请刷新或切换为全新提交`,
+      }
+    }
+    return { submitMode: 'full', baseSubmissionId: null, notice: '' }
+  }
+  return incrementalBaseSelection(records, initialBaseId)
+}
+
+/** 切换提交方式时的基准选择：显式指定的基准不存在时绝不回退到最近一次提交。 */
+export function resolveModeBaseSelection(
+  mode: SubmitMode,
+  records: readonly { id: number }[],
+  historyLoaded: boolean,
+  initialBaseId: number | null,
+): BaseSelection {
+  if (mode === 'full') {
+    return { submitMode: 'full', baseSubmissionId: null, notice: '' }
+  }
+  if (!historyLoaded) {
+    return { submitMode: 'incremental', baseSubmissionId: null, notice: '' }
+  }
+  if (records.length === 0) {
+    return {
+      submitMode: 'incremental',
+      baseSubmissionId: null,
+      notice:
+        initialBaseId !== null
+          ? `指定的基准提交 #${initialBaseId} 不存在，请刷新或切换为全新提交`
+          : '',
+    }
+  }
+  return incrementalBaseSelection(records, initialBaseId)
+}
+
 /** 合并本次新选 CSV 与基准离线文件，供 checkOfflineReplacement 计算合计大小。 */
 export function mergedOfflineCandidates(
   spec: SubmissionSpec,
@@ -196,6 +265,32 @@ export function formatChangedFields(fields: string[]): string {
       return field
     })
     .join('、')
+}
+
+/** 增量提交前摘要：区分纯人工与自动评测，并说明已批阅版本的保护规则。 */
+export function incrementalSummaryText(input: {
+  base: SubmissionRecord
+  changedFields: string[]
+  evalChanged: boolean
+  pureManual: boolean
+}): string {
+  const { base, changedFields, evalChanged, pureManual } = input
+  let text = `将基于 #${base.id} 生成新版本：替换「${formatChangedFields(changedFields)}」`
+  if (pureManual) {
+    text += '；提交后由助教人工批阅'
+  } else {
+    const inheritable =
+      !evalChanged && ['PASSED', 'PARTIAL_PASSED', 'FAILED'].includes(base.test_status)
+    text += inheritable
+      ? `；若评测规则与水印未变化，可沿用原客观分（${base.auto_score} 分），最终以提交结果为准`
+      : '；提交后请在「我的提交」点击「开始测试」'
+  }
+  if (base.reviewed_at !== null) {
+    text += pureManual
+      ? '（原版本已批阅，不会替换已批阅正式版与主观分）'
+      : '（原版本已批阅，不会替换已批阅正式版与主观分；若新版本跑出更高客观分，最终总评会自动按最高客观分重算）'
+  }
+  return text
 }
 
 /** 助教端批阅后更新徽章展示；NONE 不展示。 */

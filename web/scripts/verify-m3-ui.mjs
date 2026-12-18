@@ -13,9 +13,12 @@ import {
   canReuseCHAuth,
   evaluateIncrementalState,
   formatChangedFields,
+  incrementalSummaryText,
   mergedOfflineCandidates,
   postReviewBadgeView,
+  resolveInitialBaseSelection,
   resolveInitialEvalMode,
+  resolveModeBaseSelection,
   shouldSendCHAuth,
 } from '../src/utils/submissionUpdate.ts'
 import {
@@ -658,6 +661,74 @@ check(
 check('全新提交按规则回退离线', resolveInitialEvalMode(spec, null) === 'OFFLINE')
 check('仅在线规则回退在线', resolveInitialEvalMode({ ...spec, eval_mode: 'ONLINE' }, null) === 'ONLINE')
 
+console.log('增量提交基准选择（首开、切换模式、显式基准与失败恢复）')
+const historyRecords = [{ id: 30 }, { id: 20 }, { id: 10 }]
+const initEmpty = resolveInitialBaseSelection([], null)
+check(
+  '无历史默认全新提交',
+  initEmpty.submitMode === 'full' && initEmpty.baseSubmissionId === null && initEmpty.notice === '',
+)
+const initLatest = resolveInitialBaseSelection(historyRecords, null)
+check(
+  '有历史默认最近一次提交',
+  initLatest.submitMode === 'incremental' &&
+    initLatest.baseSubmissionId === 30 &&
+    initLatest.notice === '',
+)
+const initExplicit = resolveInitialBaseSelection(historyRecords, 20)
+check(
+  '显式基准存在时选中该版本',
+  initExplicit.baseSubmissionId === 20 && initExplicit.notice === '',
+)
+const initMissing = resolveInitialBaseSelection(historyRecords, 99)
+check(
+  '显式基准不存在时禁止回退最近一次提交',
+  initMissing.submitMode === 'incremental' &&
+    initMissing.baseSubmissionId === null &&
+    initMissing.notice.includes('#99') &&
+    initMissing.notice.includes('手动选择基准版本'),
+)
+const initMissingEmpty = resolveInitialBaseSelection([], 99)
+check(
+  '无历史且显式基准不存在时保持增量模式并提示切换全新提交',
+  initMissingEmpty.submitMode === 'incremental' &&
+    initMissingEmpty.baseSubmissionId === null &&
+    initMissingEmpty.notice.includes('#99') &&
+    initMissingEmpty.notice.includes('切换为全新提交'),
+)
+const modeFull = resolveModeBaseSelection('full', historyRecords, true, 20)
+check(
+  '切换全新提交清空基准与提示',
+  modeFull.submitMode === 'full' && modeFull.baseSubmissionId === null && modeFull.notice === '',
+)
+const modeNotLoaded = resolveModeBaseSelection('incremental', [], false, 99)
+check(
+  '历史未加载完成不切换为全新提交且清空基准',
+  modeNotLoaded.submitMode === 'incremental' &&
+    modeNotLoaded.baseSubmissionId === null &&
+    modeNotLoaded.notice === '',
+)
+const modeLatest = resolveModeBaseSelection('incremental', historyRecords, true, null)
+check(
+  '切回增量模式默认最近一次提交',
+  modeLatest.baseSubmissionId === 30 && modeLatest.notice === '',
+)
+const modeMissing = resolveModeBaseSelection('incremental', historyRecords, true, 99)
+check(
+  '切回增量模式显式基准不存在不回退',
+  modeMissing.baseSubmissionId === null && modeMissing.notice.includes('#99'),
+)
+const modeEmptyExplicit = resolveModeBaseSelection('incremental', [], true, 99)
+check(
+  '切回增量模式无历史且显式基准不存在给出提示',
+  modeEmptyExplicit.baseSubmissionId === null && modeEmptyExplicit.notice.includes('切换为全新提交'),
+)
+const modeEmpty = resolveModeBaseSelection('incremental', [], true, null)
+check(
+  '切回增量模式无历史且无指定基准不提示',
+  modeEmpty.baseSubmissionId === null && modeEmpty.notice === '',
+)
+
 const merged = mergedOfflineCandidates(spec, offlineBase, {})
 check(
   '合并离线候选沿用基准槽位文件',
@@ -915,6 +986,66 @@ check(
   formatChangedFields(['code', 'mode', 'watermark', 'ch_auth']) ===
     '源码、评测模式、水印、ClickHouse 凭据',
 )
+console.log('增量提交摘要（纯人工与自动评测）')
+const pureBase = { ...offlineBase, id: 5, auto_score: 0, reviewed_at: null }
+const pureSummary = incrementalSummaryText({
+  base: pureBase,
+  changedFields: ['report'],
+  evalChanged: false,
+  pureManual: true,
+})
+check(
+  '纯人工增量摘要仅说明人工批阅',
+  pureSummary.includes('提交后由助教人工批阅') &&
+    !pureSummary.includes('开始测试') &&
+    !pureSummary.includes('重测') &&
+    !pureSummary.includes('客观分') &&
+    !pureSummary.includes('跑出更高'),
+)
+const pureReviewedSummary = incrementalSummaryText({
+  base: { ...pureBase, reviewed_at: '2026-01-01T00:00:00Z' },
+  changedFields: ['report'],
+  evalChanged: false,
+  pureManual: true,
+})
+check(
+  '纯人工已批阅仅追加版本保护说明',
+  pureReviewedSummary.includes('提交后由助教人工批阅') &&
+    pureReviewedSummary.includes('原版本已批阅，不会替换已批阅正式版与主观分') &&
+    !pureReviewedSummary.includes('开始测试') &&
+    !pureReviewedSummary.includes('重测') &&
+    !pureReviewedSummary.includes('客观分') &&
+    !pureReviewedSummary.includes('跑出更高'),
+)
+const autoReviewedBase = {
+  ...offlineBase,
+  id: 6,
+  auto_score: 28,
+  test_status: 'PASSED',
+  reviewed_at: '2026-01-01T00:00:00Z',
+}
+const autoReviewedSummary = incrementalSummaryText({
+  base: autoReviewedBase,
+  changedFields: ['report'],
+  evalChanged: false,
+  pureManual: false,
+})
+check(
+  '自动评测已批阅保留沿用与最高客观分提示',
+  autoReviewedSummary.includes('可沿用原客观分（28 分）') &&
+    autoReviewedSummary.includes('若新版本跑出更高客观分，最终总评会自动按最高客观分重算'),
+)
+const autoRetestSummary = incrementalSummaryText({
+  base: autoReviewedBase,
+  changedFields: ['mode'],
+  evalChanged: true,
+  pureManual: false,
+})
+check(
+  '自动评测材料或模式变化提示开始测试',
+  autoRetestSummary.includes('提交后请在「我的提交」点击「开始测试」') &&
+    !autoRetestSummary.includes('可沿用原客观分'),
+)
 const badgeReport = postReviewBadgeView('REPORT')
 const badgeCode = postReviewBadgeView('CODE')
 const badgeEval = postReviewBadgeView('EVAL_ONLY')
@@ -933,6 +1064,20 @@ check('无来源时文案不变', withInheritedSource('最新评测', null) === 
 check(
   'review 模块来源追加函数一致',
   withReviewInheritedSource('有效评测 0 分', 8) === '有效评测 0 分（沿用自 #8）',
+)
+const inheritedParityCases = [
+  ['最新评测', 8],
+  ['历史有效成绩（重测中）', 8],
+  ['有效评测 0 分', 8],
+  ['最新评测', null],
+  ['最新评测', undefined],
+]
+check(
+  '评测与批阅模块继承来源格式化一致',
+  inheritedParityCases.every(
+    ([note, sourceId]) =>
+      withInheritedSource(note, sourceId) === withReviewInheritedSource(note, sourceId),
+  ),
 )
 check(
   '重测中展示继承来源',

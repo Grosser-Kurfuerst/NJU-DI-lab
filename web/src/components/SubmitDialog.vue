@@ -10,8 +10,12 @@ import {
   canReuseCHAuth,
   evaluateIncrementalState,
   formatChangedFields,
+  incrementalSummaryText,
   mergedOfflineCandidates,
+  resolveInitialBaseSelection,
   resolveInitialEvalMode,
+  resolveModeBaseSelection,
+  type BaseSelection,
 } from '@/utils/submissionUpdate'
 import {
   checkCodeFile,
@@ -168,34 +172,16 @@ function resetModeForBase() {
   form.replaceCHAuth = false
 }
 
-function applyInitialSelection(records: SubmissionRecord[]) {
+function applySelection(selection: BaseSelection) {
+  submitMode.value = selection.submitMode
+  baseSubmissionId.value = selection.baseSubmissionId
+  selectionNotice.value = selection.notice
   selectionInitialized.value = true
-  const initial = props.initialBaseId ?? null
-  if (records.length === 0) {
-    if (initial !== null) {
-      submitMode.value = 'incremental'
-      baseSubmissionId.value = null
-      selectionNotice.value = `指定的基准提交 #${initial} 不存在，请刷新或切换为全新提交`
-    } else {
-      submitMode.value = 'full'
-      baseSubmissionId.value = null
-      selectionNotice.value = ''
-    }
-  } else if (initial !== null) {
-    submitMode.value = 'incremental'
-    if (records.some((record) => record.id === initial)) {
-      baseSubmissionId.value = initial
-      selectionNotice.value = ''
-    } else {
-      baseSubmissionId.value = null
-      selectionNotice.value = `指定的基准提交 #${initial} 不存在，请刷新或手动选择基准版本`
-    }
-  } else {
-    submitMode.value = 'incremental'
-    baseSubmissionId.value = records[0].id
-    selectionNotice.value = ''
-  }
   resetModeForBase()
+}
+
+function applyInitialSelection(records: SubmissionRecord[]) {
+  applySelection(resolveInitialBaseSelection(records, props.initialBaseId ?? null))
 }
 
 async function loadHistory(seq: number, preserveSelection: boolean) {
@@ -272,38 +258,9 @@ function onBaseSelect(value: unknown) {
 
 function switchSubmitMode(mode: 'full' | 'incremental') {
   if (uploading.value) return
-  submitMode.value = mode
-  selectionInitialized.value = true
-  if (mode === 'full') {
-    baseSubmissionId.value = null
-    selectionNotice.value = ''
-    resetModeForBase()
-    return
-  }
-  if (!historyLoaded.value) {
-    baseSubmissionId.value = null
-    selectionNotice.value = ''
-  } else if (history.value.length === 0) {
-    baseSubmissionId.value = null
-    selectionNotice.value =
-      props.initialBaseId != null
-        ? `指定的基准提交 #${props.initialBaseId} 不存在，请刷新或切换为全新提交`
-        : ''
-  } else {
-    const initial = props.initialBaseId ?? null
-    const matched = history.value.find((record) => record.id === initial)
-    if (initial !== null && matched) {
-      baseSubmissionId.value = matched.id
-      selectionNotice.value = ''
-    } else if (initial === null) {
-      baseSubmissionId.value = history.value[0].id
-      selectionNotice.value = ''
-    } else {
-      baseSubmissionId.value = null
-      selectionNotice.value = `指定的基准提交 #${initial} 不存在，请刷新或手动选择基准版本`
-    }
-  }
-  resetModeForBase()
+  applySelection(
+    resolveModeBaseSelection(mode, history.value, historyLoaded.value, props.initialBaseId ?? null),
+  )
 }
 
 function onSubmitModeChange(value: string | number | boolean | undefined) {
@@ -346,22 +303,12 @@ const summary = computed(() => {
   const state = evaluation.value
   const base = currentBase.value
   if (!isIncremental.value || !state?.canSubmit || !base || !spec.value) return ''
-  let text = `将基于 #${base.id} 生成新版本：替换「${formatChangedFields(state.changedFields)}」`
-  const inheritable =
-    !state.evalChanged && ['PASSED', 'PARTIAL_PASSED', 'FAILED'].includes(base.test_status)
-  if (pureManual.value) {
-    text += '；提交后由助教人工批阅'
-  } else if (inheritable) {
-    text += `；若评测规则与水印未变化，可沿用原客观分（${base.auto_score} 分），最终以提交结果为准`
-  } else {
-    text += '；提交后请在「我的提交」点击「开始测试」'
-  }
-  if (base.reviewed_at !== null) {
-    text += pureManual.value
-      ? '（原版本已批阅，不会替换已批阅正式版与主观分）'
-      : '（原版本已批阅，不会替换已批阅正式版与主观分；若新版本跑出更高客观分，最终总评会自动按最高客观分重算）'
-  }
-  return text
+  return incrementalSummaryText({
+    base,
+    changedFields: state.changedFields,
+    evalChanged: state.evalChanged,
+    pureManual: pureManual.value,
+  })
 })
 
 function reject(check: FileCheck) {
