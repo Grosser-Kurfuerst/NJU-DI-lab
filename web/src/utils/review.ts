@@ -191,20 +191,15 @@ export function previewGroupObjective(
   return { score: currentObjective, sourceId: currentId }
 }
 
-/** 生成学生「我的最终成绩」卡片中客观分的补充来源说明；无差异时返回空串。 */
+/** 生成学生「我的最终成绩」卡片中客观分的来源说明；仅在跨版本取分时返回来源。 */
 export function gradeObjectiveNote(grade: {
   submission_id: number
   auto_score: number | null
   auto_source_submission_id: number | null
-  graded_auto_score: number | null
 }): string {
-  if (grade.auto_score === null || grade.graded_auto_score === null) return ''
-  const sameScore = Math.abs(grade.auto_score - grade.graded_auto_score) <= SCORE_EPSILON
-  const sameSource =
-    grade.auto_source_submission_id === null || grade.auto_source_submission_id === grade.submission_id
-  if (sameScore && sameSource) return ''
-  if (!sameSource) return `来自 #${grade.auto_source_submission_id}，批阅时 ${grade.graded_auto_score}`
-  return `批阅时 ${grade.graded_auto_score}`
+  if (grade.auto_score === null || grade.auto_source_submission_id === null) return ''
+  if (grade.auto_source_submission_id === grade.submission_id) return ''
+  return `来自 #${grade.auto_source_submission_id}`
 }
 
 /** 小组总评：客观分 + 主观分 + 加分，按 score_cap 封顶。 */

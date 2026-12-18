@@ -506,39 +506,28 @@ check('纯人工无当前客观分时预览仍为空', preview_pureNull.score ==
 
 console.log('学生最终成绩客观分来源说明')
 check(
-  '同分同来源无附加说明',
-  gradeObjectiveNote({ submission_id: 10, auto_score: 60, auto_source_submission_id: 10, graded_auto_score: 60 }) === '',
+  '同来源无附加说明',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 60, auto_source_submission_id: 10 }) === '',
 )
 check(
-  '跨版本更高分说明来源与批阅时分数',
-  gradeObjectiveNote({ submission_id: 10, auto_score: 60, auto_source_submission_id: 12, graded_auto_score: 30 }) ===
-    '来自 #12，批阅时 30',
+  '跨版本取分仅说明来源提交（不显示批阅时分数）',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 60, auto_source_submission_id: 12 }) === '来自 #12',
 )
 check(
-  '同版本更高分只说明批阅时分数',
-  gradeObjectiveNote({ submission_id: 10, auto_score: 60, auto_source_submission_id: 10, graded_auto_score: 30 }) ===
-    '批阅时 30',
+  '跨版本有效零分仍说明来源提交',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 0, auto_source_submission_id: 12 }) === '来自 #12',
 )
 check(
-  '生效分等于批阅时分数无说明',
-  gradeObjectiveNote({ submission_id: 10, auto_score: 40, auto_source_submission_id: 10, graded_auto_score: 40 }) === '',
+  '同来源有效零分无附加说明',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 0, auto_source_submission_id: 10 }) === '',
 )
 check(
   '缺少生效客观分无说明',
-  gradeObjectiveNote({ submission_id: 10, auto_score: null, auto_source_submission_id: null, graded_auto_score: 30 }) === '',
+  gradeObjectiveNote({ submission_id: 10, auto_score: null, auto_source_submission_id: 12 }) === '',
 )
 check(
-  '缺少批阅时客观分无说明',
-  gradeObjectiveNote({ submission_id: 10, auto_score: 30, auto_source_submission_id: 10, graded_auto_score: null }) === '',
-)
-check(
-  '同分容差内不显示多余说明',
-  gradeObjectiveNote({ submission_id: 10, auto_score: 30 + 1e-7, auto_source_submission_id: 10, graded_auto_score: 30 }) === '',
-)
-check(
-  '来源为空但分数不同仍说明批阅时分数',
-  gradeObjectiveNote({ submission_id: 10, auto_score: 40, auto_source_submission_id: null, graded_auto_score: 30 }) ===
-    '批阅时 30',
+  '来源为空无附加说明',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 40, auto_source_submission_id: null }) === '',
 )
 
 console.log('小组总评与封顶')
