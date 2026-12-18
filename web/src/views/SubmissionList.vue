@@ -123,6 +123,7 @@ async function load() {
   polling.stop()
   const seq = ++loadSeq
   gradeLoadSeq++
+  loadingUpdateId.value = null
   const filter = experimentFilter.value
   myGrades.value = []
   gradesError.value = ''
@@ -207,16 +208,19 @@ function canShowUpdate(record: SubmissionRecord) {
 
 async function openUpdate(record: SubmissionRecord) {
   if (loadingUpdateId.value !== null || pending(record)) return
+  const seq = loadSeq
   loadingUpdateId.value = record.id
   try {
     const detail = await getExperiment(record.experiment_id)
+    if (seq !== loadSeq) return
     updateBaseId.value = record.id
     updateExperiment.value = detail
     updateVisible.value = true
   } catch (error) {
+    if (seq !== loadSeq) return
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
-    loadingUpdateId.value = null
+    if (seq === loadSeq) loadingUpdateId.value = null
   }
 }
 
@@ -254,6 +258,7 @@ onMounted(load)
 onBeforeUnmount(() => {
   loadSeq++
   gradeLoadSeq++
+  loadingUpdateId.value = null
 })
 </script>
 

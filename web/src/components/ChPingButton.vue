@@ -14,8 +14,9 @@ const props = withDefaults(
     /** 共享凭据：传入时由父组件持有并双向同步，未传入时组件内部维护。 */
     credentials?: ClickHouseCredentials
     compact?: boolean
+    disabled?: boolean
   }>(),
-  { compact: false },
+  { compact: false, disabled: false },
 )
 
 const emit = defineEmits<{
@@ -39,6 +40,7 @@ const cooldown = ref(0)
 let cooldownTimer: number | undefined
 
 function updateCredential(field: keyof ClickHouseCredentials, value: string) {
+  if (props.disabled) return
   const next: ClickHouseCredentials = { ...current.value, [field]: value }
   if (props.credentials) emit('update:credentials', next)
   else Object.assign(localCredentials, next)
@@ -92,7 +94,7 @@ const missingTables = computed(() => result.value?.missing_tables ?? [])
 const resultState = computed(() => view.value.state)
 
 async function ping() {
-  if (pinging.value || cooldown.value > 0) return
+  if (props.disabled || pinging.value || cooldown.value > 0) return
   const snapshot: ClickHouseCredentials = { ...current.value }
   if (!snapshot.database.trim() || !snapshot.username.trim()) {
     ElMessage.error('请填写 ClickHouse 数据库名与用户名')
@@ -139,12 +141,14 @@ onUnmounted(() => window.clearInterval(cooldownTimer))
         :model-value="current.database"
         placeholder="ClickHouse 数据库"
         class="ch-input"
+        :disabled="disabled"
         @update:model-value="updateCredential('database', $event)"
       />
       <el-input
         :model-value="current.username"
         placeholder="用户名"
         class="ch-input"
+        :disabled="disabled"
         @update:model-value="updateCredential('username', $event)"
       />
       <el-input
@@ -153,9 +157,17 @@ onUnmounted(() => window.clearInterval(cooldownTimer))
         show-password
         placeholder="密码"
         class="ch-input"
+        :disabled="disabled"
         @update:model-value="updateCredential('password', $event)"
       />
-      <el-button type="primary" plain :icon="Connection" :loading="pinging" :disabled="cooldown > 0" @click="ping">
+      <el-button
+        type="primary"
+        plain
+        :icon="Connection"
+        :loading="pinging"
+        :disabled="disabled || cooldown > 0"
+        @click="ping"
+      >
         {{ buttonText }}
       </el-button>
     </div>

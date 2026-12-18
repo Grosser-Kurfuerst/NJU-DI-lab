@@ -34,12 +34,32 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; submitted: [number] }>()
 
+const uploading = ref(false)
+const progress = ref(0)
+
+function closeDialog(force = false) {
+  if (!force && uploading.value) return
+  emit('update:modelValue', false)
+}
+
+function handleBeforeClose(done: () => void) {
+  if (uploading.value) return
+  done()
+}
+
 const visible = computed({
   get: () => props.modelValue,
-  set: (value) => emit('update:modelValue', value),
+  set: (value) => {
+    if (!value && uploading.value) return
+    emit('update:modelValue', value)
+  },
 })
 
 const spec = computed<SubmissionSpec | null>(() => props.experiment.submission_spec)
+const dialogTitle = computed(() => {
+  const title = props.experiment.title?.trim()
+  return title ? `提交作业 · ${title}` : '提交作业'
+})
 
 const pureManual = computed(() => Boolean(spec.value?.pure_manual))
 const supportsOnline = computed(
@@ -65,8 +85,6 @@ const form = reactive({
 })
 
 const offlineFiles = reactive<Record<string, File | null>>({})
-const uploading = ref(false)
-const progress = ref(0)
 
 // 历史版本加载与选择状态：加载失败绝不当成无历史，必须显式重试或切换全新提交。
 const history = ref<SubmissionRecord[]>([])
@@ -241,6 +259,7 @@ async function refreshHistory() {
 }
 
 function selectBase(id: number | null) {
+  if (uploading.value) return
   baseSubmissionId.value = id
   selectionNotice.value = ''
   selectionInitialized.value = true
@@ -252,6 +271,7 @@ function onBaseSelect(value: unknown) {
 }
 
 function switchSubmitMode(mode: 'full' | 'incremental') {
+  if (uploading.value) return
   submitMode.value = mode
   selectionInitialized.value = true
   if (mode === 'full') {
@@ -313,10 +333,12 @@ function slotLabel(slot: { slot_key: string; filename: string; required: boolean
 }
 
 function clearFile(field: 'report' | 'code' | 'watermark') {
+  if (uploading.value) return
   form[field] = null
 }
 
 function clearOffline(slotKey: string) {
+  if (uploading.value) return
   offlineFiles[slotKey] = null
 }
 
@@ -335,8 +357,9 @@ const summary = computed(() => {
     text += '；提交后请在「我的提交」点击「开始测试」'
   }
   if (base.reviewed_at !== null) {
-    text +=
-      '（原版本已批阅，不会替换已批阅正式版与主观分；若新版本跑出更高客观分，最终总评会自动按最高客观分重算）'
+    text += pureManual.value
+      ? '（原版本已批阅，不会替换已批阅正式版与主观分）'
+      : '（原版本已批阅，不会替换已批阅正式版与主观分；若新版本跑出更高客观分，最终总评会自动按最高客观分重算）'
   }
   return text
 })
@@ -346,6 +369,7 @@ function reject(check: FileCheck) {
 }
 
 function pickFile(field: 'report' | 'code' | 'watermark', event: Event) {
+  if (uploading.value) return
   const input = event.target as HTMLInputElement
   const file = input.files?.[0] || null
   form[field] = null
@@ -365,7 +389,7 @@ function pickFile(field: 'report' | 'code' | 'watermark', event: Event) {
 }
 
 function pickOffline(slotKey: string, event: Event) {
-  if (!spec.value) return
+  if (uploading.value || !spec.value) return
   const input = event.target as HTMLInputElement
   const file = input.files?.[0] || null
   if (input) input.value = ''
@@ -436,7 +460,7 @@ async function submit() {
     } else {
       ElMessage.success(`提交成功（提交 #${record.id}）`)
     }
-    visible.value = false
+    closeDialog(true)
     emit('submitted', record.id)
   } catch (error) {
     if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
@@ -447,7 +471,16 @@ async function submit() {
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="提交作业" width="760px" top="5vh">
+  <el-dialog
+    v-model="visible"
+    :title="dialogTitle"
+    width="760px"
+    top="5vh"
+    :close-on-click-modal="!uploading"
+    :close-on-press-escape="!uploading"
+    :show-close="!uploading"
+    :before-close="handleBeforeClose"
+  >
     <template v-if="spec">
       <el-alert
         v-if="pureManual"
@@ -480,7 +513,13 @@ async function submit() {
         :closable="false"
         :title="`历史提交加载失败：${historyError}`"
       >
-        <el-button size="small" plain :loading="loadingHistory" @click="refreshHistory">
+        <el-button
+          size="small"
+          plain
+          :loading="loadingHistory"
+          :disabled="uploading"
+          @click="refreshHistory"
+        >
           重试
         </el-button>
       </el-alert>
@@ -498,7 +537,13 @@ async function submit() {
         :closable="false"
         :title="`基准提交 #${currentBase?.id} 正在排队或评测中，请等待本次评测完成后再更新`"
       >
-        <el-button size="small" plain :loading="loadingHistory" @click="refreshHistory">
+        <el-button
+          size="small"
+          plain
+          :loading="loadingHistory"
+          :disabled="uploading"
+          @click="refreshHistory"
+        >
           刷新状态
         </el-button>
       </el-alert>
@@ -506,7 +551,7 @@ async function submit() {
       <div v-if="showModeSelector" class="mode-switch">
         <el-radio-group
           v-model="submitMode"
-          :disabled="loadingHistory"
+          :disabled="loadingHistory || uploading"
           @change="onSubmitModeChange"
         >
           <el-radio-button value="incremental">基于历史版本更新</el-radio-button>
@@ -517,7 +562,7 @@ async function submit() {
           v-model="baseSubmissionId"
           class="base-select"
           placeholder="请选择基准版本"
-          :disabled="loadingHistory"
+          :disabled="loadingHistory || uploading"
           @change="onBaseSelect"
         >
           <el-option
@@ -532,7 +577,7 @@ async function submit() {
 
       <el-form label-position="top">
         <el-form-item v-if="!pureManual && supportsOnline && supportsOffline" label="评测模式">
-          <el-radio-group v-model="form.mode">
+          <el-radio-group v-model="form.mode" :disabled="uploading">
             <el-radio-button value="OFFLINE">离线（上传导出的 CSV）</el-radio-button>
             <el-radio-button value="ONLINE">在线（平台直连容器内 ClickHouse）</el-radio-button>
           </el-radio-group>
@@ -542,8 +587,13 @@ async function submit() {
           <el-form-item
             :label="`实验报告 PDF（上限 ${spec.report_max_mb}MB，${baseHasReport ? '可替换' : '必传'}）`"
           >
-            <label class="file-drop">
-              <input type="file" accept=".pdf" @change="pickFile('report', $event)" />
+            <label class="file-drop" :class="{ disabled: uploading }">
+              <input
+                type="file"
+                accept=".pdf"
+                :disabled="uploading"
+                @change="pickFile('report', $event)"
+              />
               <el-icon><UploadFilled /></el-icon>
               <template v-if="form.report">
                 <span>{{ showReplace ? `将替换：${form.report.name}` : form.report.name }}</span>
@@ -553,6 +603,7 @@ async function submit() {
                   size="small"
                   link
                   type="primary"
+                  :disabled="uploading"
                   @click.stop.prevent="clearFile('report')"
                 >
                   清除
@@ -575,8 +626,13 @@ async function submit() {
           <el-form-item
             :label="`源码包（上限 ${spec.code_max_mb}MB，${baseHasCode ? '可替换' : '必传'}）`"
           >
-            <label class="file-drop">
-              <input type="file" accept=".zip,.tar.gz,.tgz" @change="pickFile('code', $event)" />
+            <label class="file-drop" :class="{ disabled: uploading }">
+              <input
+                type="file"
+                accept=".zip,.tar.gz,.tgz"
+                :disabled="uploading"
+                @change="pickFile('code', $event)"
+              />
               <el-icon><UploadFilled /></el-icon>
               <template v-if="form.code">
                 <span>{{ showReplace ? `将替换：${form.code.name}` : form.code.name }}</span>
@@ -586,6 +642,7 @@ async function submit() {
                   size="small"
                   link
                   type="primary"
+                  :disabled="uploading"
                   @click.stop.prevent="clearFile('code')"
                 >
                   清除
@@ -612,8 +669,13 @@ async function submit() {
             v-if="spec.requires_watermark"
             :label="`水印文本（UTF-8，上限 ${spec.watermark_max_mb}MB，${baseHasWatermark ? '可替换' : '必传'}）`"
           >
-            <label class="file-drop slim">
-              <input type="file" accept=".txt" @change="pickFile('watermark', $event)" />
+            <label class="file-drop slim" :class="{ disabled: uploading }">
+              <input
+                type="file"
+                accept=".txt"
+                :disabled="uploading"
+                @change="pickFile('watermark', $event)"
+              />
               <el-icon><UploadFilled /></el-icon>
               <template v-if="form.watermark">
                 <span>{{ showReplace ? `将替换：${form.watermark.name}` : form.watermark.name }}</span>
@@ -622,6 +684,7 @@ async function submit() {
                   size="small"
                   link
                   type="primary"
+                  :disabled="uploading"
                   @click.stop.prevent="clearFile('watermark')"
                 >
                   清除
@@ -643,13 +706,14 @@ async function submit() {
           <template v-if="onlineActive">
             <div v-if="isIncremental && canReuseCHAuth(activeBase)" class="cred-reuse">
               <span>沿用 #{{ activeBase?.id }} 已保存的 ClickHouse 凭据</span>
-              <el-checkbox v-model="form.replaceCHAuth">更新凭据</el-checkbox>
+              <el-checkbox v-model="form.replaceCHAuth" :disabled="uploading">更新凭据</el-checkbox>
             </div>
             <!-- 凭据只保留这一套输入，预检与正式提交共用同一份对象。 -->
             <ChPingButton
               v-if="evaluation?.sendCHAuth"
               :experiment-id="experiment.id"
               :credentials="chCredentials"
+              :disabled="uploading"
               @update:credentials="(next) => Object.assign(chCredentials, next)"
             />
           </template>
@@ -668,8 +732,13 @@ async function submit() {
               :key="slot.slot_key"
               :label="slotLabel(slot)"
             >
-              <label class="file-drop slim">
-                <input type="file" accept=".csv" @change="pickOffline(slot.slot_key, $event)" />
+              <label class="file-drop slim" :class="{ disabled: uploading }">
+                <input
+                  type="file"
+                  accept=".csv"
+                  :disabled="uploading"
+                  @change="pickOffline(slot.slot_key, $event)"
+                />
                 <el-icon><UploadFilled /></el-icon>
                 <template v-if="offlineFiles[slot.slot_key]">
                   <span>{{
@@ -682,6 +751,7 @@ async function submit() {
                     size="small"
                     link
                     type="primary"
+                    :disabled="uploading"
                     @click.stop.prevent="clearOffline(slot.slot_key)"
                   >
                     清除
@@ -721,8 +791,13 @@ async function submit() {
     <el-empty v-else description="该实验暂未开放提交" />
 
     <template #footer>
-      <el-button @click="visible = false">取消</el-button>
-      <el-button type="primary" :loading="uploading" :disabled="!spec || !canSubmit" @click="submit">
+      <el-button :disabled="uploading" @click="closeDialog()">取消</el-button>
+      <el-button
+        type="primary"
+        :loading="uploading"
+        :disabled="!spec || !canSubmit || uploading"
+        @click="submit"
+      >
         提交作业
       </el-button>
     </template>
@@ -777,6 +852,17 @@ async function submit() {
 .file-drop:hover {
   border-color: var(--nju-purple);
   background: var(--nju-purple-soft);
+}
+
+.file-drop.disabled {
+  cursor: not-allowed;
+  pointer-events: none;
+  opacity: 0.65;
+}
+
+.file-drop.disabled:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-subtle);
 }
 
 .file-drop input {
