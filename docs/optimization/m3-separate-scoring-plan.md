@@ -43,7 +43,7 @@
      | 状态 | 生效客观分 | 说明 |
      | --- | ---: | --- |
      | 纯人工，未批阅 | `0` | 进度与导出统一返回 `0` |
-     | 自动评测批阅后切纯人工，未重新保存 | 原 `graded_auto_score` | 保护既有已批阅正式成绩 |
+     | 自动评测批阅后切纯人工，未重新保存 | 原 `graded_auto_score` | 保留批阅时客观分快照（不再取其他版本更高分；如 `v1=60, v2=20` 批阅主观 `35`，总评从 `95 → 55`） |
      | 切纯人工后明确重新保存评分 | `0` | `graded_run_seq = 0`，`graded_results_snapshot = []`（不保留历史自动评测明细） |
    - *(注：纯人工切换后未受保护正式版的**自动选版** `RecomputeFinalSubmissionTx` 调整，连同增量提交回归测试，留在 [第 3 项方案](m3-incremental-submission-plan.md#36-自动评测切换为纯人工后的自动选版修复阶段-2) 阶段 2 完成，避免重复修改。)*
 6. **批阅快照一致性与准入门槛不变**：
@@ -350,8 +350,8 @@
 - **验收条件**：
   1. **单测（`TestFinalScoreForStudentFormula`）**：`best == nil`、`best < graded`、`best == graded`（含 `ScoreEpsilon` 内抖动，来源仍为 `sub.ID`）、`best > graded`、`pureManual == true`（忽略更高 `best`）、缺 `graded_auto_score` / `manual_score` 报错、`zeroSub` 均通过。
   2. **同版提分 / 降分 / 回落与重评**：`30 → 50 → 0`（总评 `34 → 50 → 34`，`graded_auto_score` 保持 `30`）；`30 → 10` 保持 `34`；助教在 `v1`（当前 10）重新保存评分后 `graded_auto_score` 变为 `10` 且总评下降。
-  3. **跨版本取最高 & 跨版本降分**：`v1=60, v2=20`（批阅 `v2` 主观 35 → `95`，`v2.graded_auto_score = 20` 不篡改）→ 重测 `v1` 降至 `30` 再降至 `0` → 总评依次 **`95 → 65 → 55`**；`v2`（60）在途或 `SYSTEM_ERROR` 时保留 `60`。
-  4. **纯人工切换**：未批阅返回 `0`（进度与导出）；切换前已批阅 `30` 保持 `30`；切换后重新保存评分写入 `graded_auto_score = 0`、`graded_run_seq = 0`、`graded_results_snapshot = []`。
+  3. **跨版本取最高 & 跨版本降分 & 存量历史生效**：`v1=60, v2=20`（批阅 `v2` 主观 35 → `95`，`v2.graded_auto_score = 20` 不篡改）→ 重测 `v1` 降至 `30` 再降至 `0` → 总评依次 **`95 → 65 → 55`**；`v2`（60）在途或 `SYSTEM_ERROR` 时保留 `60`；存量已批阅记录（正式版 `graded_auto_score=40`、另存截止前提交 `60`、主观 `30`，无新操作，且不按实验状态/升级时间过滤）直接算出 `90`。
+  4. **纯人工切换**：未批阅返回 `0`（进度与导出）；切换前已批阅 `30`（单版）保持 `30`；跨版场景 `v1=60, v2=20`（批阅 `v2` 主观 `35`，原总评 `95`）切纯人工后未重新保存回落至 `55`（保留 `v2.graded_auto_score = 20`），重新保存评分后写入 `graded_auto_score = 0`、`graded_run_seq = 0`、`graded_results_snapshot = []`（总评变为 `35`）。
   5. **未批阅手动指定 & 选优一致性**：手动指定低分版时进度与导出采用一致的候选分及来源；手动指定未测版时生效分为 `nil`、进度仍显示 `best_auto_score`；同分/同时间/空 `valid_judged_at` 下 SQL 与 `pickBestObjective` 返回相同 ID；`created_at == deadline` 被排除，截止前提交且截止后完成评测被纳入，`deadline == NULL` 被纳入。
   6. **调组、损坏隔离、连接池与并发**：批后调组学生按原组 `reviewed.GroupID` 取最高分；无关组缺 `graded_auto_score` 不阻断当前学生查询；导出中 `StudentID`/`UserID` 不一致显式报错；扩展 [submission_pool_test.go:132-179](../../internal/service/submission_pool_test.go#L132-L179) 加入已批阅正式版，验证 `MaxOpenConns = 1` 下 `Submit` 实际执行 `bestObjectiveScoresTx` 无死锁；并发 Worker 写回与 `GroupSubmissions` / `MyGrades` 查询时，单次响应内部不混用不同时间点的成绩。
   7. **按字段语义核对多端一致**：
