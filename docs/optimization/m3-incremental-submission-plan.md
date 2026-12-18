@@ -31,9 +31,13 @@
 5. **当前正式版已批阅与助教提示**：保护对象始终是**当前已批阅或手动指定的正式版**（`is_final = TRUE AND (final_manual_selected = TRUE OR reviewed_at IS NOT NULL)`）；增量更新绝不自动覆盖已批阅成绩，已批阅的历史基准也不会自动夺回另一条当前正式版；助教端按批阅时间展示轻量提示（「有新报告」/「有新源码」/「仅更新评测材料」），由助教按需查看并决定是否重评。
 6. **按最新规则校验**：每次增量更新仍须按当前实验与规则单元最新定义校验；规则变化（如切换评测模式、新增必传水印或 CSV 槽位、新增必选列、收紧行数上限）导致沿用材料不满足要求时，明确提示需要补交的材料。
 
-### 1.3 与前端体验优化方案（第 1、2、4、5 项）的关系
-- 本方案与 [M3 前端体验优化实现方案](m3-frontend-polish-plan.md) 可按任意顺序实施；**推荐先实施纯前端优化（改动小），再实施本方案**。
-- `SubmissionList.vue` 的「基于此版更新」按钮放置在「文件」列 `.file-cell` 下方独立行 `.sub-actions`，**不新增表格列**（当前基线总宽 `1170px`，实施前端优化方案后为 `1172px`，均 `≤ 1178px`）。
+### 1.3 与其他优化方案的关系
+- **与第 1、2、4、5 项纯前端优化**：[M3 前端体验优化实现方案](m3-frontend-polish-plan.md) 已落地（`01d4040`、`b9b95f6`），本方案引用的前端旧行号仅作参考，实施时请以当前 `HEAD` 实际符号和上下文为准。
+- **与第 6 项轻量主客观分离计分**：推荐**先实施** [M3 轻量主客观分离计分实现方案](m3-separate-scoring-plan.md)，再实施本方案。两者衔接规则：
+  - 批阅后增量更新（如仅换 CSV 生成 `v2`）仍**不会替换**已批阅 `v1` 的 `is_final`、`graded_*` 与主观分/评语；只有当 `v2` 评测出**超过当前生效客观分**（`max(graded_auto_score, 截止前全组最高有效客观分)`）的分数时，才按新的最高有效客观分重算总评、`my_final_score` 与导出成绩（例如已有 `v3 = 80`，`v2` 从 `20` 提至 `60` 不会将 `80` 替换为 `60`）。
+  - 继承分提交本身也是独立的有效候选：即使根提交后续重测降分，继承版本仍保留原高分；规则收紧后如需降分，需一并重测相关继承提交（受规则兼容性 `40005` 限制）。
+  - **纯人工切换分工**：`review_service.go` 与 `grade_export_service.go` 的纯人工 `0` 分计分修复及进度 `effective_auto_score = 0` 已提前到第 6 项阶段 1；本方案阶段 2 仅保留 `submission_final.go` 的纯人工自动选版修复与增量回归测试，避免重复修改。
+- `SubmissionList.vue` 的「基于此版更新」按钮放置在「文件」列 `.file-cell` 下方独立行 `.sub-actions`，**不新增表格列**（前端优化后总宽 `1172px ≤ 1178px`）；`SubmissionProgress.vue` 实施第 6 项后总宽为 `1100px`，本方案调整批阅状态列 `120 → 148` 后为 `1128px ≤ 1178px`。
 - `judgePolling.ts` 与 `review.ts` 仅在 `score_inherited_from_id != null` 时追加来源说明，不改动无继承时的文案断言；本方案新增 UI 文案统一采用「第 N 轮评测」「当前有效客观分」「批阅时的客观分」，不新引入「固化」「`run_seq`」等内部术语。
 
 ### 1.4 工程约束
@@ -47,7 +51,7 @@
 
 ## 二、改动文件总览与规模预估
 
-### 2.1 后端与迁移（13 个核心文件 + 7 个测试文件）
+### 2.1 后端与迁移（11 个核心文件 + 7 个测试文件）
 
 | 文件路径 | 改动类型 | 阶段 | 预估行数 |
 | --- | --- | --- | ---: |
@@ -62,8 +66,6 @@
 | `internal/service/judge_worker.go` | `WriteOutcome` 写回有效终态时清空 `score_inherited_from_id` | 1 | +2 / -1 |
 | `internal/service/review_progress.go` | `GroupProgressDTO` 新增 `post_review_update` 与 `latest_report_submission_id`（按 `lastReviewedAt` 派生） | 2 | +45 / -2 |
 | `internal/service/submission_final.go` | 纯人工实验跳过 `valid_run_seq` 排序，直接按 `created_at DESC, id DESC` 选版 | 2 | +6 / -2 |
-| `internal/service/review_service.go` | `checkReviewableState` / `gradedObjective` 在纯人工实验下忽略历史有效分、固定按 0 客观分批阅 | 2 | +2 / -2 |
-| `internal/service/grade_export_service.go` | 未批阅纯人工实验统一导出 `auto_score = 0`（已批阅仍按固化分） | 2 | +2 / -1 |
 | `migrations/migrations_test.go` | 新增 `0004 → 0005` 升级与约束测试 | 1 | +105 / -0 |
 | `internal/pkg/filestore/filestore_test.go` | 新增克隆、复制回退与失败清理、unlink 独立、符号链接/跨目录/越界测试 | 1 | +110 / -0 |
 | `internal/service/submission_service_test.go`、`internal/api/submission_flow_test.go` | 新增增量更新全场景、规则/水印变更与双确定性并发测试 | 1 | +340 / -0 |
@@ -80,7 +82,7 @@
 | `web/src/components/SubmitDialog.vue` | `immediate: true` 监听、增量/全新切换、基准下拉与刷新、加载失败兜底、沿用/替换与清除、CH 凭据复选框与三类摘要 | 3 | +195 / -32 |
 | `web/src/views/SubmissionList.vue` | 展示变更/沿用信息；「文件」列新增「基于此版更新」快捷按钮（加载期互斥）并挂载 `SubmitDialog` | 3 | +70 / -4 |
 | `web/src/components/JudgeResultModal.vue` | 非批阅明细的来源栏展示「沿用自 #Y」 | 3 | +8 / -2 |
-| `web/src/views/admin/SubmissionProgress.vue` | 批阅状态列 `120 → 148`，展示 `有新报告` / `有新源码` / `仅更新评测材料`；纯人工 `objectiveText` 返回 `'0'` | 3 | +19 / -2 |
+| `web/src/views/admin/SubmissionProgress.vue` | 批阅状态列 `120 → 148`，展示 `有新报告` / `有新源码` / `仅更新评测材料`（纯人工 `0` 分已由第 6 项 `effective_auto_score` 处理） | 3 | +18 / -2 |
 | `web/src/views/admin/SubmissionReview.vue` | 已批阅正式版后出现新报告时显示提示条与一键跳转；版本下拉附简短变更标签 | 3 | +25 / -3 |
 | `web/scripts/verify-m3-ui.mjs` | 新增增量表单、`submissionUpdate.ts` 纯函数、继承分全分支文案与 `postReviewBadgeView` 校验 | 3 | +115 / -2 |
 | `docs/student-guide.md`、`docs/implementation/phase-4-5.md`、`docs/optimization/m3-feedback.md` | 同步增量更新使用说明、表结构/接口增量与完成状态 | 3 | +28 / -8 |
@@ -345,13 +347,10 @@ LatestReportSubmissionID *int64 `json:"latest_report_submission_id"`
    - 否则：若 `kind == PostReviewUpdateNone`，置 `kind = PostReviewUpdateEvalOnly`（学生基于其他历史版本仅改 CSV 时亦归类为 `EVAL_ONLY`，不做文件内容比对）。
 4. 仅当 `kind == PostReviewUpdateReport` 时返回非空 `latestReportID`。
 
-### 3.6 自动评测切换为纯人工后的口径统一（阶段 2 顺带修复基线缺陷）
-若 `v1` 在自动评测实验中获得 30 分（未批阅），随后管理员解绑规则并将 `auto_max_score` 改为 `0`，学生再基于 `v1` 增量提交纯人工 `v2`：原有代码会导致后端选 `v1`、前端 `review.ts:44-51` 显示 0 分但后端 `review_service.go:271` 实际保存 30 分、导出页也输出 30 分。按最小改动统一为**“保留已批阅正式成绩不变，切换后的未批阅与新批阅一律按纯人工 0 客观分处理”**：
-1. **`internal/service/submission_final.go:31, 46`**：查询 `exp` 时补选 `auto_max_score, test_unit_id`；若 `isPureManualExperiment(&exp)` 为真，跳过 `valid_run_seq IS NOT NULL` 排序，直接按 `created_at DESC, id DESC` 选取未受保护的正式版（已批阅/手动指定的正式版仍受第 20 行保护）。
-2. **`internal/service/review_service.go:241, 271`**：
-   - `checkReviewableState` 第 241 行：`if isPureManualExperiment(exp) && sub.TestStatus == model.TestStatusNotTested` → `if isPureManualExperiment(exp)`（`QUEUED`/`TESTING` 已在第 238 行拦截）。
-   - `gradedObjective` 第 271 行：`if isPureManualExperiment(exp) && sub.ValidRunSeq == nil` → `if isPureManualExperiment(exp)`（固定返回 `0, 0`）。
-3. **`internal/service/grade_export_service.go:230-233`**：在 `case isPureManualExperiment(exp):` 分支固定输出 `zero := 0.0; row.AutoScore = &zero`（已批阅行在更早分支走 `graded_auto_score`，不受影响）。
+### 3.6 自动评测切换为纯人工后的自动选版修复（阶段 2）
+> `review_service.go`（`0 / 0 / []`）、`grade_export_service.go` 与 `review_progress.go` 的纯人工 `0` 分计分修复已提前至[第 6 项方案](m3-separate-scoring-plan.md)阶段 1。本方案阶段 2 仅补齐自动选版：
+
+- **`internal/service/submission_final.go:31, 46`**：查询 `exp` 时补选 `auto_max_score, test_unit_id`；若 `isPureManualExperiment(&exp)` 为真，跳过 `valid_run_seq IS NOT NULL` 排序，直接按 `created_at DESC, id DESC` 选取未受保护的正式版（已批阅/手动指定的正式版仍受第 20 行保护）。
 
 ---
 
@@ -441,7 +440,7 @@ LatestReportSubmissionID *int64 `json:"latest_report_submission_id"`
        1. 纯人工实验：追加「；提交后由助教人工批阅」。
        2. 非纯人工、`!state.evalChanged` 且 `base.test_status` 为 `PASSED`/`PARTIAL_PASSED`/`FAILED`：追加「；若评测规则与水印未变化，可沿用原客观分（`${base.auto_score}` 分），最终以提交结果为准」。
        3. 其余自动评测场景：追加「；提交后请在「我的提交」点击「开始测试」」。
-     - 若 `base.reviewed_at !== null`：追加「（原版本已批阅，不会覆盖已批阅成绩）」。
+     - 若 `base.reviewed_at !== null`：追加「（原版本已批阅，不会替换已批阅正式版与主观分；若新版本跑出更高客观分，最终总评会自动按最高客观分重算）」。
    - **提交后 Toast**：
      - `record.score_inherited_from_id !== null` → `更新成功（提交 #${record.id}），已沿用 #${record.score_inherited_from_id} 的客观分（${record.auto_score} 分），无需重新评测`；
      - 增量且 `!state.evalChanged`、非纯人工、但 `record.test_status === 'NOT_TESTED'` → `提交成功（提交 #${record.id}），因评测规则或水印变更、或原版本无有效终态，未沿用旧成绩，请在「我的提交」点击「开始测试」`；
@@ -454,9 +453,8 @@ LatestReportSubmissionID *int64 `json:"latest_report_submission_id"`
 3. **`web/src/components/JudgeResultModal.vue`**：
    - 仅在 `!showingGraded && current.score_inherited_from_id != null` 时在 `sourceNote` 末尾追加 `（沿用自 #${current.score_inherited_from_id}）`（`showingGraded` 批阅历史明细保持独立，不追加当前继承来源）。
 4. **`web/src/views/admin/SubmissionProgress.vue`**：
-   - 第 145 行「批阅状态」列宽由 `width="120"` 调整为 `width="148"`（总宽 `1070 → 1098px ≤ 1178px`）。
+   - 第 145 行「批阅状态」列宽由 `width="120"` 调整为 `width="148"`（实施第 6 项后总宽 `1100 → 1128px ≤ 1178px`；纯人工 `0` 分已由第 6 项 `effective_auto_score` 统一返回）。
    - `row.review_status === 'REVIEWED'` 且 `postReviewBadgeView(row.post_review_update)` 非空时：`muted` 渲染 `<div class="group-meta">仅更新评测材料</div>`，`warning`/`info` 渲染 `<el-tag>`。
-   - 第 84–89 行 `objectiveText`：当 `progress.value?.pure_manual` 为真且 `final` 非空时直接返回 `'0'`（与 3.6 后端口径一致）。
 5. **`web/src/views/admin/SubmissionReview.vue`**：
    - `currentGroup?.post_review_update === 'REPORT' && currentGroup.latest_report_submission_id && current?.id === currentGroup.final_submission?.id` 时展示 `.review-alert`（`type="warning"`）与「查看新报告」按钮（调用 `switchVersion`）。
    - 第 288 行版本下拉 `<el-option>` 的 `label`：`version.base_submission_id !== null` 时末尾追加 `` ` · 更新：${formatChangedFields(version.changed_fields)}` ``。
@@ -489,14 +487,14 @@ LatestReportSubmissionID *int64 `json:"latest_report_submission_id"`
   4. `export DB_DSN=...` 后运行 `go test -count=1 ./migrations/... ./internal/pkg/filestore/... ./internal/service/... ./internal/api/...` 与 `go test -count=1 -race ./internal/service/...` 全部通过。
 - **建议提交信息**：`feat(submission): 支持基于历史提交增量更新材料与免重测继承客观分`
 
-### 阶段 2：助教端批阅后更新派生与纯人工切换口径统一
-- **改动点**：`review_progress.go`、`submission_final.go`、`review_service.go`、`grade_export_service.go`、`review_service_test.go`、`review_flow_test.go`、`grade_export_service_test.go`。
-- **实现需求**：按 `lastReviewedAt` 返回 `post_review_update` 与 `latest_report_submission_id`；统一自动评测切换为纯人工后的选版、批阅与导出客观分口径。
+### 阶段 2：助教端批阅后更新派生与纯人工自动选版修复
+- **改动点**：`review_progress.go`、`submission_final.go`、`review_service_test.go`、`review_flow_test.go`、`grade_export_service_test.go`（`review_service.go` 与 `grade_export_service.go` 的纯人工 `0` 分计分修复已在第 6 项阶段 1 完成）。
+- **实现需求**：按 `lastReviewedAt` 返回 `post_review_update` 与 `latest_report_submission_id`；补齐自动评测切换为纯人工后的自动选版修复。
 - **验收条件**：
   1. 覆盖全部时间线：未批阅（`NONE`）、批阅前已存在 `v2` 后批阅 `v1`（`NONE`）、`0004` 历史全量提交不误报、已批阅无后续提交（`NONE`）、仅改 CSV（`EVAL_ONLY`）、仅改源码（`CODE`）、改报告或全新提交（`REPORT` 指向最新报告 ID）、`REPORT + CODE + CSV` 混合变更保持 `REPORT` 优先；
   2. 链式与切版：`v1(已批) → v2(改报告) → v3(仅改CSV)` 返回 `REPORT` 指向 `v2`；再批阅 `v2` 后变为 `NONE`；再 `SetFinal` 切回 `v1` 仍为 `NONE`；
-  3. 正式版保护：存在其他更高分未批阅版本时增量提交不会取代它；已批阅历史基准不会夺回另一条当前正式版；批阅后增量更新不覆盖 `is_final`、`graded_*`、`my_final_score` 及 CSV/XLSX 导出成绩；
-  4. **纯人工切换回归**：`v1` 自动评测得 30 分（未批阅）→ 解绑规则且 `auto_max_score = 0` → 基于 `v1` 提交纯人工 `v2`：`v2` 成为 `is_final`；批阅 `v1` 时保存 `graded_auto_score = 0`、`graded_run_seq = 0`；未批阅导出 `auto_score = 0`；若 `v1` 在切换前**已批阅**，其已固化 `graded_auto_score = 30` 保持不变。
+  3. 正式版保护：存在其他更高分未批阅版本时增量提交不会取代它；已批阅历史基准不会夺回另一条当前正式版；批阅后增量更新不覆盖 `is_final`、`graded_*` 与主观分/评语（若已实施第 6 项且新版本评测出超过当前生效客观分的分数，`my_final_score` 与导出成绩按新最高有效客观分重算）。
+  4. **纯人工切换回归**：`v1` 自动评测得 30 分（未批阅）→ 解绑规则且 `auto_max_score = 0` → 基于 `v1` 提交纯人工 `v2`：`v2` 成为 `is_final`，`effective_auto_score = 0`；批阅 `v1` 时保存 `graded_auto_score = 0`、`graded_run_seq = 0`；未批阅导出 `auto_score = 0`；若 `v1` 在切换前**已批阅**，其已固化 `graded_auto_score = 30` 保持不变。
   5. `go test -count=1 ./internal/service/... ./internal/api/...` 全部通过。
 - **建议提交信息**：`feat(review): 批阅进度新增批阅后更新提示并统一纯人工切换口径`
 
