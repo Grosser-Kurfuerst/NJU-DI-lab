@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -22,6 +23,9 @@ var (
 	ErrUnsafePath        = errors.New("文件路径不安全")
 	ErrFileNotFound      = errors.New("文件不存在")
 )
+
+// linkFile 为硬链接实现，测试可替换以确定性触发跨设备回退分支。
+var linkFile = os.Link
 
 // Store 管理 FILE_STORAGE_DIR 下的实验文件树。
 type Store struct {
@@ -268,6 +272,120 @@ func (s *Store) PublishSubmissionFile(dir SubmissionDir, saved *Saved, name stri
 		return "", err
 	}
 	return rel, nil
+}
+
+// validateSubmissionFile 校验基准提交目录内的文件路径与文件类型。
+// 必须使用 os.Lstat，拒绝符号链接、非常规文件、缺失文件与越出目标提交目录的路径。
+func (s *Store) validateSubmissionFile(dir SubmissionDir, relPath string) (string, error) {
+	if dir.ExpID <= 0 || dir.GroupID <= 0 || dir.SubID <= 0 {
+		return "", ErrUnsafePath
+	}
+	prefix := filepath.Join("submissions", strconv.FormatInt(dir.ExpID, 10),
+		strconv.FormatInt(dir.GroupID, 10), strconv.FormatInt(dir.SubID, 10)) + string(os.PathSeparator)
+	clean := filepath.Clean(relPath)
+	if !strings.HasPrefix(clean, prefix) {
+		return "", ErrUnsafePath
+	}
+	abs, err := s.absPath(clean)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", ErrFileNotFound
+		}
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", ErrUnsafePath
+	}
+	if !info.Mode().IsRegular() {
+		return "", ErrFileNotFound
+	}
+	return abs, nil
+}
+
+// OpenSubmissionFile 安全读取基准提交目录内的文件，供事务外预解析沿用 CSV 使用。
+func (s *Store) OpenSubmissionFile(dir SubmissionDir, relPath string) (io.ReadCloser, error) {
+	abs, err := s.validateSubmissionFile(dir, relPath)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrFileNotFound
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// CloneSubmissionFile 在目标提交目录下复用基准提交文件：优先硬链接，
+// 跨设备/权限/链接数上限等场景回退为同目录原子复制，旧文件保持不变。
+func (s *Store) CloneSubmissionFile(dstDir, srcDir SubmissionDir, srcRelPath, name string) (string, error) {
+	if dstDir.ExpID <= 0 || dstDir.GroupID <= 0 || dstDir.SubID <= 0 ||
+		name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return "", ErrUnsafePath
+	}
+	srcAbs, err := s.validateSubmissionFile(srcDir, srcRelPath)
+	if err != nil {
+		return "", err
+	}
+	rel := filepath.Join("submissions", strconv.FormatInt(dstDir.ExpID, 10),
+		strconv.FormatInt(dstDir.GroupID, 10), strconv.FormatInt(dstDir.SubID, 10), name)
+	dstAbs, err := s.absPath(rel)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o750); err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(dstAbs); err == nil {
+		return "", fmt.Errorf("提交文件已存在，禁止覆盖: %s", rel)
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := linkFile(srcAbs, dstAbs); err != nil {
+		if errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.EPERM) ||
+			errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EMLINK) {
+			if copyErr := copyFileAtomic(srcAbs, dstAbs); copyErr != nil {
+				return "", copyErr
+			}
+		} else {
+			return "", err
+		}
+	}
+	return rel, nil
+}
+
+// copyFileAtomic 在目标文件所在目录创建临时文件并原子重命名，失败时清理临时文件。
+func copyFileAtomic(srcAbs, dstAbs string) error {
+	src, err := os.Open(srcAbs)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dstAbs), ".clone-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, dstAbs); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // CleanupSubmission 删除某次提交的整个存储目录。

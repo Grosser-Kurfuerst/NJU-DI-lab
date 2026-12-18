@@ -25,20 +25,21 @@ type JudgeRunResult struct {
 
 // JudgeResultDTO 是评测结果视图：不含水印原文、ClickHouse 凭据与规则 SQL。
 type JudgeResultDTO struct {
-	SubmissionID      int64                   `json:"submission_id"`
-	ExperimentID      int64                   `json:"experiment_id"`
-	GroupID           int64                   `json:"group_id"`
-	UsedEvalMode      string                  `json:"used_eval_mode"`
-	TestStatus        string                  `json:"test_status"`
-	RunSeq            int                     `json:"run_seq"`
-	ValidRunSeq       *int                    `json:"valid_run_seq"`
-	LastError         string                  `json:"last_error"`
-	AutoScore         float64                 `json:"auto_score"`
-	GradedAutoScore   *float64                `json:"graded_auto_score"`
-	ValidationResults []judge.CheckResultItem `json:"validation_results"`
-	QueuedAt          *time.Time              `json:"queued_at"`
-	StartedAt         *time.Time              `json:"started_at"`
-	JudgedAt          *time.Time              `json:"judged_at"`
+	SubmissionID         int64                   `json:"submission_id"`
+	ExperimentID         int64                   `json:"experiment_id"`
+	GroupID              int64                   `json:"group_id"`
+	UsedEvalMode         string                  `json:"used_eval_mode"`
+	TestStatus           string                  `json:"test_status"`
+	RunSeq               int                     `json:"run_seq"`
+	ValidRunSeq          *int                    `json:"valid_run_seq"`
+	LastError            string                  `json:"last_error"`
+	AutoScore            float64                 `json:"auto_score"`
+	ScoreInheritedFromID *int64                  `json:"score_inherited_from_id"`
+	GradedAutoScore      *float64                `json:"graded_auto_score"`
+	ValidationResults    []judge.CheckResultItem `json:"validation_results"`
+	QueuedAt             *time.Time              `json:"queued_at"`
+	StartedAt            *time.Time              `json:"started_at"`
+	JudgedAt             *time.Time              `json:"judged_at"`
 }
 
 // queueStatuses 是允许入队的终态集合：QUEUED / TESTING 在途时不重复入队。
@@ -150,7 +151,8 @@ func (s *JudgeService) JudgeResult(ctx context.Context, userID int64, staff bool
 		SubmissionID: sub.ID, ExperimentID: sub.ExperimentID, GroupID: sub.GroupID,
 		UsedEvalMode: sub.UsedEvalMode, TestStatus: sub.TestStatus,
 		RunSeq: sub.RunSeq, ValidRunSeq: sub.ValidRunSeq, LastError: sub.LastError,
-		AutoScore: sub.AutoScore, GradedAutoScore: sub.GradedAutoScore,
+		AutoScore: sub.AutoScore, ScoreInheritedFromID: sub.ScoreInheritedFromID,
+		GradedAutoScore:   sub.GradedAutoScore,
 		ValidationResults: results,
 		QueuedAt:          sub.QueuedAt, StartedAt: sub.StartedAt, JudgedAt: sub.JudgedAt,
 	}, nil

@@ -229,3 +229,69 @@ func TestOnlineSubmitReusesTransactionConnection(t *testing.T) {
 		})
 	}
 }
+
+// TestIncrementalSubmitReusesTransactionConnection 验证连接池上限为 1 时增量提交
+// （预读基准、锁内读取基准/规则/复用凭据、克隆文件、成绩折算）全程复用事务连接不死锁。
+func TestIncrementalSubmitReusesTransactionConnection(t *testing.T) {
+	e := newPoolEnv(t, 1)
+	base, err := e.subs.Submit(context.Background(), e.userIDs[0], e.expID, e.groupIDs[0], e.onlineUpload(t))
+	if err != nil {
+		t.Fatalf("在线基准提交失败: %v", err)
+	}
+	var exp model.Experiment
+	if err := e.db.First(&exp, e.expID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if exp.TestUnitID == nil {
+		t.Fatal("实验未绑定规则")
+	}
+	var unit model.TestUnit
+	if err := e.db.First(&unit, *exp.TestUnitID).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := e.db.Exec(`UPDATE submissions
+		SET test_status = 'PASSED', auto_score = 25, validation_results = '[]'::jsonb,
+		    run_seq = 1, valid_run_seq = 1, judged_at = ?, valid_judged_at = ?,
+		    test_unit_id = ?, test_unit_version = ?, watermark_snapshot = '[]'::jsonb,
+		    last_error = ''
+		WHERE id = ?`, now, now, unit.ID, unit.Version, base.ID).Error; err != nil {
+		t.Fatalf("写入基准有效终态失败: %v", err)
+	}
+
+	sqlDB, err := e.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	t.Cleanup(func() {
+		sqlDB.SetMaxOpenConns(40)
+		sqlDB.SetMaxIdleConns(20)
+	})
+
+	saved, err := e.store.SaveTemp(strings.NewReader("%PDF-1.5\nincremental"), 1<<20, ".pdf", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := &SubmissionUpload{
+		BaseSubmissionID: &base.ID,
+		Report:           saved,
+		ReportName:       "new.pdf",
+		OfflineCSV:       map[string]*filestore.Saved{},
+		OfflineCSVName:   map[string]string{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	dto, err := e.subs.Submit(ctx, e.userIDs[0], e.expID, e.groupIDs[0], up)
+	if err != nil {
+		t.Fatalf("连接池上限为 1 时增量提交失败（疑似申请额外连接死锁）: %v", err)
+	}
+	if dto.BaseSubmissionID == nil || *dto.BaseSubmissionID != base.ID ||
+		dto.ScoreInheritedFromID == nil || *dto.ScoreInheritedFromID != base.ID ||
+		dto.RunSeq != 1 || dto.ValidRunSeq == nil || *dto.ValidRunSeq != 1 ||
+		dto.AutoScore != 25 || dto.TestStatus != model.TestStatusPassed ||
+		dto.UsedEvalMode != model.EvalModeOnline || !dto.HasCHAuth {
+		t.Fatalf("单连接池增量提交结果不正确: %+v", dto)
+	}
+}

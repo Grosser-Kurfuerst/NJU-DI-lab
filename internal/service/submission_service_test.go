@@ -1266,3 +1266,1758 @@ func TestStudentQueriesUseSingleRepeatableReadSnapshot(t *testing.T) {
 		t.Fatalf("新请求应读取最新成绩 70，实际 %v %+v", err, items)
 	}
 }
+
+// saveUploadFile 直接写入临时上传文件（测试可自定义大小上限）。
+func (e *submissionEnv) saveUploadFile(t *testing.T, content, ext string, maxBytes int64) *filestore.Saved {
+	t.Helper()
+	if maxBytes <= 0 {
+		maxBytes = 1 << 20
+	}
+	saved, err := e.store.SaveTemp(strings.NewReader(content), maxBytes, ext, nil)
+	if err != nil {
+		t.Fatalf("写入临时文件失败: %v", err)
+	}
+	return saved
+}
+
+// incrementalUpload 构造一份仅含基准 ID 与空离线 CSV 映射的增量上传请求。
+func (e *submissionEnv) incrementalUpload(baseID int64) *SubmissionUpload {
+	return &SubmissionUpload{
+		BaseSubmissionID: &baseID,
+		OfflineCSV:       map[string]*filestore.Saved{},
+		OfflineCSVName:   map[string]string{},
+	}
+}
+
+// attachReport 为上传请求附加一份新的实验报告 PDF。
+func (e *submissionEnv) attachReport(t *testing.T, up *SubmissionUpload, content, name string) {
+	t.Helper()
+	up.Report = e.saveUploadFile(t, content, ".pdf", MaxSubmissionReportBytes)
+	up.ReportName = name
+}
+
+// attachCode 为上传请求附加一份新的源码包。
+func (e *submissionEnv) attachCode(t *testing.T, up *SubmissionUpload, content, name, ext string) {
+	t.Helper()
+	up.Code = e.saveUploadFile(t, content, ext, MaxSubmissionCodeBytes)
+	up.CodeName = name
+}
+
+// setOfflineCSV 替换上传请求中的指定离线槽位文件。
+func (e *submissionEnv) setOfflineCSV(t *testing.T, up *SubmissionUpload, slotKey, content, filename string) {
+	t.Helper()
+	if up.OfflineCSV == nil {
+		up.OfflineCSV = map[string]*filestore.Saved{}
+	}
+	if up.OfflineCSVName == nil {
+		up.OfflineCSVName = map[string]string{}
+	}
+	if prev := up.OfflineCSV[slotKey]; prev != nil {
+		e.store.RemoveTemp(prev.TempPath)
+	}
+	up.OfflineCSV[slotKey] = e.saveUploadFile(t, content, ".csv", MaxOfflineCSVTotalBytes)
+	up.OfflineCSVName[slotKey] = filename
+}
+
+// customExperiment 创建自定义规则单元并绑定到新的双模实验。
+func (e *submissionEnv) customExperiment(t *testing.T, payload judge.TestUnitPayload,
+	autoMaxScore float64) *ExperimentDetailDTO {
+	t.Helper()
+	unit, err := e.units.Create(e.ctx, TestUnitInput{Payload: payload, Description: "自定义规则"})
+	if err != nil {
+		t.Fatalf("创建自定义规则失败: %v", err)
+	}
+	exp, err := e.exps.Create(e.ctx, ExperimentInput{
+		Category: "阶段四", Title: "自定义实验", EvalMode: model.EvalModeBoth,
+		AutoMaxScore: autoMaxScore, ManualMaxScore: 40,
+	})
+	if err != nil {
+		t.Fatalf("创建自定义实验失败: %v", err)
+	}
+	if err := e.units.BindExperiment(e.ctx, exp.ID, &unit.ID); err != nil {
+		t.Fatalf("绑定自定义规则失败: %v", err)
+	}
+	detail, err := e.exps.Get(e.ctx, exp.ID, true)
+	if err != nil {
+		t.Fatalf("读取自定义实验失败: %v", err)
+	}
+	return detail
+}
+
+// markSubmissionJudged 直接写入一次有效评测终态（含规则绑定与水印快照），供继承测试构造基准。
+func (e *submissionEnv) markSubmissionJudged(t *testing.T, submissionID int64, status string,
+	score float64, results []judge.CheckResultItem) {
+	t.Helper()
+	var sub model.Submission
+	if err := e.db.First(&sub, submissionID).Error; err != nil {
+		t.Fatalf("读取基准提交失败: %v", err)
+	}
+	var exp model.Experiment
+	if err := e.db.First(&exp, sub.ExperimentID).Error; err != nil {
+		t.Fatalf("读取实验失败: %v", err)
+	}
+	if exp.TestUnitID == nil {
+		t.Fatal("实验未绑定规则")
+	}
+	var unit model.TestUnit
+	if err := e.db.First(&unit, *exp.TestUnitID).Error; err != nil {
+		t.Fatalf("读取规则失败: %v", err)
+	}
+	var group model.LabGroup
+	if err := e.db.First(&group, sub.GroupID).Error; err != nil {
+		t.Fatalf("读取小组失败: %v", err)
+	}
+	marks := group.ExpectedWatermarks
+	if marks == nil {
+		marks = []string{}
+	}
+	marksJSON, err := json.Marshal(marks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if results == nil {
+		results = []judge.CheckResultItem{{
+			CheckID: "synthetic_check", Title: "模拟检查项", Score: 30,
+			Awarded: score, Status: judge.StatusPass,
+		}}
+	}
+	resJSON, err := json.Marshal(results)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := e.db.Exec(`UPDATE submissions
+		SET test_status = ?, auto_score = ?, validation_results = ?::jsonb,
+		    run_seq = 1, valid_run_seq = 1, judged_at = ?, valid_judged_at = ?,
+		    test_unit_id = ?, test_unit_version = ?, watermark_snapshot = ?::jsonb,
+		    last_error = ''
+		WHERE id = ?`, status, score, string(resJSON), now, now, unit.ID, unit.Version,
+		string(marksJSON), submissionID).Error; err != nil {
+		t.Fatalf("写入评测终态失败: %v", err)
+	}
+}
+
+// reloadSubmission 读取最新提交行。
+func (e *submissionEnv) reloadSubmission(t *testing.T, id int64) model.Submission {
+	t.Helper()
+	var sub model.Submission
+	if err := e.db.First(&sub, id).Error; err != nil {
+		t.Fatalf("读取提交失败: %v", err)
+	}
+	return sub
+}
+
+// TestIncrementalSubmitInheritsAcrossStatusesAndFileKinds 验证仅替换报告/源码/两者时，
+// 对 PASSED/PARTIAL_PASSED/FAILED（含有效 0 分）基准继承全部有效评测字段与本版独立批阅零值。
+func TestIncrementalSubmitInheritsAcrossStatusesAndFileKinds(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     string
+		score      float64
+		kind       string
+		wantChange []string
+	}{
+		{"仅报告-PASSED", model.TestStatusPassed, 30, "report", []string{"report"}},
+		{"仅源码-PARTIAL_PASSED", model.TestStatusPartialPassed, 20, "code", []string{"code"}},
+		{"报告与源码-FAILED", model.TestStatusFailed, 10, "both", []string{"report", "code"}},
+		{"有效零分-FAILED", model.TestStatusFailed, 0, "report", []string{"report"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newSubmissionEnv(t)
+			exp := e.offlineExperiment(t)
+			base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+			if err != nil {
+				t.Fatalf("基准提交失败: %v", err)
+			}
+			results := []judge.CheckResultItem{{
+				CheckID: "only_check", Title: "唯一检查项", Score: 30,
+				Awarded: tc.score, Status: judge.StatusPass, Message: "模拟结果",
+			}}
+			e.markSubmissionJudged(t, base.ID, tc.status, tc.score, results)
+			baseRow := e.reloadSubmission(t, base.ID)
+
+			up := e.incrementalUpload(base.ID)
+			switch tc.kind {
+			case "report":
+				e.attachReport(t, up, "%PDF-1.5\nnew report", "修订报告.pdf")
+			case "code":
+				e.attachCode(t, up, "PK\x03\x04new-code", "new-code.zip", ".zip")
+			case "both":
+				e.attachReport(t, up, "%PDF-1.5\nnew report", "修订报告.pdf")
+				e.attachCode(t, up, "PK\x03\x04new-code", "new-code.zip", ".zip")
+			}
+			dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+			if err != nil {
+				t.Fatalf("增量提交失败: %v", err)
+			}
+			if dto.BaseSubmissionID == nil || *dto.BaseSubmissionID != base.ID {
+				t.Fatalf("base_submission_id 应为 %d，实际 %v", base.ID, dto.BaseSubmissionID)
+			}
+			if len(dto.ChangedFields) != len(tc.wantChange) {
+				t.Fatalf("changed_fields 期望 %v，实际 %v", tc.wantChange, dto.ChangedFields)
+			}
+			for i, want := range tc.wantChange {
+				if dto.ChangedFields[i] != want {
+					t.Fatalf("changed_fields 期望 %v，实际 %v", tc.wantChange, dto.ChangedFields)
+				}
+			}
+			if dto.RunSeq != 1 || dto.ValidRunSeq == nil || *dto.ValidRunSeq != 1 {
+				t.Fatalf("继承版本应为 run_seq=1/valid_run_seq=1，实际 %d/%v", dto.RunSeq, dto.ValidRunSeq)
+			}
+			if dto.TestStatus != tc.status || dto.AutoScore != tc.score {
+				t.Fatalf("应继承终态与客观分 %s/%.0f，实际 %s/%.0f", tc.status, tc.score, dto.TestStatus, dto.AutoScore)
+			}
+			if dto.ScoreInheritedFromID == nil || *dto.ScoreInheritedFromID != base.ID {
+				t.Fatalf("score_inherited_from_id 应指向基准 %d，实际 %v", base.ID, dto.ScoreInheritedFromID)
+			}
+			if len(dto.ValidationResults) != 1 || dto.ValidationResults[0].CheckID != "only_check" ||
+				dto.ValidationResults[0].Awarded != tc.score {
+				t.Fatalf("应继承完整评测明细，实际 %+v", dto.ValidationResults)
+			}
+			if !dto.IsFinal {
+				t.Fatal("无受保护正式版且基准为原候选时，新版本应凭更大 ID 自动成为正式版")
+			}
+			if baseAfter := e.reloadSubmission(t, base.ID); baseAfter.IsFinal {
+				t.Fatal("原基准提交不应继续为正式版")
+			}
+
+			stored := e.reloadSubmission(t, dto.ID)
+			if stored.JudgedAt == nil || baseRow.JudgedAt == nil || !stored.JudgedAt.Equal(*baseRow.JudgedAt) {
+				t.Fatalf("应继承 judged_at: got=%v want=%v", stored.JudgedAt, baseRow.JudgedAt)
+			}
+			if stored.ValidJudgedAt == nil || baseRow.ValidJudgedAt == nil ||
+				!stored.ValidJudgedAt.Equal(*baseRow.ValidJudgedAt) {
+				t.Fatalf("应继承 valid_judged_at: got=%v want=%v", stored.ValidJudgedAt, baseRow.ValidJudgedAt)
+			}
+			if stored.QueuedAt != nil || stored.StartedAt != nil || stored.LastError != "" {
+				t.Fatalf("继承版本不应带入排队/开始时间或错误信息: %+v", stored)
+			}
+			if stored.TestUnitID == nil || baseRow.TestUnitID == nil || *stored.TestUnitID != *baseRow.TestUnitID ||
+				stored.TestUnitVersion == nil || *stored.TestUnitVersion != *baseRow.TestUnitVersion ||
+				len(stored.WatermarkSnapshot) != len(baseRow.WatermarkSnapshot) {
+				t.Fatal("应继承基准的规则版本与水印快照")
+			}
+			// 所有批阅字段必须保持零值，绝不继承基准。
+			if stored.GradedAutoScore != nil || stored.GradedRunSeq != nil || stored.GradedResults != nil ||
+				stored.ManualScore != nil || stored.BonusScore != 0 || stored.ReviewComment != "" ||
+				stored.ReviewerID != nil || stored.ReviewedAt != nil || len(stored.MemberSnapshot) != 0 ||
+				len(stored.MemberAdjustments) != 0 || stored.FinalManualSelected {
+				t.Fatalf("新版本批阅字段必须全部为零值: %+v", stored)
+			}
+		})
+	}
+}
+
+// TestIncrementalChainClonesOfflineFilesAndRetest 验证链式继承均指向根实测提交、
+// 离线仅更新报告时克隆全部沿用文件且后续可重测，tar.gz 源码名保留。
+func TestIncrementalChainClonesOfflineFilesAndRetest(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	baseUp := e.upload(t)
+	e.setOfflineCSV(t, baseUp, "tables_summary", tenTablesCSV(), "tables_summary.csv")
+	baseUp.CodeName = "作业源码.tar.gz"
+	baseUp.Code = e.saveUploadFile(t, "\x1f\x8b\x08tar-gz-body", ".tar.gz", MaxSubmissionCodeBytes)
+	baseDTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, baseUp)
+	if err != nil {
+		t.Fatalf("基准提交失败: %v", err)
+	}
+	if baseDTO.CodeFilename != "作业源码.tar.gz" {
+		t.Fatalf("基准源码文件名不正确: %q", baseDTO.CodeFilename)
+	}
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, baseDTO.ID); err != nil {
+		t.Fatalf("基准入队失败: %v", err)
+	}
+	e.runAll(t)
+	baseRow := e.reloadSubmission(t, baseDTO.ID)
+	if baseRow.TestStatus != model.TestStatusPassed || baseRow.AutoScore != 30 {
+		t.Fatalf("基准应评测通过 30 分，实际 %s/%.0f", baseRow.TestStatus, baseRow.AutoScore)
+	}
+
+	// v2 仅替换报告：不传 used_eval_mode/源码/水印/CSV，全部沿用基准。
+	v2Up := e.incrementalUpload(baseDTO.ID)
+	e.attachReport(t, v2Up, "%PDF-1.5\nv2 report", "v2报告.pdf")
+	v2DTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, v2Up)
+	if err != nil {
+		t.Fatalf("v2 增量提交失败: %v", err)
+	}
+	if v2DTO.UsedEvalMode != model.EvalModeOffline || v2DTO.RunSeq != 1 ||
+		v2DTO.ValidRunSeq == nil || *v2DTO.ValidRunSeq != 1 ||
+		v2DTO.ScoreInheritedFromID == nil || *v2DTO.ScoreInheritedFromID != baseDTO.ID ||
+		v2DTO.AutoScore != 30 || v2DTO.TestStatus != model.TestStatusPassed {
+		t.Fatalf("v2 继承结果不正确: %+v", v2DTO)
+	}
+	if len(v2DTO.ChangedFields) != 1 || v2DTO.ChangedFields[0] != "report" {
+		t.Fatalf("v2 changed_fields 应仅为 report: %v", v2DTO.ChangedFields)
+	}
+	v2Row := e.reloadSubmission(t, v2DTO.ID)
+	// 新版本文件真实存在于独立目录，内容正确。
+	if v2Row.ReportPath == baseRow.ReportPath {
+		t.Fatal("新报告应发布到新版本独立目录")
+	}
+	if raw, err := os.ReadFile(filepath.Join(e.store.Root(), v2Row.ReportPath)); err != nil ||
+		string(raw) != "%PDF-1.5\nv2 report" {
+		t.Fatalf("v2 新报告内容不正确: %v %q", err, string(raw))
+	}
+	if v2Row.CodePath == baseRow.CodePath || filepath.Base(v2Row.CodePath) != "code.tar.gz" {
+		t.Fatalf("v2 源码克隆应保留 code.tar.gz 且位于新目录: %q", v2Row.CodePath)
+	}
+	if v2Row.CodeFilename != "作业源码.tar.gz" {
+		t.Fatalf("v2 应沿用基准源码文件名: %q", v2Row.CodeFilename)
+	}
+	for _, pair := range [][2]string{
+		{v2Row.CodePath, baseRow.CodePath},
+		{v2Row.WatermarkPath, baseRow.WatermarkPath},
+		{v2Row.OfflineFiles["tables_summary"].Path, baseRow.OfflineFiles["tables_summary"].Path},
+	} {
+		if pair[0] == "" || pair[0] == pair[1] {
+			t.Fatalf("应克隆到新版本独立路径: %q vs %q", pair[0], pair[1])
+		}
+		got, err := os.ReadFile(filepath.Join(e.store.Root(), pair[0]))
+		if err != nil {
+			t.Fatalf("读取克隆文件失败 %s: %v", pair[0], err)
+		}
+		want, err := os.ReadFile(filepath.Join(e.store.Root(), pair[1]))
+		if err != nil {
+			t.Fatalf("读取基准文件失败 %s: %v", pair[1], err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("克隆文件内容与基准不一致: %s", pair[0])
+		}
+	}
+	if v2Row.OfflineFiles["tables_summary"].Filename != baseRow.OfflineFiles["tables_summary"].Filename ||
+		v2Row.OfflineFiles["tables_summary"].Size != baseRow.OfflineFiles["tables_summary"].Size {
+		t.Fatalf("沿用 CSV 元数据应保持: %+v", v2Row.OfflineFiles["tables_summary"])
+	}
+	// 源码克隆后可正常读取与下载文件名。
+	rel, name, err := e.subs.SubmissionFile(e.ctx, e.userID, false, v2DTO.ID, "code")
+	if err != nil || rel != v2Row.CodePath || name != "作业源码.tar.gz" {
+		t.Fatalf("克隆源码受控下载路径/文件名不正确: %v %q %q", err, rel, name)
+	}
+
+	// v3 基于继承版本 v2 仅替换源码：score_inherited_from_id 仍指向根实测提交 v1。
+	v3Up := e.incrementalUpload(v2DTO.ID)
+	e.attachCode(t, v3Up, "PK\x03\x04v3-code", "v3.zip", ".zip")
+	v3DTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, v3Up)
+	if err != nil {
+		t.Fatalf("v3 增量提交失败: %v", err)
+	}
+	if v3DTO.ScoreInheritedFromID == nil || *v3DTO.ScoreInheritedFromID != baseDTO.ID {
+		t.Fatalf("链式更新应继续指向根实测提交 %d，实际 %v", baseDTO.ID, v3DTO.ScoreInheritedFromID)
+	}
+	if v2After := e.reloadSubmission(t, v2DTO.ID); v2After.ScoreInheritedFromID == nil ||
+		*v2After.ScoreInheritedFromID != baseDTO.ID {
+		t.Fatal("v2 的来源不应被 v3 更新改变")
+	}
+	if len(v3DTO.ChangedFields) != 1 || v3DTO.ChangedFields[0] != "code" ||
+		v3DTO.RunSeq != 1 || v3DTO.ValidRunSeq == nil || *v3DTO.ValidRunSeq != 1 {
+		t.Fatalf("v3 继承字段不正确: %+v", v3DTO)
+	}
+	v3Row := e.reloadSubmission(t, v3DTO.ID)
+	if raw, err := os.ReadFile(filepath.Join(e.store.Root(), v3Row.ReportPath)); err != nil ||
+		string(raw) != "%PDF-1.5\nv2 report" {
+		t.Fatalf("v3 应克隆 v2 的报告: %v %q", err, string(raw))
+	}
+
+	// 沿用文件齐全，v2 可成功重测；重测有效终态后清空 score_inherited_from_id。
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, v2DTO.ID); err != nil {
+		t.Fatalf("继承版本重测入队失败: %v", err)
+	}
+	e.runAll(t)
+	v2Retested := e.reloadSubmission(t, v2DTO.ID)
+	if v2Retested.TestStatus != model.TestStatusPassed || v2Retested.AutoScore != 30 ||
+		v2Retested.RunSeq != 2 || v2Retested.ValidRunSeq == nil || *v2Retested.ValidRunSeq != 2 {
+		t.Fatalf("继承版本重测结果不正确: %+v", v2Retested)
+	}
+	if v2Retested.ScoreInheritedFromID != nil {
+		t.Fatalf("有效重测完成后应清空 score_inherited_from_id，实际 %v", *v2Retested.ScoreInheritedFromID)
+	}
+	// v3 仍保留原继承分快照。
+	if v3After := e.reloadSubmission(t, v3DTO.ID); v3After.ScoreInheritedFromID == nil ||
+		*v3After.ScoreInheritedFromID != baseDTO.ID || v3After.AutoScore != 30 {
+		t.Fatalf("根提交/其他版本重测不应改变已继承版本快照: %+v", v3After)
+	}
+}
+
+// TestSameWatermarksMultiset 验证水印比较为无序多重集且不修改入参切片。
+func TestSameWatermarksMultiset(t *testing.T) {
+	a := []string{"wm-b", "wm-a"}
+	b := []string{"wm-a", "wm-b"}
+	if !sameWatermarks(a, b) {
+		t.Fatal("顺序不同的相同水印应判定一致")
+	}
+	if a[0] != "wm-b" || a[1] != "wm-a" || b[0] != "wm-a" || b[1] != "wm-b" {
+		t.Fatal("sameWatermarks 不得修改入参切片")
+	}
+	if sameWatermarks([]string{"wm-a", "wm-a"}, []string{"wm-a", "wm-b"}) {
+		t.Fatal("多重集数量不同应判定不一致")
+	}
+	if sameWatermarks([]string{"wm-a"}, []string{"wm-a", "wm-b"}) {
+		t.Fatal("长度不同应判定不一致")
+	}
+}
+
+// TestIncrementalWatermarkOrderDoesNotBreakInheritance 验证预期水印仅调整顺序不触发重测。
+func TestIncrementalWatermarkOrderDoesNotBreakInheritance(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	setWatermarks := func(marks []string) {
+		t.Helper()
+		raw, err := json.Marshal(marks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.Exec("UPDATE lab_groups SET expected_watermarks = ?::jsonb WHERE id = ?",
+			string(raw), e.groupID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	setWatermarks([]string{"wm-a", "wm-b"})
+	up := e.upload(t)
+	e.setOfflineCSV(t, up, "tables_summary", tenTablesCSV(), "tables_summary.csv")
+	e.store.RemoveTemp(up.Watermark.TempPath)
+	up.Watermark = e.saveUploadFile(t, "wm-a\nwm-b\n", ".txt", MaxSubmissionWatermarkBytes)
+	baseDTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+	if err != nil {
+		t.Fatalf("基准提交失败: %v", err)
+	}
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, baseDTO.ID); err != nil {
+		t.Fatalf("基准入队失败: %v", err)
+	}
+	e.runAll(t)
+	baseRow := e.reloadSubmission(t, baseDTO.ID)
+	if len(baseRow.WatermarkSnapshot) != 2 || baseRow.WatermarkSnapshot[0] != "wm-a" {
+		t.Fatalf("基准水印快照不正确: %v", baseRow.WatermarkSnapshot)
+	}
+
+	setWatermarks([]string{"wm-b", "wm-a"})
+	v2Up := e.incrementalUpload(baseDTO.ID)
+	e.attachReport(t, v2Up, "%PDF-1.5\nreport only", "v2.pdf")
+	v2DTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, v2Up)
+	if err != nil {
+		t.Fatalf("水印仅调整顺序不应阻止继承: %v", err)
+	}
+	if v2DTO.ScoreInheritedFromID == nil || *v2DTO.ScoreInheritedFromID != baseDTO.ID ||
+		v2DTO.RunSeq != 1 || v2DTO.AutoScore != 30 {
+		t.Fatalf("水印顺序变化后应正常继承: %+v", v2DTO)
+	}
+}
+
+// TestIncrementalNoInheritOnRuleOrWatermarkChanges 验证规则版本/单元 ID/水印内容变化
+// 以及基准为 NOT_TESTED 或 SYSTEM_ERROR 时均不继承客观分，新版本以 NOT_TESTED 起步。
+func TestIncrementalNoInheritOnRuleOrWatermarkChanges(t *testing.T) {
+	assertNotInherited := func(t *testing.T, dto *SubmissionDTO, baseID int64) {
+		t.Helper()
+		if dto.BaseSubmissionID == nil || *dto.BaseSubmissionID != baseID {
+			t.Fatalf("应保留基准关联 %d，实际 %v", baseID, dto.BaseSubmissionID)
+		}
+		if dto.ScoreInheritedFromID != nil {
+			t.Fatalf("不应继承客观分，实际来自 %d", *dto.ScoreInheritedFromID)
+		}
+		if dto.RunSeq != 0 || dto.ValidRunSeq != nil || dto.TestStatus != model.TestStatusNotTested ||
+			dto.AutoScore != 0 || len(dto.ValidationResults) != 0 {
+			t.Fatalf("新版本应为全新未测试状态: %+v", dto)
+		}
+	}
+
+	t.Run("规则版本递增", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.markSubmissionJudged(t, base.ID, model.TestStatusPassed, 30, nil)
+		if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{
+			Payload: rulePayload(20), Description: "规则版本递增",
+		}); err != nil {
+			t.Fatalf("更新规则版本失败: %v", err)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nnew", "new.pdf")
+		dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatalf("增量提交失败: %v", err)
+		}
+		assertNotInherited(t, dto, base.ID)
+	})
+
+	t.Run("更换规则单元但版本号同为1", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.markSubmissionJudged(t, base.ID, model.TestStatusPassed, 30, nil)
+		replacement, err := e.units.Create(e.ctx, TestUnitInput{Payload: rulePayload(20), Description: "替换规则"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.units.BindExperiment(e.ctx, exp.ID, &replacement.ID); err != nil {
+			t.Fatal(err)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nnew", "new.pdf")
+		dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatalf("增量提交失败: %v", err)
+		}
+		assertNotInherited(t, dto, base.ID)
+	})
+
+	t.Run("预期水印内容变化", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.markSubmissionJudged(t, base.ID, model.TestStatusPassed, 30, nil)
+		raw, err := json.Marshal([]string{"wm-a", "wm-b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.Exec("UPDATE lab_groups SET expected_watermarks = ?::jsonb WHERE id = ?",
+			string(raw), e.groupID).Error; err != nil {
+			t.Fatal(err)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nnew", "new.pdf")
+		dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatalf("水印内容变化后仍允许增量提交: %v", err)
+		}
+		assertNotInherited(t, dto, base.ID)
+	})
+
+	t.Run("基准未测试", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nnew", "new.pdf")
+		dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatalf("增量提交失败: %v", err)
+		}
+		assertNotInherited(t, dto, base.ID)
+	})
+
+	t.Run("基准为系统异常但保留历史有效分", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.markSubmissionJudged(t, base.ID, model.TestStatusPassed, 30, nil)
+		if err := e.db.Exec(`UPDATE submissions SET test_status = 'SYSTEM_ERROR',
+			run_seq = 2, last_error = '模拟系统异常' WHERE id = ?`, base.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		baseRow := e.reloadSubmission(t, base.ID)
+		if baseRow.ValidRunSeq == nil || *baseRow.ValidRunSeq != 1 {
+			t.Fatalf("测试前提：系统异常基准应保留历史有效分: %+v", baseRow)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nnew", "new.pdf")
+		dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatalf("增量提交失败: %v", err)
+		}
+		assertNotInherited(t, dto, base.ID)
+	})
+}
+
+// TestIncrementalRuleUpdatesValidateLatestSpec 验证规则新增必传槽位/列/水印、收紧行数与
+// 删除旧可选槽位时均按最新规则校验，材料不足返回 40001，删除旧槽位自动丢弃。
+func TestIncrementalRuleUpdatesValidateLatestSpec(t *testing.T) {
+	t.Run("新增必传槽位", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := rulePayload(20)
+		payload.OfflineSlotsAndRules.Slots = append(payload.OfflineSlotsAndRules.Slots, judge.OfflineSlot{
+			SlotKey: "extra_summary", Filename: "extra.csv", TableName: "extra_summary",
+			Required: true, MaxRows: 500,
+			Columns: []judge.OfflineColumn{{Name: "table_name", Type: "TEXT", Required: true}},
+		})
+		if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{
+			Payload: payload, Description: "新增必传槽位",
+		}); err != nil {
+			t.Fatalf("更新规则失败: %v", err)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nnew", "new.pdf")
+		_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		appErr := asAppError(t, err, response.CodeBadRequest)
+		if !strings.Contains(appErr.Message, "缺少必传离线 CSV 槽位") ||
+			!strings.Contains(appErr.Message, "extra_summary") {
+			t.Fatalf("应明确提示缺少新增必传槽位，实际 %q", appErr.Message)
+		}
+		if got := e.countSubmissions(t, e.groupID); got != 1 {
+			t.Fatalf("校验失败不得写入新提交，实际 %d", got)
+		}
+	})
+
+	t.Run("新增必选列", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := rulePayload(20)
+		payload.OfflineSlotsAndRules.Slots[0].Columns = append(
+			payload.OfflineSlotsAndRules.Slots[0].Columns,
+			judge.OfflineColumn{Name: "extra_required", Type: "TEXT", Required: true})
+		if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{
+			Payload: payload, Description: "新增必选列",
+		}); err != nil {
+			t.Fatalf("更新规则失败: %v", err)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nnew", "new.pdf")
+		_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		appErr := asAppError(t, err, response.CodeBadRequest)
+		if !strings.Contains(appErr.Message, "缺少必选列") ||
+			!strings.Contains(appErr.Message, "extra_required") {
+			t.Fatalf("应明确提示缺少新增必选列，实际 %q", appErr.Message)
+		}
+	})
+
+	t.Run("收紧行数上限", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		up := e.upload(t)
+		e.setOfflineCSV(t, up, "tables_summary",
+			"table_name,row_count\nt1,1\nt2,2\nt3,3\n", "tables_summary.csv")
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := rulePayload(20)
+		payload.OfflineSlotsAndRules.Slots[0].MaxRows = 2
+		if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{
+			Payload: payload, Description: "收紧行数",
+		}); err != nil {
+			t.Fatalf("更新规则失败: %v", err)
+		}
+		v2Up := e.incrementalUpload(base.ID)
+		e.attachReport(t, v2Up, "%PDF-1.5\nnew", "new.pdf")
+		_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, v2Up)
+		appErr := asAppError(t, err, response.CodeBadRequest)
+		if !strings.Contains(appErr.Message, "超过 2 行上限") {
+			t.Fatalf("应提示超过最新行数上限，实际 %q", appErr.Message)
+		}
+	})
+
+	t.Run("新增必传水印", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		initial := rulePayload(20)
+		initial.WatermarkRule = judge.WatermarkRule{}
+		exp := e.customExperiment(t, initial, 20)
+		up := e.upload(t)
+		e.store.RemoveTemp(up.Watermark.TempPath)
+		up.Watermark = nil
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatalf("初始无必传水印应可提交: %v", err)
+		}
+		updated := rulePayload(20)
+		updated.WatermarkRule = judge.WatermarkRule{
+			CheckID: "wm_group_verify", Title: "Kafka 专属水印核验", Score: 10,
+		}
+		updated.OnlineRules[0].Score = 10
+		updated.OfflineSlotsAndRules.Rules[0].Score = 10
+		if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{
+			Payload: updated, Description: "新增必传水印",
+		}); err != nil {
+			t.Fatalf("更新规则新增水印失败: %v", err)
+		}
+		v2Up := e.incrementalUpload(base.ID)
+		e.attachReport(t, v2Up, "%PDF-1.5\nnew", "new.pdf")
+		_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, v2Up)
+		appErr := asAppError(t, err, response.CodeBadRequest)
+		if !strings.Contains(appErr.Message, "要求提交水印文件") {
+			t.Fatalf("应明确提示补交水印，实际 %q", appErr.Message)
+		}
+	})
+
+	t.Run("删除旧可选槽位自动丢弃", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		initial := rulePayload(20)
+		initial.OfflineSlotsAndRules.Slots = append(initial.OfflineSlotsAndRules.Slots, judge.OfflineSlot{
+			SlotKey: "extra_optional", Filename: "extra_optional.csv", TableName: "extra_optional",
+			Required: false, MaxRows: 500,
+			Columns: []judge.OfflineColumn{{Name: "table_name", Type: "TEXT", Required: true}},
+		})
+		exp := e.customExperiment(t, initial, 30)
+		up := e.upload(t)
+		e.setOfflineCSV(t, up, "extra_optional", "table_name\nextra\n", "extra_optional.csv")
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatalf("基准提交失败: %v", err)
+		}
+		baseRow := e.reloadSubmission(t, base.ID)
+		baseExtraPath := baseRow.OfflineFiles["extra_optional"].Path
+		if len(baseRow.OfflineFiles) != 2 || baseExtraPath == "" {
+			t.Fatalf("基准应包含两个槽位: %+v", baseRow.OfflineFiles)
+		}
+		if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{
+			Payload: rulePayload(20), Description: "删除旧可选槽位",
+		}); err != nil {
+			t.Fatalf("更新规则删除槽位失败: %v", err)
+		}
+		v2Up := e.incrementalUpload(base.ID)
+		e.attachReport(t, v2Up, "%PDF-1.5\nnew", "new.pdf")
+		dto, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, v2Up)
+		if err != nil {
+			t.Fatalf("删除旧可选槽位后应可更新: %v", err)
+		}
+		v2Row := e.reloadSubmission(t, dto.ID)
+		if len(v2Row.OfflineFiles) != 1 || v2Row.OfflineFiles["tables_summary"].Path == "" {
+			t.Fatalf("新版本只应包含最新规则声明槽位: %+v", v2Row.OfflineFiles)
+		}
+		if _, ok := v2Row.OfflineFiles["extra_optional"]; ok {
+			t.Fatal("已删除旧可选槽位不应克隆到新版本")
+		}
+		if _, err := os.Stat(filepath.Join(e.store.Root(), filepath.Dir(v2Row.OfflineFiles["tables_summary"].Path),
+			"csv_extra_optional.csv")); !os.IsNotExist(err) {
+			t.Fatalf("新提交目录不应存在旧槽位文件: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(e.store.Root(), baseExtraPath)); err != nil {
+			t.Fatalf("基准目录中的旧槽位文件应保持原样: %v", err)
+		}
+	})
+}
+
+// TestIncrementalOfflineCSVEffectiveSizeBounds 验证离线 CSV 合计按最新规则实际发布文件计算：
+// 合并大小恰好 20MB 成功、替换槽位只算一次、超出 1 字节返回 41301。
+func TestIncrementalOfflineCSVEffectiveSizeBounds(t *testing.T) {
+	e := newSubmissionEnv(t)
+	payload := rulePayload(20)
+	payload.OfflineSlotsAndRules.Slots = append(payload.OfflineSlotsAndRules.Slots, judge.OfflineSlot{
+		SlotKey: "extra_summary", Filename: "extra.csv", TableName: "extra_summary",
+		Required: true, MaxRows: 500,
+		Columns: []judge.OfflineColumn{{Name: "table_name", Type: "TEXT", Required: true}},
+	})
+	exp := e.customExperiment(t, payload, 30)
+
+	const mb = int64(1 << 20)
+	hugeCSV := func(size int64, header, prefix string) string {
+		t.Helper()
+		overhead := int64(len(header) + len(prefix) + 1)
+		if size <= overhead {
+			t.Fatalf("CSV 大小 %d 过小", size)
+		}
+		return header + prefix + strings.Repeat("x", int(size-overhead)) + "\n"
+	}
+	contentA := hugeCSV(12*mb, "table_name,row_count\n", "pri_cust_contact_info,")
+	contentB := hugeCSV(8*mb, "table_name\n", "extra_row")
+
+	baseUp := e.upload(t)
+	e.setOfflineCSV(t, baseUp, "tables_summary", contentA, "tables_summary.csv")
+	e.setOfflineCSV(t, baseUp, "extra_summary", contentB, "extra.csv")
+	base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, baseUp)
+	if err != nil {
+		t.Fatalf("合并恰好 20MB 的离线提交应成功: %v", err)
+	}
+	baseRow := e.reloadSubmission(t, base.ID)
+	if baseRow.OfflineFiles["tables_summary"].Size != 12*mb ||
+		baseRow.OfflineFiles["extra_summary"].Size != 8*mb {
+		t.Fatalf("基准 CSV 大小不正确: %+v", baseRow.OfflineFiles)
+	}
+
+	// 替换槽位 A（新 12MB）时只按新文件计算一次：12 + 8 = 20MB 成功。
+	v2Up := e.incrementalUpload(base.ID)
+	e.setOfflineCSV(t, v2Up, "tables_summary", contentA, "replaced_summary.csv")
+	v2DTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, v2Up)
+	if err != nil {
+		t.Fatalf("替换槽位只应计算一次且恰好 20MB 应成功: %v", err)
+	}
+	if len(v2DTO.ChangedFields) != 1 || v2DTO.ChangedFields[0] != "csv:tables_summary" {
+		t.Fatalf("changed_fields 应为 csv:tables_summary，实际 %v", v2DTO.ChangedFields)
+	}
+	v2Row := e.reloadSubmission(t, v2DTO.ID)
+	if v2Row.OfflineFiles["tables_summary"].Size != 12*mb ||
+		v2Row.OfflineFiles["extra_summary"].Size != 8*mb ||
+		v2Row.OfflineFiles["tables_summary"].Filename != "replaced_summary.csv" ||
+		v2Row.OfflineFiles["tables_summary"].Path == baseRow.OfflineFiles["tables_summary"].Path ||
+		v2Row.OfflineFiles["extra_summary"].Path == baseRow.OfflineFiles["extra_summary"].Path {
+		t.Fatalf("替换后文件元数据不正确: %+v", v2Row.OfflineFiles)
+	}
+
+	// 替换槽位 B 为 8MB+1：12MB + (8MB+1) = 20MB+1 超出 1 字节返回 41301。
+	overUp := e.incrementalUpload(base.ID)
+	e.setOfflineCSV(t, overUp, "extra_summary", hugeCSV(8*mb+1, "table_name\n", "extra_row"), "extra.csv")
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, overUp)
+	appErr := asAppError(t, err, response.CodeFileTooLarge)
+	if !strings.Contains(appErr.Message, "20MB") {
+		t.Fatalf("超限应提示 20MB 上限，实际 %q", appErr.Message)
+	}
+	if got := e.countSubmissions(t, e.groupID); got != 2 {
+		t.Fatalf("超限提交不得写入记录，实际 %d", got)
+	}
+	e.assertNoTempFiles(t)
+}
+
+// useManagedClickHouseEnv 为本组创建/替换托管宿主机与指定状态的环境（不执行实际容器操作）。
+func (e *submissionEnv) useManagedClickHouseEnv(t *testing.T, status string) {
+	t.Helper()
+	if err := e.db.Where("group_id = ?", e.groupID).Delete(&model.GroupEnvironment{}).Error; err != nil {
+		t.Fatalf("清理旧环境失败: %v", err)
+	}
+	host := model.LabHost{
+		Name: "managed-host", IP: "127.0.0.1", PublicIP: "127.0.0.1", DockerPort: 2376,
+		Managed: true, MaxGroups: 10, CPULimitCores: 4, MemoryLimitMB: 4096, Enabled: true,
+	}
+	if err := e.db.Create(&host).Error; err != nil {
+		t.Fatalf("创建托管宿主机失败: %v", err)
+	}
+	env := model.GroupEnvironment{
+		GroupID: e.groupID, HostID: host.ID, BasePort: 20020, PortConfigVersion: 1,
+		SSHUser: "student", PortMappings: []model.PortMapping{}, Status: status,
+	}
+	if err := e.db.Create(&env).Error; err != nil {
+		t.Fatalf("创建托管环境失败: %v", err)
+	}
+}
+
+// onlineBaseUpload 构造一份在线全量上传，并可覆写少量字段。
+func (e *submissionEnv) onlineBaseUpload(t *testing.T) *SubmissionUpload {
+	t.Helper()
+	up := e.upload(t)
+	if saved := up.OfflineCSV["tables_summary"]; saved != nil {
+		e.store.RemoveTemp(saved.TempPath)
+	}
+	up.OfflineCSV = map[string]*filestore.Saved{}
+	up.OfflineCSVName = map[string]string{}
+	up.UsedEvalMode = model.EvalModeOnline
+	up.CHDatabase = "di_lab"
+	up.CHUsername = "reader"
+	up.CHPassword = "  secret  "
+	return up
+}
+
+// decryptStoredCHAuth 解密并解析提交中保存的 ClickHouse 凭据。
+func (e *submissionEnv) decryptStoredCHAuth(t *testing.T, submissionID int64) chCredentialPayload {
+	t.Helper()
+	stored := e.reloadSubmission(t, submissionID)
+	if stored.CHAuthParamsEnc == "" {
+		t.Fatalf("提交 %d 应保存凭据密文", submissionID)
+	}
+	plain, err := e.cipher.Decrypt(stored.CHAuthParamsEnc)
+	if err != nil {
+		t.Fatalf("解密凭据失败: %v", err)
+	}
+	var payload chCredentialPayload
+	if err := json.Unmarshal([]byte(plain), &payload); err != nil {
+		t.Fatalf("解析凭据失败: %v", err)
+	}
+	return payload
+}
+
+// TestIncrementalOnlineCredentialsAndEndpointRules 覆盖在线增量凭据全表行为与托管端点条件校验：
+// 未传 ch_* 复用密文且在途容器 STOPPED 仍可继承提交；显式空字段返 40001；
+// 合法 db/user + 空密码或带空格密码按原值保存；切离线/纯人工清空旧凭据；
+// 非继承且容器 STOPPED 或未开通返 40402。
+func TestIncrementalOnlineCredentialsAndEndpointRules(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	e.useManagedClickHouseEnv(t, model.EnvRunning)
+	base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.onlineBaseUpload(t))
+	if err != nil {
+		t.Fatalf("在线基准提交失败: %v", err)
+	}
+	if !base.HasCHAuth {
+		t.Fatal("在线基准响应应标记 has_ch_auth=true")
+	}
+	baseRow := e.reloadSubmission(t, base.ID)
+	baseEnc := baseRow.CHAuthParamsEnc
+	original := e.decryptStoredCHAuth(t, base.ID)
+	if original.Database != "di_lab" || original.Username != "reader" || original.Password != "  secret  " {
+		t.Fatalf("基准凭据保存不正确: %+v", original)
+	}
+	e.markSubmissionJudged(t, base.ID, model.TestStatusPassed, 30, nil)
+
+	// 1) 未传任何 ch_*：复用密文，且继承分场景下托管容器 STOPPED 仍允许提交。
+	if err := e.db.Model(&model.GroupEnvironment{}).Where("group_id = ?", e.groupID).
+		Update("status", model.EnvStopped).Error; err != nil {
+		t.Fatal(err)
+	}
+	reuseUp := e.incrementalUpload(base.ID)
+	e.attachReport(t, reuseUp, "%PDF-1.5\nreused creds", "new.pdf")
+	reused, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, reuseUp)
+	if err != nil {
+		t.Fatalf("继承分场景容器 STOPPED 仍应允许在线增量提交: %v", err)
+	}
+	if reused.ScoreInheritedFromID == nil || *reused.ScoreInheritedFromID != base.ID ||
+		reused.RunSeq != 1 || reused.AutoScore != 30 || reused.TestStatus != model.TestStatusPassed {
+		t.Fatalf("应复用凭据并继承客观分: %+v", reused)
+	}
+	if len(reused.ChangedFields) != 1 || reused.ChangedFields[0] != "report" {
+		t.Fatalf("未传 ch_* 时 changed_fields 不应包含 ch_auth: %v", reused.ChangedFields)
+	}
+	if !reused.HasCHAuth {
+		t.Fatal("复用凭据的新提交应标记 has_ch_auth=true")
+	}
+	if stored := e.reloadSubmission(t, reused.ID); stored.CHAuthParamsEnc != baseEnc {
+		t.Fatal("未传 ch_* 应原样复用基准凭据密文")
+	}
+	if cred := e.decryptStoredCHAuth(t, reused.ID); cred != original {
+		t.Fatalf("复用凭据内容不一致: %+v", cred)
+	}
+	reusedRaw, err := json.Marshal(reused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leaked := range []string{"secret", "di_lab", "reader", "ch_auth_params_enc", baseEnc} {
+		if strings.Contains(string(reusedRaw), leaked) {
+			t.Fatalf("提交响应泄露凭据信息 %q: %s", leaked, string(reusedRaw))
+		}
+	}
+
+	// 2) 显式传空 ch_database / ch_username 或仅传空 ch_password：一律 40001。
+	beforeCount := e.countSubmissions(t, e.groupID)
+	emptyCases := []struct {
+		name string
+		db   string
+		user string
+		pass string
+	}{
+		{"空数据库名", "", "reader", "x"},
+		{"空用户名", "di_lab", "", "x"},
+		{"仅传空密码", "", "", ""},
+	}
+	for _, tc := range emptyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := e.incrementalUpload(base.ID)
+			e.attachReport(t, up, "%PDF-1.5\n"+tc.name, "new.pdf")
+			up.UsedEvalMode = model.EvalModeOnline
+			up.CHAuthProvided = true
+			up.CHDatabase, up.CHUsername, up.CHPassword = tc.db, tc.user, tc.pass
+			_, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+			appErr := asAppError(t, err, response.CodeBadRequest)
+			if !strings.Contains(appErr.Message, "数据库名与用户名") {
+				t.Fatalf("应提示缺少数据库名与用户名，实际 %q", appErr.Message)
+			}
+		})
+	}
+	if got := e.countSubmissions(t, e.groupID); got != beforeCount {
+		t.Fatalf("空凭据不得写入新提交，期望 %d 实际 %d", beforeCount, got)
+	}
+
+	// 3) 合法 db/user + 显式空密码：允许替换并按空密码加密保存，ch_auth 计入 changed_fields。
+	if err := e.db.Model(&model.GroupEnvironment{}).Where("group_id = ?", e.groupID).
+		Update("status", model.EnvRunning).Error; err != nil {
+		t.Fatal(err)
+	}
+	emptyPassUp := e.incrementalUpload(base.ID)
+	e.attachReport(t, emptyPassUp, "%PDF-1.5\nempty pass", "new.pdf")
+	emptyPassUp.UsedEvalMode = model.EvalModeOnline
+	emptyPassUp.CHAuthProvided = true
+	emptyPassUp.CHDatabase = "new_db"
+	emptyPassUp.CHUsername = "new_user"
+	emptyPassUp.CHPassword = ""
+	emptyPassDTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, emptyPassUp)
+	if err != nil {
+		t.Fatalf("合法 db/user + 空密码应允许提交: %v", err)
+	}
+	if len(emptyPassDTO.ChangedFields) != 2 || emptyPassDTO.ChangedFields[0] != "report" ||
+		emptyPassDTO.ChangedFields[1] != "ch_auth" {
+		t.Fatalf("changed_fields 应含 report 与 ch_auth: %v", emptyPassDTO.ChangedFields)
+	}
+	if emptyPassDTO.ScoreInheritedFromID != nil || emptyPassDTO.TestStatus != model.TestStatusNotTested {
+		t.Fatalf("替换凭据属于评测材料变更，不应继承: %+v", emptyPassDTO)
+	}
+	emptyCred := e.decryptStoredCHAuth(t, emptyPassDTO.ID)
+	if emptyCred.Database != "new_db" || emptyCred.Username != "new_user" || emptyCred.Password != "" {
+		t.Fatalf("空密码凭据保存不正确: %+v", emptyCred)
+	}
+
+	// 4) 密码包含前后空格：按原始值加密保存。
+	spaceUp := e.incrementalUpload(base.ID)
+	e.attachReport(t, spaceUp, "%PDF-1.5\nspace pass", "new.pdf")
+	spaceUp.UsedEvalMode = model.EvalModeOnline
+	spaceUp.CHAuthProvided = true
+	spaceUp.CHDatabase = "space_db"
+	spaceUp.CHUsername = "space_user"
+	spaceUp.CHPassword = "  Pass w0rd  "
+	spaceDTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, spaceUp)
+	if err != nil {
+		t.Fatalf("带空格密码应允许提交: %v", err)
+	}
+	spaceCred := e.decryptStoredCHAuth(t, spaceDTO.ID)
+	if spaceCred.Password != "  Pass w0rd  " {
+		t.Fatalf("密码前后空格必须保留: %q", spaceCred.Password)
+	}
+
+	// 5) 切换至 OFFLINE：不保存旧凭据。
+	offUp := e.incrementalUpload(base.ID)
+	offUp.UsedEvalMode = model.EvalModeOffline
+	e.setOfflineCSV(t, offUp, "tables_summary", tenTablesCSV(), "tables_summary.csv")
+	offDTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, offUp)
+	if err != nil {
+		t.Fatalf("在线增量切换离线提交失败: %v", err)
+	}
+	if offDTO.UsedEvalMode != model.EvalModeOffline || offDTO.HasCHAuth {
+		t.Fatalf("切换离线后不应保留凭据: %+v", offDTO)
+	}
+	if stored := e.reloadSubmission(t, offDTO.ID); stored.CHAuthParamsEnc != "" {
+		t.Fatalf("切换离线后密文应为空，实际 %q", stored.CHAuthParamsEnc)
+	}
+	if len(offDTO.ChangedFields) != 2 || offDTO.ChangedFields[0] != "mode" ||
+		offDTO.ChangedFields[1] != "csv:tables_summary" {
+		t.Fatalf("切换离线 changed_fields 不正确: %v", offDTO.ChangedFields)
+	}
+
+	// 6) 切换至纯人工：不保存旧凭据，也不复制旧水印/CSV。
+	if err := e.db.Exec("UPDATE experiments SET test_unit_id = NULL, auto_max_score = 0 WHERE id = ?",
+		exp.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	manualUp := e.incrementalUpload(base.ID)
+	e.attachReport(t, manualUp, "%PDF-1.5\npure manual", "new.pdf")
+	manualDTO, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, manualUp)
+	if err != nil {
+		t.Fatalf("在线增量切换纯人工提交失败: %v", err)
+	}
+	if manualDTO.HasCHAuth || manualDTO.UsedEvalMode != model.EvalModeOffline ||
+		manualDTO.ScoreInheritedFromID != nil || manualDTO.TestStatus != model.TestStatusNotTested {
+		t.Fatalf("纯人工提交不应保留凭据或继承成绩: %+v", manualDTO)
+	}
+	manualRow := e.reloadSubmission(t, manualDTO.ID)
+	if manualRow.CHAuthParamsEnc != "" || manualRow.WatermarkPath != "" || len(manualRow.OfflineFiles) != 0 {
+		t.Fatalf("纯人工提交不应保留旧凭据/水印/离线文件: %+v", manualRow)
+	}
+
+	// 7) 非继承且托管容器 STOPPED / 未开通：必须 40402。
+	t.Run("非继承容器STOPPED或未开通返回40402", func(t *testing.T) {
+		env := newSubmissionEnv(t)
+		expB := env.offlineExperiment(t)
+		env.useManagedClickHouseEnv(t, model.EnvRunning)
+		baseB, err := env.subs.Submit(env.ctx, env.userID, expB.ID, env.groupID, env.onlineBaseUpload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.markSubmissionJudged(t, baseB.ID, model.TestStatusPassed, 30, nil)
+		if err := env.db.Model(&model.GroupEnvironment{}).Where("group_id = ?", env.groupID).
+			Update("status", model.EnvStopped).Error; err != nil {
+			t.Fatal(err)
+		}
+		watermarkChange := func() *SubmissionUpload {
+			up := env.incrementalUpload(baseB.ID)
+			e2 := env
+			up.Watermark = e2.saveUploadFile(t, "wm-new\n", ".txt", MaxSubmissionWatermarkBytes)
+			return up
+		}
+		_, err = env.subs.Submit(env.ctx, env.userID, expB.ID, env.groupID, watermarkChange())
+		appErr := asAppError(t, err, response.CodeEnvNotReady)
+		if !strings.Contains(appErr.Message, "不可用") {
+			t.Fatalf("容器 STOPPED 应返回环境不可用，实际 %q", appErr.Message)
+		}
+		if got := env.countSubmissions(t, env.groupID); got != 1 {
+			t.Fatalf("端点校验失败不得写入新提交，实际 %d", got)
+		}
+		if err := env.db.Where("group_id = ?", env.groupID).Delete(&model.GroupEnvironment{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		_, err = env.subs.Submit(env.ctx, env.userID, expB.ID, env.groupID, watermarkChange())
+		appErr = asAppError(t, err, response.CodeEnvNotReady)
+		if !strings.Contains(appErr.Message, "尚未开通") {
+			t.Fatalf("未开通环境应提示尚未开通，实际 %q", appErr.Message)
+		}
+		env.assertNoTempFiles(t)
+	})
+}
+
+// TestIncrementalBaseSubmissionValidationErrors 验证空提交、跨组、跨实验、不存在、
+// 截止时间、在途基准与调组后的拒绝语义。
+func TestIncrementalBaseSubmissionValidationErrors(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 不存在基准 40401。
+	missingUp := e.incrementalUpload(999999)
+	e.attachReport(t, missingUp, "%PDF-1.5\nx", "x.pdf")
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, missingUp)
+	asAppError(t, err, response.CodeNotFound)
+
+	// 跨实验基准 40001。
+	unitID := *exp.TestUnitID
+	expB, err := e.exps.Create(e.ctx, ExperimentInput{
+		Category: "阶段四", Title: "另一实验", EvalMode: model.EvalModeBoth,
+		AutoMaxScore: 30, ManualMaxScore: 40,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.units.BindExperiment(e.ctx, expB.ID, &unitID); err != nil {
+		t.Fatal(err)
+	}
+	crossExpUp := e.incrementalUpload(base.ID)
+	e.attachReport(t, crossExpUp, "%PDF-1.5\nx", "x.pdf")
+	_, err = e.subs.Submit(e.ctx, e.userID, expB.ID, e.groupID, crossExpUp)
+	appErr := asAppError(t, err, response.CodeBadRequest)
+	if !strings.Contains(appErr.Message, "不属于当前实验") {
+		t.Fatalf("跨实验应提示不属于当前实验，实际 %q", appErr.Message)
+	}
+
+	// 跨组基准 40301。
+	now := time.Now()
+	otherUser := model.User{
+		StudentID: "1009", RealName: "王五", Username: "小王", PasswordHash: strPtr("hash"),
+		AuthSource: model.AuthSourceLocal, Role: model.RoleStudent, AuthVersion: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := e.db.Create(&otherUser).Error; err != nil {
+		t.Fatal(err)
+	}
+	otherGroup := model.LabGroup{GroupNo: 9, Name: "其他组", ExpectedWatermarks: []string{"wm-a"}}
+	if err := e.db.Create(&otherGroup).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Create(&model.LabGroupMember{GroupID: otherGroup.ID, UserID: otherUser.ID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	otherBase, err := e.subs.Submit(e.ctx, otherUser.ID, exp.ID, otherGroup.ID, e.upload(t))
+	if err != nil {
+		t.Fatalf("其他小组基准提交失败: %v", err)
+	}
+	crossGroupUp := e.incrementalUpload(otherBase.ID)
+	e.attachReport(t, crossGroupUp, "%PDF-1.5\nx", "x.pdf")
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, crossGroupUp)
+	appErr = asAppError(t, err, response.CodeForbidden)
+	if !strings.Contains(appErr.Message, "其他小组") {
+		t.Fatalf("跨组应提示无权基于其他小组提交，实际 %q", appErr.Message)
+	}
+
+	// 空改动（未替换任何材料）40001。
+	emptyChangeUp := e.incrementalUpload(base.ID)
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, emptyChangeUp)
+	appErr = asAppError(t, err, response.CodeBadRequest)
+	if !strings.Contains(appErr.Message, "未修改任何材料") {
+		t.Fatalf("空更新应被拦截，实际 %q", appErr.Message)
+	}
+
+	// 基准在途 QUEUED / TESTING 一律 40909。
+	for _, status := range []string{model.TestStatusQueued, model.TestStatusTesting} {
+		if err := e.db.Model(&model.Submission{}).Where("id = ?", base.ID).
+			Updates(map[string]any{"test_status": status, "run_seq": 1}).Error; err != nil {
+			t.Fatal(err)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\n"+status, "x.pdf")
+		_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		appErr = asAppError(t, err, response.CodeJudgeBusy)
+		if !strings.Contains(appErr.Message, "等待本次评测完成后再更新") {
+			t.Fatalf("%s 基准应返回 40909，实际 %q", status, appErr.Message)
+		}
+	}
+	if err := e.db.Model(&model.Submission{}).Where("id = ?", base.ID).
+		Updates(map[string]any{"test_status": model.TestStatusNotTested, "run_seq": 0}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 调组后：仍向原组提交 40903；向新组提交并引用旧组基准 40301。
+	newGroupID := e.moveMemberToNewGroup(t, e.userID)
+	oldGroupUp := e.incrementalUpload(base.ID)
+	e.attachReport(t, oldGroupUp, "%PDF-1.5\nx", "x.pdf")
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, oldGroupUp)
+	asAppError(t, err, response.CodeOwnershipConflict)
+	newGroupUp := e.incrementalUpload(base.ID)
+	e.attachReport(t, newGroupUp, "%PDF-1.5\nx", "x.pdf")
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, newGroupID, newGroupUp)
+	asAppError(t, err, response.CodeForbidden)
+
+	// 超期提交返回 40303。
+	t.Run("超期提交", func(t *testing.T) {
+		env := newSubmissionEnv(t)
+		expiredExp := env.offlineExperiment(t)
+		expiredBase, err := env.subs.Submit(env.ctx, env.userID, expiredExp.ID, env.groupID, env.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.db.Model(&model.Experiment{}).Where("id = ?", expiredExp.ID).
+			Update("deadline", time.Now().Add(-time.Minute)).Error; err != nil {
+			t.Fatal(err)
+		}
+		expiredUp := env.incrementalUpload(expiredBase.ID)
+		env.attachReport(t, expiredUp, "%PDF-1.5\nx", "x.pdf")
+		_, err = env.subs.Submit(env.ctx, env.userID, expiredExp.ID, env.groupID, expiredUp)
+		asAppError(t, err, response.CodeDeadlineExceeded)
+	})
+}
+
+// TestIncrementalSubmitRollbackWhenCloneFails 模拟 CloneSubmissionFile 失败：
+// 事务回滚、新提交目录与临时文件无残留、基准目录文件无损。
+func TestIncrementalSubmitRollbackWhenCloneFails(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRow := e.reloadSubmission(t, base.ID)
+	baseDir := filepath.Join(e.store.Root(), "submissions", strconv.FormatInt(exp.ID, 10),
+		strconv.FormatInt(e.groupID, 10), strconv.FormatInt(base.ID, 10))
+	beforeEntries, err := os.ReadDir(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseReport, err := os.ReadFile(filepath.Join(e.store.Root(), baseRow.ReportPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 仅破坏数据库中的源码路径（不触碰基准目录文件），使克隆源码阶段失败。
+	if err := e.db.Model(&model.Submission{}).Where("id = ?", base.ID).
+		Update("code_path", "submissions/1/1/999999/missing.zip").Error; err != nil {
+		t.Fatal(err)
+	}
+	up := e.incrementalUpload(base.ID)
+	e.attachReport(t, up, "%PDF-1.5\nnew report", "new.pdf")
+	_, err = e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+	if err == nil {
+		t.Fatal("克隆基准源码失败时提交应整体失败")
+	}
+	if got := e.countSubmissions(t, e.groupID); got != 1 {
+		t.Fatalf("克隆失败应回滚提交记录，实际 %d 条", got)
+	}
+	groupDir := filepath.Join(e.store.Root(), "submissions", strconv.FormatInt(exp.ID, 10),
+		strconv.FormatInt(e.groupID, 10))
+	entries, err := os.ReadDir(groupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != strconv.FormatInt(base.ID, 10) {
+		t.Fatalf("失败的新提交目录应被清理，实际 %v", entries)
+	}
+	e.assertNoTempFiles(t)
+	afterEntries, err := os.ReadDir(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("基准目录不应被改动: before=%d after=%d", len(beforeEntries), len(afterEntries))
+	}
+	afterReport, err := os.ReadFile(filepath.Join(e.store.Root(), baseRow.ReportPath))
+	if err != nil || string(afterReport) != string(baseReport) {
+		t.Fatalf("基准报告内容应保持无损: %v", err)
+	}
+}
+
+// TestIncrementalInheritedScoreReviewAndRetestLifecycle 验证继承分版本与批阅/重测交互：
+// expected_run_seq=1 批阅成功；重测进行中旧序号返 40910；重测 SYSTEM_ERROR 保留继承来源且
+// expected_run_seq=2 批阅固化 graded_run_seq=1；重测有效完成清空 score_inherited_from_id。
+func TestIncrementalInheritedScoreReviewAndRetestLifecycle(t *testing.T) {
+	e := newReviewEnv(t)
+	exp := e.offlineExperiment(t)
+	baseID, baseScore := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+	if baseScore != 30 {
+		t.Fatalf("基准应评测 30 分，实际 %.0f", baseScore)
+	}
+
+	v2Up := e.incrementalUpload(baseID)
+	e.attachReport(t, v2Up, "%PDF-1.5\nv2 report", "v2.pdf")
+	v2, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, v2Up)
+	if err != nil {
+		t.Fatalf("增量提交失败: %v", err)
+	}
+	if v2.ScoreInheritedFromID == nil || *v2.ScoreInheritedFromID != baseID || v2.RunSeq != 1 {
+		t.Fatalf("v2 应继承 run_seq=1 并指向基准 %d: %+v", baseID, v2)
+	}
+
+	// expected_run_seq=1 批阅成功，固化 graded_run_seq=1 与继承客观分。
+	reviewed, err := e.review.Review(e.ctx, e.staffID(), v2.ID, reviewInput(1, 10, 0))
+	if err != nil {
+		t.Fatalf("继承版本按 expected_run_seq=1 批阅应成功: %v", err)
+	}
+	if reviewed.GradedRunSeq == nil || *reviewed.GradedRunSeq != 1 ||
+		reviewed.GradedAutoScore == nil || *reviewed.GradedAutoScore != 30 {
+		t.Fatalf("批阅应固化 run_seq=1 与客观分 30: %+v", reviewed.SubmissionDTO)
+	}
+
+	// 重测开始后：run_seq=2，旧序号 1 保存返回 40910；在途期间保留继承来源。
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, v2.ID); err != nil {
+		t.Fatalf("重测入队失败: %v", err)
+	}
+	queued := e.reloadSubmission(t, v2.ID)
+	if queued.TestStatus != model.TestStatusQueued || queued.RunSeq != 2 ||
+		queued.ScoreInheritedFromID == nil || *queued.ScoreInheritedFromID != baseID {
+		t.Fatalf("重测在途状态不正确: %+v", queued)
+	}
+	_, err = e.review.Review(e.ctx, e.staffID(), v2.ID, reviewInput(1, 11, 0))
+	asAppError(t, err, response.CodeReviewStale)
+
+	// 重测落入 SYSTEM_ERROR：保留 score_inherited_from_id 与历史有效分。
+	claimed, ok, err := e.queue.claimOne(e.ctx)
+	if err != nil || !ok {
+		t.Fatalf("领取重测任务失败: ok=%v err=%v", ok, err)
+	}
+	if err := e.queue.WriteOutcome(e.ctx, judgeOutcomeSystemError(claimed)); err != nil {
+		t.Fatalf("写回系统异常失败: %v", err)
+	}
+	failed := e.reloadSubmission(t, v2.ID)
+	if failed.TestStatus != model.TestStatusSystemError || failed.RunSeq != 2 ||
+		failed.ValidRunSeq == nil || *failed.ValidRunSeq != 1 ||
+		failed.ScoreInheritedFromID == nil || *failed.ScoreInheritedFromID != baseID {
+		t.Fatalf("系统异常后应保留继承来源与有效分: %+v", failed)
+	}
+	// expected_run_seq=2 批阅成功，graded_run_seq 仍固化有效评测序号 1。
+	reviewedAgain, err := e.review.Review(e.ctx, e.staffID(), v2.ID, reviewInput(2, 12, 0))
+	if err != nil {
+		t.Fatalf("系统异常后按 expected_run_seq=2 批阅应成功: %v", err)
+	}
+	if reviewedAgain.GradedRunSeq == nil || *reviewedAgain.GradedRunSeq != 1 ||
+		reviewedAgain.GradedAutoScore == nil || *reviewedAgain.GradedAutoScore != 30 {
+		t.Fatalf("应固化有效评测序号 1 与客观分 30: %+v", reviewedAgain.SubmissionDTO)
+	}
+	if after := e.reloadSubmission(t, v2.ID); after.ScoreInheritedFromID == nil ||
+		*after.ScoreInheritedFromID != baseID {
+		t.Fatal("系统异常重测后不应清空 score_inherited_from_id")
+	}
+
+	// 重测有效完成：score_inherited_from_id 清空为 NULL。
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, v2.ID); err != nil {
+		t.Fatalf("再次重测入队失败: %v", err)
+	}
+	e.runAll(t)
+	completed := e.reloadSubmission(t, v2.ID)
+	if completed.TestStatus != model.TestStatusPassed || completed.AutoScore != 30 ||
+		completed.RunSeq != 3 || completed.ValidRunSeq == nil || *completed.ValidRunSeq != 3 {
+		t.Fatalf("重测有效终态结果不正确: %+v", completed)
+	}
+	if completed.ScoreInheritedFromID != nil {
+		t.Fatalf("有效重测完成后应清空 score_inherited_from_id，实际 %d", *completed.ScoreInheritedFromID)
+	}
+}
+
+// TestIncrementalConcurrentSubmitAndRunJudge 验证暂停 Worker 时 Submit(base=v1) 与 RunJudge(v1)
+// 严格串行无死锁：先入队则 Submit 返 40909；先继承则 RunJudge 正常后入队。
+func TestIncrementalConcurrentSubmitAndRunJudge(t *testing.T) {
+	t.Run("RunJudge先入队则Submit返40909", func(t *testing.T) {
+		e := newJudgeEnv(t)
+		exp := e.offlineExperiment(t)
+		base := e.submitOffline(t, exp.ID, tenTablesCSV())
+		if _, err := e.svc.RunJudge(e.ctx, e.userID, false, base.ID); err != nil {
+			t.Fatal(err)
+		}
+		e.runAll(t)
+
+		sqlDB, err := e.db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdTx, err := sqlDB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holdTx.Rollback() }()
+		if _, err := holdTx.Exec("SELECT id FROM experiments WHERE id = $1 FOR UPDATE", exp.ID); err != nil {
+			t.Fatalf("持有实验行锁失败: %v", err)
+		}
+
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nconcurrent report", "new.pdf")
+		wait, cleanup := e.signalOnExperimentLock(t)
+		defer cleanup()
+		result := make(chan error, 1)
+		go func() {
+			_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
+			result <- err
+		}()
+		wait()
+
+		// 在 Submit 等待实验行锁时先由 RunJudge 把基准入队。
+		if _, err := e.svc.RunJudge(e.ctx, e.userID, false, base.ID); err != nil {
+			t.Fatalf("RunJudge 应先成功入队: %v", err)
+		}
+		if queued := e.reloadSubmission(t, base.ID); queued.TestStatus != model.TestStatusQueued ||
+			queued.RunSeq != 2 {
+			t.Fatalf("基准应已排队: %+v", queued)
+		}
+		if _, err := holdTx.Exec("COMMIT"); err != nil {
+			t.Fatalf("释放实验行锁失败: %v", err)
+		}
+		select {
+		case err := <-result:
+			appErr := asAppError(t, err, response.CodeJudgeBusy)
+			if !strings.Contains(appErr.Message, "排队或评测中") {
+				t.Fatalf("在途基准应提示等待评测完成: %q", appErr.Message)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("并发场景发生死锁：Submit 未在锁释放后返回")
+		}
+		if got := e.countSubmissions(t, e.groupID); got != 1 {
+			t.Fatalf("40909 时不得写入新提交，实际 %d", got)
+		}
+		e.assertNoTempFiles(t)
+	})
+
+	t.Run("Submit先继承RunJudge后入队", func(t *testing.T) {
+		e := newJudgeEnv(t)
+		exp := e.offlineExperiment(t)
+		base := e.submitOffline(t, exp.ID, tenTablesCSV())
+		if _, err := e.svc.RunJudge(e.ctx, e.userID, false, base.ID); err != nil {
+			t.Fatal(err)
+		}
+		e.runAll(t)
+
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\ninherit first", "new.pdf")
+		v2, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, up)
+		if err != nil {
+			t.Fatalf("Submit 先执行应成功继承: %v", err)
+		}
+		if v2.ScoreInheritedFromID == nil || *v2.ScoreInheritedFromID != base.ID || v2.RunSeq != 1 {
+			t.Fatalf("v2 应继承 base: %+v", v2)
+		}
+		if _, err := e.svc.RunJudge(e.ctx, e.userID, false, base.ID); err != nil {
+			t.Fatalf("随后 RunJudge 应可入队: %v", err)
+		}
+		baseAfter := e.reloadSubmission(t, base.ID)
+		if baseAfter.TestStatus != model.TestStatusQueued || baseAfter.RunSeq != 2 {
+			t.Fatalf("基准应进入排队: %+v", baseAfter)
+		}
+		v2After := e.reloadSubmission(t, v2.ID)
+		if v2After.ScoreInheritedFromID == nil || *v2After.ScoreInheritedFromID != base.ID ||
+			v2After.TestStatus != model.TestStatusPassed || v2After.RunSeq != 1 {
+			t.Fatalf("v2 继承快照不应受基准后续入队影响: %+v", v2After)
+		}
+	})
+}
+
+// TestIncrementalSubmitInheritsLatestScoreAfterRetest 验证重测在 Submit 取得实验行锁前完成时，
+// Submit 继承锁内最新成绩而非事务外预读的过期 basePre。
+func TestIncrementalSubmitInheritsLatestScoreAfterRetest(t *testing.T) {
+	e := newJudgeEnv(t)
+	exp := e.offlineExperiment(t)
+	e.seedStaticClickHouseEnv(t)
+	fake := newFakeClickHouse(t)
+	e.useFakeClickHouse(t, fake)
+	var cnt atomic.Value
+	cnt.Store("0")
+	fake.setHandler(func(sql string) (int, string) {
+		if strings.Contains(sql, "SELECT 1 AS ok") {
+			return 200, `{"ok":1}`
+		}
+		return 200, `{"cnt":"` + cnt.Load().(string) + `"}`
+	})
+
+	base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.onlineBaseUpload(t))
+	if err != nil {
+		t.Fatalf("在线基准提交失败: %v", err)
+	}
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, base.ID); err != nil {
+		t.Fatalf("基准入队失败: %v", err)
+	}
+	e.runAll(t)
+	baseRow := e.reloadSubmission(t, base.ID)
+	if baseRow.TestStatus == model.TestStatusPassed || baseRow.AutoScore != 10 {
+		t.Fatalf("基准初始应仅得水印分 10，实际 %s/%.0f", baseRow.TestStatus, baseRow.AutoScore)
+	}
+
+	sqlDB, err := e.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdTx, err := sqlDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holdTx.Rollback() }()
+	if _, err := holdTx.Exec("SELECT id FROM experiments WHERE id = $1 FOR UPDATE", exp.ID); err != nil {
+		t.Fatalf("持有实验行锁失败: %v", err)
+	}
+
+	up := e.incrementalUpload(base.ID)
+	e.attachReport(t, up, "%PDF-1.5\nlatest score", "new.pdf")
+	wait, cleanup := e.signalOnExperimentLock(t)
+	defer cleanup()
+	result := make(chan error, 1)
+	var v2 *SubmissionDTO
+	go func() {
+		dto, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
+		v2 = dto
+		result <- err
+	}()
+	wait()
+
+	// 事务外预读 basePre 已完成（旧分 10）；此刻把基准重测为 30 分再释放实验行锁。
+	cnt.Store("10")
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, base.ID); err != nil {
+		t.Fatalf("重测入队失败: %v", err)
+	}
+	e.runAll(t)
+	retested := e.reloadSubmission(t, base.ID)
+	if retested.TestStatus != model.TestStatusPassed || retested.AutoScore != 30 ||
+		retested.RunSeq != 2 || retested.ValidRunSeq == nil || *retested.ValidRunSeq != 2 {
+		t.Fatalf("锁外重测应更新为 30 分: %+v", retested)
+	}
+	if _, err := holdTx.Exec("COMMIT"); err != nil {
+		t.Fatalf("释放实验行锁失败: %v", err)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("锁内应继承最新成绩并成功: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Submit 在锁释放后未返回")
+	}
+	if v2 == nil {
+		t.Fatal("缺少增量提交响应")
+	}
+	if v2.AutoScore != 30 || v2.ScoreInheritedFromID == nil || *v2.ScoreInheritedFromID != base.ID ||
+		v2.TestStatus != model.TestStatusPassed || v2.RunSeq != 1 ||
+		v2.ValidRunSeq == nil || *v2.ValidRunSeq != 1 {
+		t.Fatalf("应继承锁内最新成绩 30 而非过期 basePre 10: %+v", v2)
+	}
+	total := 0.0
+	for _, item := range v2.ValidationResults {
+		total += item.Awarded
+	}
+	if total != 30 {
+		t.Fatalf("应继承最新完整评测明细（合计 30），实际 %.0f %+v", total, v2.ValidationResults)
+	}
+	if stored := e.reloadSubmission(t, v2.ID); stored.ScoreInheritedFromID == nil ||
+		*stored.ScoreInheritedFromID != base.ID || stored.AutoScore != 30 {
+		t.Fatalf("落库继承字段不正确: %+v", stored)
+	}
+}
+
+// TestDiffSubmissionChangesOrdering 验证增量改动字段固定顺序、离线 CSV 槽位按字典序排序，
+// 纯人工不统计模式/水印/凭据/CSV 维度。
+func TestDiffSubmissionChangesOrdering(t *testing.T) {
+	changed, eval := diffSubmissionChanges(nil, &SubmissionSpecDTO{}, model.EvalModeOffline, &SubmissionUpload{})
+	if len(changed) != 0 || !eval {
+		t.Fatalf("全新提交应返回空改动与 evalChanged=true: %v/%v", changed, eval)
+	}
+
+	base := &model.Submission{UsedEvalMode: model.EvalModeOffline}
+	up := &SubmissionUpload{
+		Report: &filestore.Saved{Size: 1}, Code: &filestore.Saved{Size: 1},
+		Watermark: &filestore.Saved{Size: 1},
+		OfflineCSV: map[string]*filestore.Saved{
+			"zeta":  {Size: 1},
+			"alpha": {Size: 1},
+		},
+	}
+	changed, eval = diffSubmissionChanges(base, &SubmissionSpecDTO{}, model.EvalModeOffline, up)
+	want := []string{"report", "code", "watermark", "csv:alpha", "csv:zeta"}
+	if !eval || len(changed) != len(want) {
+		t.Fatalf("离线混合改动不正确: %v (eval=%v)", changed, eval)
+	}
+	for i := range want {
+		if changed[i] != want[i] {
+			t.Fatalf("改动字段顺序不正确: got=%v want=%v", changed, want)
+		}
+	}
+
+	onlineUp := &SubmissionUpload{
+		Report: &filestore.Saved{Size: 1}, Watermark: &filestore.Saved{Size: 1},
+		CHAuthProvided: true, CHDatabase: "db", CHUsername: "user",
+	}
+	changed, eval = diffSubmissionChanges(base, &SubmissionSpecDTO{}, model.EvalModeOnline, onlineUp)
+	wantOnline := []string{"report", "mode", "watermark", "ch_auth"}
+	if !eval || len(changed) != len(wantOnline) {
+		t.Fatalf("在线切换改动不正确: %v (eval=%v)", changed, eval)
+	}
+	for i := range wantOnline {
+		if changed[i] != wantOnline[i] {
+			t.Fatalf("在线改动顺序不正确: got=%v want=%v", changed, wantOnline)
+		}
+	}
+
+	pureUp := &SubmissionUpload{Report: &filestore.Saved{Size: 1}, Watermark: &filestore.Saved{Size: 1},
+		OfflineCSV: map[string]*filestore.Saved{"alpha": {Size: 1}}}
+	changed, eval = diffSubmissionChanges(base, &SubmissionSpecDTO{PureManual: true}, model.EvalModeOffline, pureUp)
+	if eval || len(changed) != 1 || changed[0] != "report" {
+		t.Fatalf("纯人工只应统计报告/源码改动: %v (eval=%v)", changed, eval)
+	}
+}
+
+// TestIncrementalSubmitConcurrentRuleChanges 验证事务外预解析后并发切换纯人工、改为不支持模式、
+// 新增已存在旧文件的槽位时，锁内复核返回 40903 且不持锁读取文件。
+func TestIncrementalSubmitConcurrentRuleChanges(t *testing.T) {
+	t.Run("并发切换纯人工", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		sqlDB, err := e.db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdTx, err := sqlDB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holdTx.Rollback() }()
+		if _, err := holdTx.Exec("SELECT id FROM experiments WHERE id = $1 FOR UPDATE", exp.ID); err != nil {
+			t.Fatal(err)
+		}
+		up := e.upload(t)
+		wait, cleanup := e.signalOnExperimentLock(t)
+		defer cleanup()
+		result := make(chan error, 1)
+		go func() {
+			_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
+			result <- err
+		}()
+		wait()
+		if _, err := holdTx.Exec("UPDATE experiments SET test_unit_id = NULL, auto_max_score = 0 WHERE id = $1",
+			exp.ID); err != nil {
+			t.Fatalf("并发切换纯人工失败: %v", err)
+		}
+		if _, err := holdTx.Exec("COMMIT"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-result:
+			appErr := asAppError(t, err, response.CodeOwnershipConflict)
+			if !strings.Contains(appErr.Message, "实验评测模式已变更") {
+				t.Fatalf("应返回 40903 模式变更提示，实际 %q", appErr.Message)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("并发纯人工切换后 Submit 未返回")
+		}
+		if got := e.countSubmissions(t, e.groupID); got != 0 {
+			t.Fatalf("模式变更失败不得写入提交，实际 %d", got)
+		}
+		e.assertNoTempFiles(t)
+	})
+
+	t.Run("并发改为不支持模式", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		sqlDB, err := e.db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdTx, err := sqlDB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holdTx.Rollback() }()
+		if _, err := holdTx.Exec("SELECT id FROM experiments WHERE id = $1 FOR UPDATE", exp.ID); err != nil {
+			t.Fatal(err)
+		}
+		up := e.upload(t)
+		wait, cleanup := e.signalOnExperimentLock(t)
+		defer cleanup()
+		result := make(chan error, 1)
+		go func() {
+			_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
+			result <- err
+		}()
+		wait()
+		if _, err := holdTx.Exec("UPDATE experiments SET eval_mode = 'ONLINE' WHERE id = $1", exp.ID); err != nil {
+			t.Fatalf("并发切换评测模式失败: %v", err)
+		}
+		if _, err := holdTx.Exec("COMMIT"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-result:
+			appErr := asAppError(t, err, response.CodeOwnershipConflict)
+			if !strings.Contains(appErr.Message, "实验评测模式已变更") {
+				t.Fatalf("应返回 40903 模式变更提示，实际 %q", appErr.Message)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("并发模式切换后 Submit 未返回")
+		}
+		if got := e.countSubmissions(t, e.groupID); got != 0 {
+			t.Fatalf("模式不支持失败不得写入提交，实际 %d", got)
+		}
+		e.assertNoTempFiles(t)
+	})
+
+	t.Run("并发新增已存在旧文件槽位", func(t *testing.T) {
+		e := newSubmissionEnv(t)
+		exp := e.offlineExperiment(t)
+		base, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 基准离线文件里预先存在同名槽位文件，但当前规则未声明该槽位。
+		baseRow := e.reloadSubmission(t, base.ID)
+		baseRow.OfflineFiles["extra_summary"] = model.OfflineFile{
+			Path: filepath.Join("submissions", strconv.FormatInt(exp.ID, 10),
+				strconv.FormatInt(e.groupID, 10), strconv.FormatInt(base.ID, 10), "csv_extra_summary.csv"),
+			Filename: "extra.csv", Size: 321,
+		}
+		rawFiles, err := json.Marshal(baseRow.OfflineFiles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.Exec("UPDATE submissions SET offline_files = ?::jsonb WHERE id = ?",
+			string(rawFiles), base.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		sqlDB, err := e.db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		holdTx, err := sqlDB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holdTx.Rollback() }()
+		if _, err := holdTx.Exec("SELECT id FROM experiments WHERE id = $1 FOR UPDATE", exp.ID); err != nil {
+			t.Fatal(err)
+		}
+		up := e.incrementalUpload(base.ID)
+		e.attachReport(t, up, "%PDF-1.5\nconcurrent slot", "new.pdf")
+		wait, cleanup := e.signalOnExperimentLock(t)
+		defer cleanup()
+		result := make(chan error, 1)
+		go func() {
+			_, err := e.subs.Submit(context.Background(), e.userID, exp.ID, e.groupID, up)
+			result <- err
+		}()
+		wait()
+		// 预解析完成后规则新增 required 槽位 extra_summary（基准存在同名旧文件但未被预解析）。
+		updated := rulePayload(20)
+		updated.OfflineSlotsAndRules.Slots = append(updated.OfflineSlotsAndRules.Slots, judge.OfflineSlot{
+			SlotKey: "extra_summary", Filename: "extra.csv", TableName: "extra_summary",
+			Required: true, MaxRows: 500,
+			Columns: []judge.OfflineColumn{{Name: "table_name", Type: "TEXT", Required: true}},
+		})
+		offlineRaw, err := json.Marshal(updated.OfflineSlotsAndRules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.Exec("UPDATE test_units SET offline_slots_and_rules = ?::jsonb, version = version + 1 WHERE id = ?",
+			string(offlineRaw), *exp.TestUnitID).Error; err != nil {
+			t.Fatalf("并发新增规则槽位失败: %v", err)
+		}
+		if _, err := holdTx.Exec("COMMIT"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-result:
+			appErr := asAppError(t, err, response.CodeOwnershipConflict)
+			if !strings.Contains(appErr.Message, "评测规则已更新") {
+				t.Fatalf("应返回 40903 规则更新提示，实际 %q", appErr.Message)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("并发新增槽位后 Submit 未返回")
+		}
+		if got := e.countSubmissions(t, e.groupID); got != 1 {
+			t.Fatalf("规则并发变化失败不得写入新提交，实际 %d", got)
+		}
+		e.assertNoTempFiles(t)
+	})
+}

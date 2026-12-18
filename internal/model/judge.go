@@ -72,45 +72,48 @@ type MemberAdjustment struct {
 
 // Submission 是学生的一次独立提交；评测与批阅字段按文档口径分列。
 type Submission struct {
-	ID                  int64                       `gorm:"column:id;primaryKey"`
-	ExperimentID        int64                       `gorm:"column:experiment_id"`
-	GroupID             int64                       `gorm:"column:group_id"`
-	SubmitterID         int64                       `gorm:"column:submitter_id"`
-	UsedEvalMode        string                      `gorm:"column:used_eval_mode"`
-	IsFinal             bool                        `gorm:"column:is_final"`
-	FinalManualSelected bool                        `gorm:"column:final_manual_selected"`
-	ReportPath          string                      `gorm:"column:report_path"`
-	ReportFilename      string                      `gorm:"column:report_filename"`
-	CodePath            string                      `gorm:"column:code_path"`
-	CodeFilename        string                      `gorm:"column:code_filename"`
-	WatermarkPath       string                      `gorm:"column:watermark_path"`
-	OfflineFiles        map[string]OfflineFile      `gorm:"column:offline_files;type:jsonb;serializer:json"`
-	CHAuthParamsEnc     string                      `gorm:"column:ch_auth_params_enc"`
-	TestUnitID          *int64                      `gorm:"column:test_unit_id"`
-	TestUnitVersion     *int                        `gorm:"column:test_unit_version"`
-	WatermarkSnapshot   []string                    `gorm:"column:watermark_snapshot;type:jsonb;serializer:json"`
-	RunSeq              int                         `gorm:"column:run_seq"`
-	TestStatus          string                      `gorm:"column:test_status"`
-	QueuedAt            *time.Time                  `gorm:"column:queued_at"`
-	StartedAt           *time.Time                  `gorm:"column:started_at"`
-	JudgedAt            *time.Time                  `gorm:"column:judged_at"`
-	ValidRunSeq         *int                        `gorm:"column:valid_run_seq"`
-	ValidJudgedAt       *time.Time                  `gorm:"column:valid_judged_at"`
-	LastError           string                      `gorm:"column:last_error"`
-	AutoScore           float64                     `gorm:"column:auto_score"`
-	ValidationResults   []judge.CheckResultItem     `gorm:"column:validation_results;type:jsonb;serializer:json"`
-	GradedAutoScore     *float64                    `gorm:"column:graded_auto_score"`
-	GradedRunSeq        *int                        `gorm:"column:graded_run_seq"`
-	GradedResults       []judge.CheckResultItem     `gorm:"column:graded_results_snapshot;type:jsonb;serializer:json"`
-	ManualScore         *float64                    `gorm:"column:manual_score"`
-	BonusScore          float64                     `gorm:"column:bonus_score"`
-	ReviewComment       string                      `gorm:"column:review_comment"`
-	ReviewerID          *int64                      `gorm:"column:reviewer_id"`
-	ReviewedAt          *time.Time                  `gorm:"column:reviewed_at"`
-	MemberSnapshot      []MemberSnapshot            `gorm:"column:member_snapshot;type:jsonb;serializer:json"`
-	MemberAdjustments   map[string]MemberAdjustment `gorm:"column:member_adjustments;type:jsonb;serializer:json"`
-	CreatedAt           time.Time                   `gorm:"column:created_at"`
-	UpdatedAt           time.Time                   `gorm:"column:updated_at"`
+	ID                   int64                       `gorm:"column:id;primaryKey"`
+	ExperimentID         int64                       `gorm:"column:experiment_id"`
+	GroupID              int64                       `gorm:"column:group_id"`
+	SubmitterID          int64                       `gorm:"column:submitter_id"`
+	UsedEvalMode         string                      `gorm:"column:used_eval_mode"`
+	BaseSubmissionID     *int64                      `gorm:"column:base_submission_id"`
+	ChangedFields        []string                    `gorm:"column:changed_fields;type:jsonb;serializer:json"`
+	IsFinal              bool                        `gorm:"column:is_final"`
+	FinalManualSelected  bool                        `gorm:"column:final_manual_selected"`
+	ReportPath           string                      `gorm:"column:report_path"`
+	ReportFilename       string                      `gorm:"column:report_filename"`
+	CodePath             string                      `gorm:"column:code_path"`
+	CodeFilename         string                      `gorm:"column:code_filename"`
+	WatermarkPath        string                      `gorm:"column:watermark_path"`
+	OfflineFiles         map[string]OfflineFile      `gorm:"column:offline_files;type:jsonb;serializer:json"`
+	CHAuthParamsEnc      string                      `gorm:"column:ch_auth_params_enc"`
+	TestUnitID           *int64                      `gorm:"column:test_unit_id"`
+	TestUnitVersion      *int                        `gorm:"column:test_unit_version"`
+	WatermarkSnapshot    []string                    `gorm:"column:watermark_snapshot;type:jsonb;serializer:json"`
+	RunSeq               int                         `gorm:"column:run_seq"`
+	TestStatus           string                      `gorm:"column:test_status"`
+	QueuedAt             *time.Time                  `gorm:"column:queued_at"`
+	StartedAt            *time.Time                  `gorm:"column:started_at"`
+	JudgedAt             *time.Time                  `gorm:"column:judged_at"`
+	ValidRunSeq          *int                        `gorm:"column:valid_run_seq"`
+	ValidJudgedAt        *time.Time                  `gorm:"column:valid_judged_at"`
+	LastError            string                      `gorm:"column:last_error"`
+	AutoScore            float64                     `gorm:"column:auto_score"`
+	ScoreInheritedFromID *int64                      `gorm:"column:score_inherited_from_id"`
+	ValidationResults    []judge.CheckResultItem     `gorm:"column:validation_results;type:jsonb;serializer:json"`
+	GradedAutoScore      *float64                    `gorm:"column:graded_auto_score"`
+	GradedRunSeq         *int                        `gorm:"column:graded_run_seq"`
+	GradedResults        []judge.CheckResultItem     `gorm:"column:graded_results_snapshot;type:jsonb;serializer:json"`
+	ManualScore          *float64                    `gorm:"column:manual_score"`
+	BonusScore           float64                     `gorm:"column:bonus_score"`
+	ReviewComment        string                      `gorm:"column:review_comment"`
+	ReviewerID           *int64                      `gorm:"column:reviewer_id"`
+	ReviewedAt           *time.Time                  `gorm:"column:reviewed_at"`
+	MemberSnapshot       []MemberSnapshot            `gorm:"column:member_snapshot;type:jsonb;serializer:json"`
+	MemberAdjustments    map[string]MemberAdjustment `gorm:"column:member_adjustments;type:jsonb;serializer:json"`
+	CreatedAt            time.Time                   `gorm:"column:created_at"`
+	UpdatedAt            time.Time                   `gorm:"column:updated_at"`
 }
 
 // TableName 显式绑定表名。
@@ -120,6 +123,9 @@ func (Submission) TableName() string { return "submissions" }
 func (s *Submission) BeforeSave(*gorm.DB) error {
 	if s.OfflineFiles == nil {
 		s.OfflineFiles = map[string]OfflineFile{}
+	}
+	if s.ChangedFields == nil {
+		s.ChangedFields = []string{}
 	}
 	if s.ValidationResults == nil {
 		s.ValidationResults = []judge.CheckResultItem{}

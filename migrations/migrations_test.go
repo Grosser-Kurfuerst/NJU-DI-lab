@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -294,5 +295,167 @@ func TestUpgradeFrom0003AddsJudgeSchema(t *testing.T) {
 	}
 	if err := Run(ctx, db); err != nil {
 		t.Fatalf("重复执行 0004 迁移应幂等: %v", err)
+	}
+}
+
+// TestUpgradeFrom0004AddsIncrementalSchema 验证带数据的 0004 库升级到 0005 后历史数据保留、
+// 3 列默认值正确且 4 条 CHECK 与外键约束均生效，重复执行迁移幂等。
+func TestUpgradeFrom0004AddsIncrementalSchema(t *testing.T) {
+	dsn := os.Getenv("DB_DSN")
+	if dsn == "" {
+		t.Fatal("DB_DSN 未设置：迁移升级测试需要真实 PostgreSQL 16")
+	}
+	ctx := context.Background()
+	baseCfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := fmt.Sprintf("test_mig5_%d", time.Now().UnixNano())
+	adminDB := stdlib.OpenDB(*baseCfg)
+	if _, err := adminDB.ExecContext(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = adminDB.ExecContext(context.Background(),
+			"DROP SCHEMA IF EXISTS "+pgx.Identifier{schema}.Sanitize()+" CASCADE")
+		adminDB.Close()
+	})
+
+	cfg := baseCfg.Copy()
+	cfg.RuntimeParams["search_path"] = schema
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	db := stdlib.OpenDB(*cfg)
+	defer db.Close()
+
+	before := []string{
+		"0001_phase1_auth_and_groups.sql",
+		"0002_phase2_experiments.sql",
+		"0003_phase3_environments.sql",
+		"0004_phase4_5_judge_and_review.sql",
+	}
+	for _, name := range before {
+		body, err := files.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, string(body)); err != nil {
+			t.Fatalf("执行 %s 失败: %v", name, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		version VARCHAR(64) PRIMARY KEY,
+		applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range before {
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, stmt := range []string{
+		`INSERT INTO course_roster (student_id, real_name) VALUES ('1001', '张三')`,
+		`INSERT INTO users (student_id, real_name, username, password_hash) VALUES ('1001', '张三', '小张', 'hash')`,
+		`INSERT INTO lab_groups (group_no, name, leader_id) VALUES (1, '第一组', 1)`,
+		`INSERT INTO lab_group_members (group_id, user_id) VALUES (1, 1)`,
+		`INSERT INTO experiments (category, title, eval_mode, auto_max_score, manual_max_score)
+			VALUES ('阶段四', '增量测试实验', 'BOTH', 30, 40)`,
+		`INSERT INTO submissions (experiment_id, group_id, submitter_id, used_eval_mode)
+			VALUES (1, 1, 1, 'OFFLINE')`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("灌入 0004 数据失败: %v (%s)", err, stmt)
+		}
+	}
+
+	if err := Run(ctx, db); err != nil {
+		t.Fatalf("升级到 0005 失败: %v", err)
+	}
+
+	// 历史 0004 行自动获得安全默认值。
+	var (
+		baseID      *int64
+		changedText string
+		inheritedID *int64
+	)
+	if err := db.QueryRowContext(ctx, `SELECT base_submission_id, changed_fields::text, score_inherited_from_id
+		FROM submissions WHERE id = 1`).Scan(&baseID, &changedText, &inheritedID); err != nil {
+		t.Fatalf("读取历史提交失败: %v", err)
+	}
+	if baseID != nil || changedText != "[]" || inheritedID != nil {
+		t.Fatalf("历史提交默认值不正确: base=%v changed=%s inherited=%v", baseID, changedText, inheritedID)
+	}
+
+	insertSub := func(columns, values string, args ...any) (int64, error) {
+		var id int64
+		query := `INSERT INTO submissions
+			(experiment_id, group_id, submitter_id, used_eval_mode` + columns + `)
+			VALUES (1, 1, 1, 'OFFLINE'` + values + `) RETURNING id`
+		err := db.QueryRowContext(ctx, query, args...).Scan(&id)
+		return id, err
+	}
+
+	// 合法增量继承提交。
+	var v2ID int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO submissions
+		(experiment_id, group_id, submitter_id, used_eval_mode, base_submission_id,
+		 changed_fields, test_status, run_seq, valid_run_seq, score_inherited_from_id)
+		VALUES (1, 1, 1, 'OFFLINE', 1, '["report"]'::jsonb, 'PASSED', 1, 1, 1) RETURNING id`).Scan(&v2ID); err != nil {
+		t.Fatalf("合法增量提交应写入成功: %v", err)
+	}
+	var storedBase *int64
+	var storedInherited *int64
+	if err := db.QueryRowContext(ctx, `SELECT base_submission_id, score_inherited_from_id FROM submissions WHERE id = $1`,
+		v2ID).Scan(&storedBase, &storedInherited); err != nil {
+		t.Fatal(err)
+	}
+	if storedBase == nil || *storedBase != 1 || storedInherited == nil || *storedInherited != 1 {
+		t.Fatalf("增量提交列值不正确: base=%v inherited=%v", storedBase, storedInherited)
+	}
+
+	// 自引用基准被拒绝。
+	if _, err := db.ExecContext(ctx, `UPDATE submissions SET base_submission_id = id WHERE id = 1`); err == nil ||
+		!strings.Contains(err.Error(), "chk_submissions_base_not_self") {
+		t.Fatalf("base_submission_id 自引用应被拒绝，实际 %v", err)
+	}
+	// 自引用继承来源被拒绝。
+	if _, err := db.ExecContext(ctx, `UPDATE submissions SET score_inherited_from_id = id WHERE id = $1`, v2ID); err == nil ||
+		!strings.Contains(err.Error(), "chk_submissions_inherited_not_self") {
+		t.Fatalf("score_inherited_from_id 自引用应被拒绝，实际 %v", err)
+	}
+	// 全新提交不得设置继承来源（即使有 valid_run_seq）。
+	if _, err := insertSub(", score_inherited_from_id, valid_run_seq, test_status",
+		", $1, 1, 'PASSED'", 1); err == nil ||
+		!strings.Contains(err.Error(), "chk_submissions_inherited_requires_valid") {
+		t.Fatalf("全新提交设置 score_inherited_from_id 应被拒绝，实际 %v", err)
+	}
+	// 增量提交无有效分却设置继承来源被拒绝。
+	if _, err := insertSub(", base_submission_id, changed_fields, score_inherited_from_id",
+		", 1, '[\"report\"]'::jsonb, 1"); err == nil ||
+		!strings.Contains(err.Error(), "chk_submissions_inherited_requires_valid") {
+		t.Fatalf("无有效分却设置 score_inherited_from_id 应被拒绝，实际 %v", err)
+	}
+	// 增量提交空 changed_fields 被拒绝。
+	if _, err := insertSub(", base_submission_id, changed_fields", ", 1, '[]'::jsonb"); err == nil ||
+		!strings.Contains(err.Error(), "chk_submissions_changed_fields") {
+		t.Fatalf("增量提交空 changed_fields 应被拒绝，实际 %v", err)
+	}
+	// 全新提交非空 changed_fields 被拒绝。
+	if _, err := insertSub(", changed_fields", ", '[\"report\"]'::jsonb"); err == nil ||
+		!strings.Contains(err.Error(), "chk_submissions_changed_fields") {
+		t.Fatalf("全新提交非空 changed_fields 应被拒绝，实际 %v", err)
+	}
+	// changed_fields 非数组被拒绝。
+	if _, err := insertSub(", changed_fields", ", '{}'::jsonb"); err == nil ||
+		!strings.Contains(err.Error(), "chk_submissions_changed_fields") {
+		t.Fatalf("changed_fields 非数组应被拒绝，实际 %v", err)
+	}
+	// 删除被引用基准被外键拒绝。
+	if _, err := db.ExecContext(ctx, `DELETE FROM submissions WHERE id = 1`); err == nil {
+		t.Fatal("删除被增量提交引用的基准应被外键拒绝")
+	}
+	if err := Run(ctx, db); err != nil {
+		t.Fatalf("重复执行 0005 迁移应幂等: %v", err)
 	}
 }

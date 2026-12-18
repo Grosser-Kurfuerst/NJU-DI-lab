@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -73,6 +74,7 @@ func (s *SubmissionService) SubmissionAccess(ctx context.Context, experimentID i
 // Submit 执行双模提交：事务外一次性校验上传内容，事务内按最新规则复核动态条件、
 // 落盘、锁组并维护正式版；事务成功后不再执行任何可能失败的查询。
 // groupID 是上传前固定的目标小组，事务内只复核归属不切换小组。
+// 传入 base_submission_id 时以基准版本为基础增量生成独立新版本，满足条件可免重测继承客观分。
 func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, groupID int64, up *SubmissionUpload) (*SubmissionDTO, error) {
 	// 已发布文件会被重命名移出临时目录，残留临时文件在此统一清理。
 	defer up.CleanupTemps(s.store)
@@ -85,18 +87,30 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, gr
 	if spec == nil {
 		return nil, response.BadRequest("该实验尚未配置自动评测规则，暂不可提交")
 	}
-	mode, err := resolveSubmissionMode(spec, up.UsedEvalMode)
+	// 增量提交在解析上传内容前先读取基准版本，尽早拦截不存在/跨组/跨实验/在途基准。
+	var basePre *model.Submission
+	if up.BaseSubmissionID != nil {
+		basePre, err = s.loadBaseSubmission(s.db.WithContext(ctx), experimentID, groupID, *up.BaseSubmissionID, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rawMode := up.UsedEvalMode
+	if basePre != nil && rawMode == "" && !spec.PureManual {
+		rawMode = basePre.UsedEvalMode
+	}
+	mode, err := resolveSubmissionMode(spec, rawMode)
 	if err != nil {
 		return nil, err
 	}
-	// 事务外一次性校验并解析上传内容（每个 CSV 只完整解析一次）。
-	inspection, err := inspectUpload(spec, mode, up)
+	// 事务外一次性校验并解析上传内容（每个 CSV 只完整解析一次，含沿用基准版本的 CSV）。
+	inspection, err := s.inspectUpload(spec, mode, up, basePre)
 	if err != nil {
 		return nil, err
 	}
-	// 在线凭据仅在确实可能以在线模式入库时加密。
+	// 在线凭据仅在确实以在线模式入库且客户端提供了凭据字段时加密。
 	chEncrypted := ""
-	if !spec.PureManual && strings.TrimSpace(up.CHDatabase) != "" {
+	if !spec.PureManual && mode == model.EvalModeOnline && up.HasCHAuth() && strings.TrimSpace(up.CHDatabase) != "" {
 		if chEncrypted, err = s.encryptCHAuth(up); err != nil {
 			return nil, err
 		}
@@ -122,30 +136,17 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, gr
 			}
 			return err
 		}
-		currentSpec, err := submissionSpecTx(tx, &locked)
-		if err != nil {
-			return err
-		}
+		// 先复核开放状态，避免解引用草稿实验的 nil 规格。
 		if err := checkSubmissionOpen(&locked, time.Now()); err != nil {
 			return err
 		}
-		txMode, err := resolveSubmissionMode(currentSpec, up.UsedEvalMode)
+		currentSpec, currentUnit, err := loadSubmissionSpecTx(tx, &locked)
 		if err != nil {
 			return err
 		}
-		if txMode != mode {
-			// 实验评测模式在上传期间发生变更：凭据与文件组合已与新模式不匹配，要求重新提交。
+		if currentSpec.PureManual != spec.PureManual {
 			return response.Conflict(response.CodeOwnershipConflict, "实验评测模式已变更，请刷新后重新提交")
 		}
-		// 用最新规则复核上传内容；文件已在事务外解析，这里不再读文件。
-		if err := verifyUploadContent(inspection, currentSpec, txMode, up); err != nil {
-			return err
-		}
-		encrypted := ""
-		if txMode == model.EvalModeOnline && !currentSpec.PureManual {
-			encrypted = chEncrypted
-		}
-
 		// 锁定上传前固定的目标小组（全局锁序：experiments → lab_groups）。
 		var group model.LabGroup
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&group, groupID).Error; err != nil {
@@ -163,8 +164,44 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, gr
 		if stillMember == 0 {
 			return response.Conflict(response.CodeOwnershipConflict, "小组成员关系已变更，请刷新后重新提交")
 		}
-		// 在线模式必须存在有效 ClickHouse 端点；复用当前事务连接以免连接池饱和。
+		var base *model.Submission
+		if up.BaseSubmissionID != nil {
+			base, err = s.loadBaseSubmission(tx, experimentID, groupID, *up.BaseSubmissionID, true)
+			if err != nil {
+				return err
+			}
+		}
+		rawTxMode := up.UsedEvalMode
+		if base != nil && rawTxMode == "" && !currentSpec.PureManual {
+			rawTxMode = base.UsedEvalMode
+		}
+		txMode, err := resolveSubmissionMode(currentSpec, rawTxMode)
+		if err != nil || txMode != mode {
+			// 实验评测模式在上传期间发生变更：凭据与文件组合已与新模式不匹配，要求重新提交。
+			return response.Conflict(response.CodeOwnershipConflict, "实验评测模式已变更，请刷新后重新提交")
+		}
+		changed, evalChanged := diffSubmissionChanges(base, currentSpec, txMode, up)
+		if base != nil && len(changed) == 0 {
+			return response.BadRequest("未修改任何材料，请至少替换一项文件、凭据或评测模式")
+		}
+		// 用最新规则复核上传内容；文件已在事务外解析，这里不再读文件。
+		if err := verifyUploadContent(inspection, currentSpec, txMode, up, base); err != nil {
+			return err
+		}
+		encrypted := ""
 		if txMode == model.EvalModeOnline && !currentSpec.PureManual {
+			if needNewCHAuth(base, up) {
+				if chEncrypted == "" {
+					return response.BadRequest("在线评测必须填写 ClickHouse 数据库名与用户名")
+				}
+				encrypted = chEncrypted
+			} else {
+				encrypted = base.CHAuthParamsEnc
+			}
+		}
+		inheritScore := canInheritScore(base, &locked, currentUnit, currentSpec, &group, evalChanged)
+		// 在线模式非免重测继承时必须存在有效 ClickHouse 端点；复用事务连接以免连接池饱和。
+		if txMode == model.EvalModeOnline && !currentSpec.PureManual && !inheritScore {
 			if _, err := s.envs.ResolveClickHouseEndpointTx(tx, groupID); err != nil {
 				return err
 			}
@@ -178,15 +215,39 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, gr
 		created = model.Submission{
 			ExperimentID: experimentID, GroupID: groupID, SubmitterID: userID,
 			UsedEvalMode: txMode, TestStatus: model.TestStatusNotTested,
-			CHAuthParamsEnc: encrypted,
-			OfflineFiles:    map[string]model.OfflineFile{},
-			CreatedAt:       now, UpdatedAt: now,
+			CHAuthParamsEnc:  encrypted,
+			OfflineFiles:     map[string]model.OfflineFile{},
+			BaseSubmissionID: up.BaseSubmissionID,
+			ChangedFields:    changed,
+			CreatedAt:        now, UpdatedAt: now,
+		}
+		if inheritScore {
+			inheritedFrom := base.ID
+			if base.ScoreInheritedFromID != nil {
+				inheritedFrom = *base.ScoreInheritedFromID
+			}
+			unitID, unitVer := *base.TestUnitID, *base.TestUnitVersion
+			runSeq, validRunSeq := 1, 1
+			created.TestUnitID = &unitID
+			created.TestUnitVersion = &unitVer
+			created.WatermarkSnapshot = slices.Clone(base.WatermarkSnapshot)
+			created.RunSeq = runSeq
+			created.ValidRunSeq = &validRunSeq
+			created.TestStatus = base.TestStatus
+			created.QueuedAt = nil
+			created.StartedAt = nil
+			created.JudgedAt = base.JudgedAt
+			created.ValidJudgedAt = base.ValidJudgedAt
+			created.LastError = ""
+			created.AutoScore = base.AutoScore
+			created.ValidationResults = slices.Clone(base.ValidationResults)
+			created.ScoreInheritedFromID = &inheritedFrom
 		}
 		if err := tx.Create(&created).Error; err != nil {
 			return err
 		}
 		dir = filestore.SubmissionDir{ExpID: experimentID, GroupID: groupID, SubID: created.ID}
-		if published, err = s.publishSubmissionFiles(tx, dir, created.ID, txMode, currentSpec, up); err != nil {
+		if published, err = s.publishSubmissionFiles(tx, dir, created.ID, txMode, currentSpec, up, base); err != nil {
 			return err
 		}
 		if err := LockGroupTx(tx, groupID); err != nil {
@@ -219,6 +280,32 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, gr
 	dto := toSubmissionDTO(&created, submitter.RealName)
 	dto.MyFinalScore = myFinalScore
 	return &dto, nil
+}
+
+// loadBaseSubmission 读取增量更新的基准提交；lock 为真时在调用方事务内加行锁。
+func (s *SubmissionService) loadBaseSubmission(db *gorm.DB, experimentID, groupID, baseID int64,
+	lock bool) (*model.Submission, error) {
+	query := db
+	if lock {
+		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var base model.Submission
+	if err := query.First(&base, baseID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, response.NotFound("基准提交不存在")
+		}
+		return nil, err
+	}
+	if base.GroupID != groupID {
+		return nil, response.Forbidden("无权基于其他小组的提交更新")
+	}
+	if base.ExperimentID != experimentID {
+		return nil, response.BadRequest("基准提交不属于当前实验")
+	}
+	if base.TestStatus == model.TestStatusQueued || base.TestStatus == model.TestStatusTesting {
+		return nil, response.Conflict(response.CodeJudgeBusy, "基准提交正在排队或评测中，请等待本次评测完成后再更新")
+	}
+	return &base, nil
 }
 
 // SweepOrphans 清理滞留临时文件与无数据库引用的孤立提交目录。

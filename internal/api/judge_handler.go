@@ -108,23 +108,39 @@ func (h *JudgeHandler) consumeSubmissionPart(part *multipart.Part, up *service.S
 			return err
 		}
 		up.UsedEvalMode = strings.TrimSpace(value)
+	case "base_submission_id":
+		if up.BaseSubmissionID != nil {
+			return response.BadRequest("base_submission_id 重复")
+		}
+		value, err := readPartText(part, 32)
+		if err != nil {
+			return err
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || id <= 0 {
+			return response.BadRequest("base_submission_id 必须为正整数")
+		}
+		up.BaseSubmissionID = &id
 	case "ch_database":
 		value, err := readPartText(part, 256)
 		if err != nil {
 			return err
 		}
+		up.CHAuthProvided = true
 		up.CHDatabase = strings.TrimSpace(value)
 	case "ch_username":
 		value, err := readPartText(part, 256)
 		if err != nil {
 			return err
 		}
+		up.CHAuthProvided = true
 		up.CHUsername = strings.TrimSpace(value)
 	case "ch_password":
 		value, err := readPartText(part, 512)
 		if err != nil {
 			return err
 		}
+		up.CHAuthProvided = true
 		// 密码按用户输入的原始值保存，绝不做任何裁剪。
 		up.CHPassword = value
 	case "report":

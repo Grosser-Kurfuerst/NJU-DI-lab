@@ -328,7 +328,10 @@ func (q *JudgeQueue) WriteOutcome(ctx context.Context, out judge.Outcome) error 
 		patch.ValidRunSeq = &runSeq
 		patch.ValidJudgedAt = &now
 		patch.LastError = ""
-		fields = append(fields, "auto_score", "validation_results", "valid_run_seq", "valid_judged_at", "last_error")
+		// 重测产出有效终态后，当前成绩已不再沿用任何基准提交，显式清空来源。
+		patch.ScoreInheritedFromID = nil
+		fields = append(fields, "auto_score", "validation_results", "valid_run_seq", "valid_judged_at",
+			"last_error", "score_inherited_from_id")
 	}
 	return q.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var group model.LabGroup

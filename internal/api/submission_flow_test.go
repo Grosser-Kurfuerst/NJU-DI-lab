@@ -710,3 +710,351 @@ func TestSubmitPreservesClickHousePassword(t *testing.T) {
 		})
 	}
 }
+
+// orderedField 是保持顺序的 multipart 文本字段（用于验证重复字段）。
+type orderedField struct {
+	field string
+	value string
+}
+
+// submitMultipartOrdered 按给定顺序写入 multipart 字段，支持重复字段名。
+func (e *testEnv) submitMultipartOrdered(t *testing.T, path, token string, fields []orderedField,
+	files []submissionFile) (*httptest.ResponseRecorder, apiResp) {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for _, f := range fields {
+		if err := writer.WriteField(f.field, f.value); err != nil {
+			t.Fatalf("写入表单字段失败: %v", err)
+		}
+	}
+	for _, file := range files {
+		part, err := writer.CreateFormFile(file.field, file.name)
+		if err != nil {
+			t.Fatalf("创建文件字段失败: %v", err)
+		}
+		if _, err := part.Write(file.content); err != nil {
+			t.Fatalf("写入文件内容失败: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("关闭 multipart 失败: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	return rec, parseResp(t, rec)
+}
+
+// TestSubmitIncrementalBaseParsingAndCloneDownload 覆盖 base_submission_id 解析与重复/空值拦截、
+// 增量提交克隆离线文件与 tar.gz 源码下载、以及新 DTO 字段的向后兼容默认值。
+func TestSubmitIncrementalBaseParsingAndCloneDownload(t *testing.T) {
+	e := newTestEnv(t)
+	token, _ := seedStudentGroup(t, e, 1)
+	adminToken := e.login(t, seedAdminUser(t, e), "adminpass")
+	exp := e.seedBoundExperiment(t, adminToken, model.EvalModeBoth, 30)
+	submitPath := fmt.Sprintf("/api/experiments/%d/submit", exp.ID)
+
+	// 全量离线提交：验证新增字段默认值兼容既有客户端。
+	files := offlineSubmissionFiles()
+	for i := range files {
+		if files[i].field == "code" {
+			files[i].name = "源码.tar.gz"
+			files[i].content = []byte{0x1f, 0x8b, 0x08, 0x00, 't', 'a', 'r', '-', 'g', 'z'}
+		}
+	}
+	rec, resp := e.submitMultipart(t, submitPath, token,
+		map[string]string{"used_eval_mode": model.EvalModeOffline}, files)
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("基准离线提交失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var base service.SubmissionDTO
+	decodeData(t, resp, &base)
+	if base.BaseSubmissionID != nil || base.ScoreInheritedFromID != nil || base.HasCHAuth ||
+		base.ChangedFields == nil || len(base.ChangedFields) != 0 {
+		t.Fatalf("全量提交新增字段默认值不正确: %+v", base)
+	}
+	if strings.Contains(string(resp.Data), `"changed_fields":null`) ||
+		!strings.Contains(string(resp.Data), `"changed_fields":[]`) {
+		t.Fatalf("changed_fields 必须序列化为空数组: %s", string(resp.Data))
+	}
+
+	// 非法/空/重复 base_submission_id 一律 40001。
+	badCases := []struct {
+		name   string
+		fields []orderedField
+		want   string
+	}{
+		{"空串", []orderedField{{"used_eval_mode", model.EvalModeOffline}, {"base_submission_id", ""}}, "正整数"},
+		{"非数字", []orderedField{{"used_eval_mode", model.EvalModeOffline}, {"base_submission_id", "abc"}}, "正整数"},
+		{"零", []orderedField{{"used_eval_mode", model.EvalModeOffline}, {"base_submission_id", "0"}}, "正整数"},
+		{"负数", []orderedField{{"used_eval_mode", model.EvalModeOffline}, {"base_submission_id", "-3"}}, "正整数"},
+		{"重复", []orderedField{
+			{"used_eval_mode", model.EvalModeOffline},
+			{"base_submission_id", fmt.Sprintf("%d", base.ID)},
+			{"base_submission_id", fmt.Sprintf("%d", base.ID)},
+		}, "重复"},
+	}
+	for _, tc := range badCases {
+		t.Run("拦截-"+tc.name, func(t *testing.T) {
+			rec, resp := e.submitMultipartOrdered(t, submitPath, token, tc.fields, nil)
+			if rec.Code != http.StatusBadRequest || resp.Code != 40001 ||
+				!strings.Contains(resp.Message, tc.want) {
+				t.Fatalf("期望 400/40001 含 %q，得到 %d/%d %q", tc.want, rec.Code, resp.Code, resp.Message)
+			}
+		})
+	}
+
+	// 合法增量：仅替换报告，省略 used_eval_mode 时沿用基准离线模式。
+	incFiles := []submissionFile{
+		{field: "report", name: "新报告.pdf", content: []byte("%PDF-1.5\nincremental report")},
+	}
+	rec, resp = e.submitMultipart(t, submitPath, token,
+		map[string]string{"base_submission_id": fmt.Sprintf("%d", base.ID)}, incFiles)
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("增量提交失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var created service.SubmissionDTO
+	decodeData(t, resp, &created)
+	if created.BaseSubmissionID == nil || *created.BaseSubmissionID != base.ID {
+		t.Fatalf("base_submission_id 不正确: %+v", created)
+	}
+	if len(created.ChangedFields) != 1 || created.ChangedFields[0] != "report" {
+		t.Fatalf("changed_fields 不正确: %v", created.ChangedFields)
+	}
+	if created.UsedEvalMode != model.EvalModeOffline || created.TestStatus != model.TestStatusNotTested ||
+		created.ScoreInheritedFromID != nil || created.CodeFilename != "源码.tar.gz" ||
+		!created.HasWatermark || len(created.OfflineFiles) != 1 {
+		t.Fatalf("增量提交沿用字段不正确: %+v", created)
+	}
+	raw := string(resp.Data)
+	for _, leaked := range []string{"ch_auth_params_enc", `"ch_auth":`, "secret"} {
+		if strings.Contains(raw, leaked) {
+			t.Fatalf("提交响应不应包含凭据信息 %q: %s", leaked, raw)
+		}
+	}
+	if !strings.Contains(raw, `"has_ch_auth":false`) {
+		t.Fatalf("响应应包含 has_ch_auth 布尔字段: %s", raw)
+	}
+
+	// 克隆的 tar.gz 源码可下载且保留原文件名；新报告内容为新上传内容。
+	codeRec := e.binaryRequest(t, fmt.Sprintf("/api/submissions/%d/code", created.ID), token, nil)
+	if codeRec.Code != http.StatusOK || !bytes.Equal(codeRec.Body.Bytes(), files[1].content) {
+		t.Fatalf("克隆 tar.gz 源码应可下载且内容一致: %d", codeRec.Code)
+	}
+	cd := codeRec.Header().Get("Content-Disposition")
+	if !strings.Contains(cd, ".tar.gz") || !strings.Contains(cd, "%E6%BA%90%E7%A0%81") {
+		t.Fatalf("下载响应应保留原 tar.gz 文件名: %q", cd)
+	}
+	reportRec := e.binaryRequest(t, fmt.Sprintf("/api/submissions/%d/report", created.ID), token, nil)
+	if reportRec.Code != http.StatusOK || reportRec.Body.String() != "%PDF-1.5\nincremental report" {
+		t.Fatalf("增量报告下载内容不正确: %d %q", reportRec.Code, reportRec.Body.String())
+	}
+
+	// 未替换任何材料的空更新返回 40001。
+	rec, resp = e.submitMultipart(t, submitPath, token,
+		map[string]string{"base_submission_id": fmt.Sprintf("%d", base.ID)}, nil)
+	if rec.Code != http.StatusBadRequest || resp.Code != 40001 ||
+		!strings.Contains(resp.Message, "未修改任何材料") {
+		t.Fatalf("空更新应返回 400/40001，得到 %d/%d %q", rec.Code, resp.Code, resp.Message)
+	}
+	var count int64
+	if err := e.db.Model(&model.Submission{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("应仅有基准与成功增量两条提交，实际 %d", count)
+	}
+}
+
+// TestIncrementalHTTPOnlineCredentialsAndLeak 在 HTTP 层验证 CHAuthProvided 语义、
+// 复用/替换凭据与切换离线清空，并检查提交响应/历史/评测明细/批阅进度均不泄露凭据。
+func TestIncrementalHTTPOnlineCredentialsAndLeak(t *testing.T) {
+	e := newTestEnv(t)
+	token, group := seedStudentGroup(t, e, 1)
+	seedStaticClickHouseEnv(t, e, group.ID, 28123)
+	adminToken := e.login(t, seedAdminUser(t, e), "adminpass")
+	exp := e.seedBoundExperiment(t, adminToken, model.EvalModeBoth, 30)
+	submitPath := fmt.Sprintf("/api/experiments/%d/submit", exp.ID)
+	onlineFiles := []submissionFile{
+		{field: "report", name: "报告.pdf", content: []byte("%PDF-1.4\nonline report")},
+		{field: "code", name: "code.zip", content: []byte{'P', 'K', 3, 4, 9, 9}},
+		{field: "watermark", name: "wm.txt", content: []byte("wm-a\n")},
+	}
+
+	rec, resp := e.submitMultipart(t, submitPath, token, map[string]string{
+		"used_eval_mode": model.EvalModeOnline,
+		"ch_database":    "  di_lab  ",
+		"ch_username":    "  reader  ",
+		"ch_password":    "  Pass w0rd  ",
+	}, onlineFiles)
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("在线基准提交失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var base service.SubmissionDTO
+	decodeData(t, resp, &base)
+	if !base.HasCHAuth {
+		t.Fatal("在线基准应标记 has_ch_auth=true")
+	}
+	if strings.Contains(string(resp.Data), "ch_auth_params_enc") ||
+		strings.Contains(string(resp.Data), "Pass w0rd") ||
+		strings.Contains(string(resp.Data), "di_lab") ||
+		strings.Contains(string(resp.Data), "reader") {
+		t.Fatalf("在线提交响应泄露凭据信息: %s", string(resp.Data))
+	}
+	baseCred := e.decryptCHAuth(t, base.ID)
+	if baseCred.Database != "di_lab" || baseCred.Username != "reader" || baseCred.Password != "  Pass w0rd  " {
+		t.Fatalf("基准凭据规范化/原值保存不正确: %+v", baseCred)
+	}
+	var baseRow model.Submission
+	if err := e.db.First(&baseRow, base.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 增量在线提交不传 ch_*：复用基准密文且 ch_auth 不计入 changed_fields。
+	rec, resp = e.submitMultipart(t, submitPath, token, map[string]string{
+		"base_submission_id": fmt.Sprintf("%d", base.ID),
+		"used_eval_mode":     model.EvalModeOnline,
+	}, []submissionFile{{field: "report", name: "v2.pdf", content: []byte("%PDF-1.5\nv2")}})
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("在线增量复用凭据失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var reused service.SubmissionDTO
+	decodeData(t, resp, &reused)
+	if len(reused.ChangedFields) != 1 || reused.ChangedFields[0] != "report" || !reused.HasCHAuth {
+		t.Fatalf("复用凭据 changed_fields/has_ch_auth 不正确: %+v", reused)
+	}
+	var reusedRow model.Submission
+	if err := e.db.First(&reusedRow, reused.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if reusedRow.CHAuthParamsEnc != baseRow.CHAuthParamsEnc {
+		t.Fatal("未传 ch_* 应原样复用基准 ClickHouse 凭据密文")
+	}
+
+	// 显式传空凭据字段：CHAuthProvided 置真，必须 40001 且不得误判为复用。
+	beforeCount := int64(2)
+	emptyCases := []map[string]string{
+		{"base_submission_id": fmt.Sprintf("%d", base.ID), "used_eval_mode": model.EvalModeOnline, "ch_password": ""},
+		{"base_submission_id": fmt.Sprintf("%d", base.ID), "used_eval_mode": model.EvalModeOnline,
+			"ch_database": "", "ch_username": "reader", "ch_password": "x"},
+		{"base_submission_id": fmt.Sprintf("%d", base.ID), "used_eval_mode": model.EvalModeOnline,
+			"ch_database": "di_lab", "ch_username": "", "ch_password": "x"},
+	}
+	for i, fields := range emptyCases {
+		rec, resp := e.submitMultipart(t, submitPath, token, fields,
+			[]submissionFile{{field: "report", name: "empty.pdf", content: []byte("%PDF-1.5\nempty")}})
+		if rec.Code != http.StatusBadRequest || resp.Code != 40001 ||
+			!strings.Contains(resp.Message, "数据库名与用户名") {
+			t.Fatalf("空凭据场景 %d 应返回 400/40001，得到 %d/%d %q", i, rec.Code, resp.Code, resp.Message)
+		}
+	}
+	var count int64
+	if err := e.db.Model(&model.Submission{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != beforeCount {
+		t.Fatalf("空凭据失败不得新增提交，期望 %d 实际 %d", beforeCount, count)
+	}
+
+	// 合法 db/user + 空密码允许替换并按空密码保存。
+	rec, resp = e.submitMultipart(t, submitPath, token, map[string]string{
+		"base_submission_id": fmt.Sprintf("%d", base.ID),
+		"used_eval_mode":     model.EvalModeOnline,
+		"ch_database":        "di_lab",
+		"ch_username":        "reader",
+		"ch_password":        "",
+	}, []submissionFile{{field: "report", name: "empty-pass.pdf", content: []byte("%PDF-1.5\nempty-pass")}})
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("合法 db/user + 空密码应允许提交: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var emptyPassDTO service.SubmissionDTO
+	decodeData(t, resp, &emptyPassDTO)
+	if len(emptyPassDTO.ChangedFields) != 2 || emptyPassDTO.ChangedFields[0] != "report" ||
+		emptyPassDTO.ChangedFields[1] != "ch_auth" {
+		t.Fatalf("替换凭据 changed_fields 不正确: %v", emptyPassDTO.ChangedFields)
+	}
+	if cred := e.decryptCHAuth(t, emptyPassDTO.ID); cred.Password != "" {
+		t.Fatalf("空密码应按空字符串保存，实际 %q", cred.Password)
+	}
+
+	// 带前后空格的密码原值保存。
+	rec, resp = e.submitMultipart(t, submitPath, token, map[string]string{
+		"base_submission_id": fmt.Sprintf("%d", base.ID),
+		"used_eval_mode":     model.EvalModeOnline,
+		"ch_database":        "di_lab",
+		"ch_username":        "reader",
+		"ch_password":        "  Spaced Pass  ",
+	}, []submissionFile{{field: "report", name: "space.pdf", content: []byte("%PDF-1.5\nspace")}})
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("带空格密码应允许提交: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var spaceDTO service.SubmissionDTO
+	decodeData(t, resp, &spaceDTO)
+	if cred := e.decryptCHAuth(t, spaceDTO.ID); cred.Password != "  Spaced Pass  " {
+		t.Fatalf("密码前后空格必须保留: %q", cred.Password)
+	}
+	if strings.Contains(string(resp.Data), "Spaced Pass") {
+		t.Fatal("提交响应不得包含密码原文")
+	}
+
+	// 切换到 OFFLINE：不保留旧凭据。
+	rec, resp = e.submitMultipart(t, submitPath, token, map[string]string{
+		"base_submission_id": fmt.Sprintf("%d", base.ID),
+		"used_eval_mode":     model.EvalModeOffline,
+	}, []submissionFile{{
+		field: "csv_tables_summary", name: "tables_summary.csv",
+		content: []byte("table_name,row_count\npri_cust_contact_info,5\n"),
+	}})
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("在线增量切换离线失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var offlineDTO service.SubmissionDTO
+	decodeData(t, resp, &offlineDTO)
+	if offlineDTO.UsedEvalMode != model.EvalModeOffline || offlineDTO.HasCHAuth {
+		t.Fatalf("切换离线后不应保留凭据: %+v", offlineDTO)
+	}
+	var offlineRow model.Submission
+	if err := e.db.First(&offlineRow, offlineDTO.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if offlineRow.CHAuthParamsEnc != "" {
+		t.Fatalf("切换离线后凭据密文应为空，实际 %q", offlineRow.CHAuthParamsEnc)
+	}
+	if len(offlineRow.OfflineFiles) != 1 || offlineRow.OfflineFiles["tables_summary"].Path == "" {
+		t.Fatalf("切换离线应保存新上传 CSV: %+v", offlineRow.OfflineFiles)
+	}
+
+	// 不泄漏检查：提交历史、评测明细、批阅进度均不含凭据密文/明文。
+	for _, endpoint := range []struct {
+		name         string
+		path         string
+		token        string
+		expectCHAuth bool
+	}{
+		{"提交历史", fmt.Sprintf("/api/submissions/group?experiment_id=%d", exp.ID), token, true},
+		{"评测明细", fmt.Sprintf("/api/judge/result/%d", base.ID), token, false},
+		{"批阅进度", fmt.Sprintf("/api/admin/experiments/%d/submissions", exp.ID), adminToken, true},
+	} {
+		rec, resp := e.do(t, http.MethodGet, endpoint.path, endpoint.token, nil)
+		if rec.Code != http.StatusOK || resp.Code != 0 {
+			t.Fatalf("%s 读取失败: %d/%d %s", endpoint.name, rec.Code, resp.Code, resp.Message)
+		}
+		raw := string(resp.Data)
+		for _, leaked := range []string{"ch_auth_params_enc", "Pass w0rd", "di_lab", "reader", baseRow.CHAuthParamsEnc} {
+			if strings.Contains(raw, leaked) {
+				t.Fatalf("%s 泄露凭据信息 %q: %s", endpoint.name, leaked, raw)
+			}
+		}
+		if endpoint.expectCHAuth && !strings.Contains(raw, `"has_ch_auth":true`) {
+			t.Fatalf("%s 应包含 has_ch_auth 布尔字段: %s", endpoint.name, raw)
+		}
+		if !strings.Contains(raw, `"score_inherited_from_id"`) {
+			t.Fatalf("%s 应包含 score_inherited_from_id 字段: %s", endpoint.name, raw)
+		}
+	}
+}

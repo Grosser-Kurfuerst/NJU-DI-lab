@@ -15,32 +15,36 @@ import (
 
 // SubmissionDTO 是提交记录视图，永不含 ClickHouse 凭据密文。
 type SubmissionDTO struct {
-	ID                  int64                        `json:"id"`
-	ExperimentID        int64                        `json:"experiment_id"`
-	GroupID             int64                        `json:"group_id"`
-	SubmitterID         int64                        `json:"submitter_id"`
-	SubmitterName       string                       `json:"submitter_name"`
-	UsedEvalMode        string                       `json:"used_eval_mode"`
-	IsFinal             bool                         `json:"is_final"`
-	FinalManualSelected bool                         `json:"final_manual_selected"`
-	ReportFilename      string                       `json:"report_filename"`
-	CodeFilename        string                       `json:"code_filename"`
-	HasWatermark        bool                         `json:"has_watermark"`
-	OfflineFiles        map[string]model.OfflineFile `json:"offline_files"`
-	TestStatus          string                       `json:"test_status"`
-	RunSeq              int                          `json:"run_seq"`
-	ValidRunSeq         *int                         `json:"valid_run_seq"`
-	LastError           string                       `json:"last_error"`
-	AutoScore           float64                      `json:"auto_score"`
-	GradedAutoScore     *float64                     `json:"graded_auto_score"`
-	GradedRunSeq        *int                         `json:"graded_run_seq"`
-	ValidationResults   []judge.CheckResultItem      `json:"validation_results"`
-	ManualScore         *float64                     `json:"manual_score"`
-	BonusScore          float64                      `json:"bonus_score"`
-	ReviewComment       string                       `json:"review_comment"`
-	ReviewedAt          *time.Time                   `json:"reviewed_at"`
-	MyFinalScore        *float64                     `json:"my_final_score"`
-	CreatedAt           time.Time                    `json:"created_at"`
+	ID                   int64                        `json:"id"`
+	ExperimentID         int64                        `json:"experiment_id"`
+	GroupID              int64                        `json:"group_id"`
+	SubmitterID          int64                        `json:"submitter_id"`
+	SubmitterName        string                       `json:"submitter_name"`
+	UsedEvalMode         string                       `json:"used_eval_mode"`
+	BaseSubmissionID     *int64                       `json:"base_submission_id"`
+	ChangedFields        []string                     `json:"changed_fields"`
+	IsFinal              bool                         `json:"is_final"`
+	FinalManualSelected  bool                         `json:"final_manual_selected"`
+	ReportFilename       string                       `json:"report_filename"`
+	CodeFilename         string                       `json:"code_filename"`
+	HasWatermark         bool                         `json:"has_watermark"`
+	HasCHAuth            bool                         `json:"has_ch_auth"`
+	OfflineFiles         map[string]model.OfflineFile `json:"offline_files"`
+	TestStatus           string                       `json:"test_status"`
+	RunSeq               int                          `json:"run_seq"`
+	ValidRunSeq          *int                         `json:"valid_run_seq"`
+	LastError            string                       `json:"last_error"`
+	AutoScore            float64                      `json:"auto_score"`
+	ScoreInheritedFromID *int64                       `json:"score_inherited_from_id"`
+	GradedAutoScore      *float64                     `json:"graded_auto_score"`
+	GradedRunSeq         *int                         `json:"graded_run_seq"`
+	ValidationResults    []judge.CheckResultItem      `json:"validation_results"`
+	ManualScore          *float64                     `json:"manual_score"`
+	BonusScore           float64                      `json:"bonus_score"`
+	ReviewComment        string                       `json:"review_comment"`
+	ReviewedAt           *time.Time                   `json:"reviewed_at"`
+	MyFinalScore         *float64                     `json:"my_final_score"`
+	CreatedAt            time.Time                    `json:"created_at"`
 }
 
 // GroupSubmissions 返回本组提交历史（可按实验过滤），并附带当前学生的折算最终成绩。
@@ -199,16 +203,23 @@ func toSubmissionDTO(sub *model.Submission, submitterName string) SubmissionDTO 
 	if offlineFiles == nil {
 		offlineFiles = map[string]model.OfflineFile{}
 	}
+	changedFields := sub.ChangedFields
+	if changedFields == nil {
+		changedFields = []string{}
+	}
 	return SubmissionDTO{
 		ID: sub.ID, ExperimentID: sub.ExperimentID, GroupID: sub.GroupID,
 		SubmitterID: sub.SubmitterID, SubmitterName: submitterName,
-		UsedEvalMode: sub.UsedEvalMode, IsFinal: sub.IsFinal,
+		UsedEvalMode: sub.UsedEvalMode, BaseSubmissionID: sub.BaseSubmissionID,
+		ChangedFields: changedFields, IsFinal: sub.IsFinal,
 		FinalManualSelected: sub.FinalManualSelected,
 		ReportFilename:      sub.ReportFilename, CodeFilename: sub.CodeFilename,
-		HasWatermark: sub.WatermarkPath != "", OfflineFiles: offlineFiles,
-		TestStatus: sub.TestStatus, RunSeq: sub.RunSeq, ValidRunSeq: sub.ValidRunSeq,
+		HasWatermark: sub.WatermarkPath != "", HasCHAuth: sub.CHAuthParamsEnc != "",
+		OfflineFiles: offlineFiles,
+		TestStatus:   sub.TestStatus, RunSeq: sub.RunSeq, ValidRunSeq: sub.ValidRunSeq,
 		LastError: sub.LastError, AutoScore: sub.AutoScore,
-		GradedAutoScore: sub.GradedAutoScore, GradedRunSeq: sub.GradedRunSeq,
+		ScoreInheritedFromID: sub.ScoreInheritedFromID,
+		GradedAutoScore:      sub.GradedAutoScore, GradedRunSeq: sub.GradedRunSeq,
 		ValidationResults: results,
 		ManualScore:       sub.ManualScore, BonusScore: sub.BonusScore,
 		ReviewComment: sub.ReviewComment, ReviewedAt: sub.ReviewedAt,

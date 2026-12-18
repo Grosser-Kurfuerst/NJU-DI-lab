@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -82,17 +85,24 @@ type chCredentialPayload struct {
 
 // SubmissionUpload 是 handler 流式落盘后的提交输入。
 type SubmissionUpload struct {
-	UsedEvalMode   string
-	CHDatabase     string
-	CHUsername     string
-	CHPassword     string
-	Report         *filestore.Saved
-	ReportName     string
-	Code           *filestore.Saved
-	CodeName       string
-	Watermark      *filestore.Saved
-	OfflineCSV     map[string]*filestore.Saved
-	OfflineCSVName map[string]string
+	UsedEvalMode     string
+	BaseSubmissionID *int64
+	CHAuthProvided   bool
+	CHDatabase       string
+	CHUsername       string
+	CHPassword       string
+	Report           *filestore.Saved
+	ReportName       string
+	Code             *filestore.Saved
+	CodeName         string
+	Watermark        *filestore.Saved
+	OfflineCSV       map[string]*filestore.Saved
+	OfflineCSVName   map[string]string
+}
+
+// HasCHAuth 判断客户端本次是否显式提供了 ClickHouse 凭据字段（含显式空串）。
+func (up *SubmissionUpload) HasCHAuth() bool {
+	return up.CHAuthProvided || up.CHDatabase != "" || up.CHUsername != "" || up.CHPassword != ""
 }
 
 // CleanupTemps 清理尚未发布的临时上传文件。
@@ -192,19 +202,21 @@ func (s *SubmissionService) loadExperimentAndUnit(db *gorm.DB, experimentID int6
 	return &exp, &unit, nil
 }
 
-// submissionSpecTx 在事务内按当前规则生成提交规格。
-func submissionSpecTx(tx *gorm.DB, exp *model.Experiment) (*SubmissionSpecDTO, error) {
+// loadSubmissionSpecTx 在事务内按当前规则生成提交规格并返回绑定的规则单元。
+// 读取 test_units 必须使用普通 First（严禁 FOR UPDATE / FOR SHARE），避免与
+// TestUnit.Update / BindExperiment 的 test_units → experiments 锁序相反导致死锁。
+func loadSubmissionSpecTx(tx *gorm.DB, exp *model.Experiment) (*SubmissionSpecDTO, *model.TestUnit, error) {
 	if exp.TestUnitID == nil {
-		return buildSubmissionSpec(exp, nil), nil
+		return buildSubmissionSpec(exp, nil), nil, nil
 	}
 	var unit model.TestUnit
 	if err := tx.First(&unit, *exp.TestUnitID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, response.BadRequest("实验绑定的评测规则不存在，请联系管理员")
+			return nil, nil, response.BadRequest("实验绑定的评测规则不存在，请联系管理员")
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return buildSubmissionSpec(exp, &unit), nil
+	return buildSubmissionSpec(exp, &unit), &unit, nil
 }
 
 // resolveSubmissionMode 解析并校验提交使用的评测模式。
@@ -234,13 +246,23 @@ func resolveSubmissionMode(spec *SubmissionSpecDTO, used string) (string, error)
 }
 
 // inspectUpload 在事务外一次性校验并解析上传内容：
-// 报告/源码存在性、水印编码、每个 CSV 的表头与行数（每个文件只完整解析一次）。
-func inspectUpload(spec *SubmissionSpecDTO, mode string, up *SubmissionUpload) (*uploadInspection, error) {
-	if up.Report == nil {
-		return nil, response.BadRequest("缺少实验报告 PDF")
-	}
-	if up.Code == nil {
-		return nil, response.BadRequest("缺少源码压缩包")
+// 报告/源码存在性（增量允许沿用基准版本）、水印编码、每个新上传或沿用 CSV 的表头与行数。
+func (s *SubmissionService) inspectUpload(spec *SubmissionSpecDTO, mode string, up *SubmissionUpload,
+	base *model.Submission) (*uploadInspection, error) {
+	if base == nil {
+		if up.Report == nil {
+			return nil, response.BadRequest("缺少实验报告 PDF")
+		}
+		if up.Code == nil {
+			return nil, response.BadRequest("缺少源码压缩包")
+		}
+	} else {
+		if up.Report == nil && base.ReportPath == "" {
+			return nil, response.BadRequest("缺少实验报告 PDF")
+		}
+		if up.Code == nil && base.CodePath == "" {
+			return nil, response.BadRequest("缺少源码压缩包")
+		}
 	}
 	inspection := &uploadInspection{Slots: make(map[string]csvInspection, len(up.OfflineCSV))}
 	if spec.PureManual {
@@ -258,8 +280,10 @@ func inspectUpload(spec *SubmissionSpecDTO, mode string, up *SubmissionUpload) (
 		}
 	}
 	if mode == model.EvalModeOnline {
-		if strings.TrimSpace(up.CHDatabase) == "" || strings.TrimSpace(up.CHUsername) == "" {
-			return nil, response.BadRequest("在线评测必须填写 ClickHouse 数据库名与用户名")
+		if needNewCHAuth(base, up) {
+			if strings.TrimSpace(up.CHDatabase) == "" || strings.TrimSpace(up.CHUsername) == "" {
+				return nil, response.BadRequest("在线评测必须填写 ClickHouse 数据库名与用户名")
+			}
 		}
 		if len(up.OfflineCSV) > 0 {
 			return nil, response.BadRequest("在线提交不接受离线 CSV，请改用离线模式提交")
@@ -273,13 +297,107 @@ func inspectUpload(spec *SubmissionSpecDTO, mode string, up *SubmissionUpload) (
 		}
 		inspection.Slots[slotKey] = parsed
 	}
+	// 离线增量更新：沿用基准版本仍被最新规则声明、且本次未新上传的 CSV，
+	// 事务外一次读取解析；已从规则删除的旧槽位直接忽略。
+	if base != nil && base.UsedEvalMode == model.EvalModeOffline {
+		baseDir := filestore.SubmissionDir{ExpID: base.ExperimentID, GroupID: base.GroupID, SubID: base.ID}
+		for _, slot := range spec.OfflineSlots {
+			if up.OfflineCSV[slot.SlotKey] != nil {
+				continue
+			}
+			prev, ok := base.OfflineFiles[slot.SlotKey]
+			if !ok {
+				continue
+			}
+			parsed, err := s.inspectReusedCSV(baseDir, slot.SlotKey, prev.Path)
+			if err != nil {
+				return nil, err
+			}
+			inspection.Slots[slot.SlotKey] = parsed
+		}
+	}
 	return inspection, nil
 }
 
+// needNewCHAuth 判断本次在线提交是否需要提供新的 ClickHouse 凭据：
+// 仅当没有可复用的基准在线凭据或客户端显式提供了 ch_* 字段时。
+func needNewCHAuth(base *model.Submission, up *SubmissionUpload) bool {
+	return base == nil || up.HasCHAuth() || base.UsedEvalMode != model.EvalModeOnline ||
+		base.CHAuthParamsEnc == ""
+}
+
+// inspectReusedCSV 读取并解析基准提交的沿用 CSV；每个文件读完立即关闭句柄。
+func (s *SubmissionService) inspectReusedCSV(baseDir filestore.SubmissionDir, slotKey, relPath string) (csvInspection, error) {
+	rc, err := s.store.OpenSubmissionFile(baseDir, relPath)
+	if err != nil {
+		return csvInspection{}, err
+	}
+	defer rc.Close()
+	return inspectOfflineCSVReader(slotKey, rc)
+}
+
+// diffSubmissionChanges 计算本次增量提交相对基准版本的改动字段（固定顺序）。
+// base 为 nil 表示全新提交，返回空改动与 evalChanged=true。
+func diffSubmissionChanges(base *model.Submission, spec *SubmissionSpecDTO, mode string,
+	up *SubmissionUpload) ([]string, bool) {
+	if base == nil {
+		return []string{}, true
+	}
+	changed := make([]string, 0, 4+len(up.OfflineCSV))
+	if up.Report != nil {
+		changed = append(changed, "report")
+	}
+	if up.Code != nil {
+		changed = append(changed, "code")
+	}
+	evalChanged := false
+	if !spec.PureManual {
+		if mode != base.UsedEvalMode {
+			changed = append(changed, "mode")
+			evalChanged = true
+		}
+		if up.Watermark != nil {
+			changed = append(changed, "watermark")
+			evalChanged = true
+		}
+		if mode == model.EvalModeOnline && up.HasCHAuth() {
+			changed = append(changed, "ch_auth")
+			evalChanged = true
+		}
+		if mode == model.EvalModeOffline {
+			slotKeys := make([]string, 0, len(up.OfflineCSV))
+			for slotKey := range up.OfflineCSV {
+				slotKeys = append(slotKeys, slotKey)
+			}
+			slices.Sort(slotKeys)
+			for _, slotKey := range slotKeys {
+				changed = append(changed, "csv:"+slotKey)
+				evalChanged = true
+			}
+		}
+	}
+	return changed, evalChanged
+}
+
 // verifyUploadContent 在事务内按最新规则复核上传内容，复用事务外的解析结果。
-// 覆盖模式与文件组合、必传槽位、必选列与行数上限，不再读取文件。
-func verifyUploadContent(ins *uploadInspection, spec *SubmissionSpecDTO, mode string, up *SubmissionUpload) error {
-	// 报告与源码的存在性已由 inspectUpload 保证，此处只复核规则相关条件。
+// 覆盖模式与文件组合、水印沿用、凭据复用、必传槽位、必选列、行数上限与合并大小，不再读取文件。
+func verifyUploadContent(ins *uploadInspection, spec *SubmissionSpecDTO, mode string, up *SubmissionUpload,
+	base *model.Submission) error {
+	if base == nil {
+		if up.Report == nil {
+			return response.BadRequest("缺少实验报告 PDF")
+		}
+		if up.Code == nil {
+			return response.BadRequest("缺少源码压缩包")
+		}
+	} else {
+		if up.Report == nil && base.ReportPath == "" {
+			return response.BadRequest("缺少实验报告 PDF")
+		}
+		if up.Code == nil && base.CodePath == "" {
+			return response.BadRequest("缺少源码压缩包")
+		}
+	}
 	if spec.PureManual {
 		if up.Watermark != nil {
 			return response.BadRequest("纯人工批阅实验不接受水印文件")
@@ -289,12 +407,18 @@ func verifyUploadContent(ins *uploadInspection, spec *SubmissionSpecDTO, mode st
 		}
 		return nil
 	}
-	if spec.RequiresWatermark && up.Watermark == nil {
+	hasWatermark := up.Watermark != nil || (base != nil && base.WatermarkPath != "")
+	if spec.RequiresWatermark && !hasWatermark {
 		return response.BadRequest("该实验要求提交水印文件")
 	}
 	if mode == model.EvalModeOnline {
 		if len(up.OfflineCSV) > 0 {
 			return response.BadRequest("在线提交不接受离线 CSV，请改用离线模式提交")
+		}
+		if needNewCHAuth(base, up) {
+			if strings.TrimSpace(up.CHDatabase) == "" || strings.TrimSpace(up.CHUsername) == "" {
+				return response.BadRequest("在线评测必须填写 ClickHouse 数据库名与用户名")
+			}
 		}
 		return nil
 	}
@@ -308,16 +432,31 @@ func verifyUploadContent(ins *uploadInspection, spec *SubmissionSpecDTO, mode st
 		}
 	}
 	missing := make([]string, 0, len(spec.OfflineSlots))
+	effectiveTotal := int64(0)
 	for _, slot := range spec.OfflineSlots {
-		if up.OfflineCSV[slot.SlotKey] == nil {
-			if slot.Required {
+		saved := up.OfflineCSV[slot.SlotKey]
+		if saved != nil {
+			effectiveTotal += saved.Size
+		} else if base != nil && base.UsedEvalMode == model.EvalModeOffline {
+			if prev, ok := base.OfflineFiles[slot.SlotKey]; ok {
+				effectiveTotal += prev.Size
+			} else if slot.Required {
 				missing = append(missing, slot.SlotKey)
+				continue
+			} else {
+				continue
 			}
+		} else if slot.Required {
+			missing = append(missing, slot.SlotKey)
+			continue
+		} else {
 			continue
 		}
 		parsed, ok := ins.Slots[slot.SlotKey]
 		if !ok {
-			return response.BadRequest(fmt.Sprintf("离线 CSV（%s）未被解析，请重新提交", slot.SlotKey))
+			// 并发期间规则新增了该槽位且基准恰好有同名旧文件未被预解析：
+			// 严禁持锁重新读文件，要求刷新后重新提交。
+			return response.Conflict(response.CodeOwnershipConflict, "评测规则已更新，请刷新后重新提交")
 		}
 		if err := checkOfflineSlotContent(slot, parsed); err != nil {
 			return err
@@ -327,10 +466,46 @@ func verifyUploadContent(ins *uploadInspection, spec *SubmissionSpecDTO, mode st
 		return response.BadRequest("缺少必传离线 CSV 槽位：" + strings.Join(missing, "、")).
 			WithDetails(map[string]any{"missing_slots": missing})
 	}
+	if effectiveTotal > MaxOfflineCSVTotalBytes {
+		return response.New(response.CodeFileTooLarge, http.StatusRequestEntityTooLarge,
+			"离线 CSV 合计超过 20MB 上限")
+	}
 	return nil
 }
 
-// checkOfflineSlotContent 用最新规则校验已解析的表头与行数。
+// sameWatermarks 以无序多重集比较预期水印，不修改入参切片。
+func sameWatermarks(a, b []string) bool {
+	left, right := slices.Clone(a), slices.Clone(b)
+	slices.Sort(left)
+	slices.Sort(right)
+	return slices.Equal(left, right)
+}
+
+// canInheritScore 判断本次增量更新能否免重测继承基准版本的有效客观分。
+func canInheritScore(base *model.Submission, exp *model.Experiment, unit *model.TestUnit,
+	spec *SubmissionSpecDTO, group *model.LabGroup, evalChanged bool) bool {
+	if base == nil || evalChanged || spec.PureManual {
+		return false
+	}
+	if base.ValidRunSeq == nil {
+		return false
+	}
+	switch base.TestStatus {
+	case model.TestStatusPassed, model.TestStatusPartialPassed, model.TestStatusFailed:
+	default:
+		return false
+	}
+	if base.TestUnitID == nil || base.TestUnitVersion == nil || exp.TestUnitID == nil ||
+		unit == nil || *base.TestUnitID != *exp.TestUnitID || *base.TestUnitVersion != unit.Version {
+		return false
+	}
+	if spec.RequiresWatermark && (group == nil || !sameWatermarks(base.WatermarkSnapshot, group.ExpectedWatermarks)) {
+		return false
+	}
+	return true
+}
+
+// checkOfflineSlotContent 用最新规则校验已解析的表头与行数。// checkOfflineSlotContent 用最新规则校验已解析的表头与行数。
 func checkOfflineSlotContent(slot SubmissionSlotDTO, parsed csvInspection) error {
 	missing := make([]string, 0, len(slot.Columns))
 	for _, column := range slot.Columns {
@@ -366,11 +541,26 @@ func inspectWatermarkFile(saved *filestore.Saved) error {
 	return nil
 }
 
-// inspectOfflineCSVFile 解析离线 CSV 一次：BOM 剥离、UTF-8、NUL、格式，返回表头与行数。
+// inspectOfflineCSVFile 读取上传的临时 CSV 并解析。
 func inspectOfflineCSVFile(slotKey string, saved *filestore.Saved) (csvInspection, error) {
-	body, err := os.ReadFile(saved.TempPath)
+	f, err := os.Open(saved.TempPath)
 	if err != nil {
 		return csvInspection{}, err
+	}
+	defer f.Close()
+	return inspectOfflineCSVReader(slotKey, f)
+}
+
+// inspectOfflineCSVReader 解析离线 CSV 一次：读取上限、BOM 剥离、UTF-8、NUL、格式，
+// 返回表头与行数。超过合计上限立即返回 41301。
+func inspectOfflineCSVReader(slotKey string, r io.Reader) (csvInspection, error) {
+	body, err := io.ReadAll(io.LimitReader(r, MaxOfflineCSVTotalBytes+1))
+	if err != nil {
+		return csvInspection{}, err
+	}
+	if int64(len(body)) > MaxOfflineCSVTotalBytes {
+		return csvInspection{}, response.New(response.CodeFileTooLarge, http.StatusRequestEntityTooLarge,
+			"离线 CSV 合计超过 20MB 上限")
 	}
 	body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
 	if !utf8.Valid(body) {
@@ -419,44 +609,101 @@ func (s *SubmissionService) encryptCHAuth(up *SubmissionUpload) (string, error) 
 }
 
 // publishSubmissionFiles 按提交模式把允许的文件原子移入该提交的独立目录，
-// 汇总所有文件列后一次 UPDATE 写回。
+// 增量提交时通过硬链接/同目录原子复制复用基准版本未改动文件，汇总后一次 UPDATE 写回。
 func (s *SubmissionService) publishSubmissionFiles(tx *gorm.DB, dir filestore.SubmissionDir,
-	submissionID int64, mode string, spec *SubmissionSpecDTO, up *SubmissionUpload) (publishedFiles, error) {
+	submissionID int64, mode string, spec *SubmissionSpecDTO, up *SubmissionUpload,
+	base *model.Submission) (publishedFiles, error) {
 	var out publishedFiles
-	rel, err := s.store.PublishSubmissionFile(dir, up.Report, "report.pdf")
-	if err != nil {
-		return out, err
+	var baseDir filestore.SubmissionDir
+	if base != nil {
+		baseDir = filestore.SubmissionDir{ExpID: base.ExperimentID, GroupID: base.GroupID, SubID: base.ID}
 	}
-	out.ReportPath, out.ReportFilename = rel, safeFilename(up.ReportName)
-	rel, err = s.store.PublishSubmissionFile(dir, up.Code, submissionCodeStorageName(up.CodeName))
-	if err != nil {
-		return out, err
-	}
-	out.CodePath, out.CodeFilename = rel, safeFilename(up.CodeName)
-	if up.Watermark != nil && !spec.PureManual {
-		if out.WatermarkPath, err = s.store.PublishSubmissionFile(dir, up.Watermark, "watermark.txt"); err != nil {
+	if up.Report != nil {
+		rel, err := s.store.PublishSubmissionFile(dir, up.Report, "report.pdf")
+		if err != nil {
 			return out, err
 		}
+		out.ReportPath, out.ReportFilename = rel, safeFilename(up.ReportName)
+	} else if base != nil && base.ReportPath != "" {
+		rel, err := s.store.CloneSubmissionFile(dir, baseDir, base.ReportPath, "report.pdf")
+		if err != nil {
+			return out, err
+		}
+		out.ReportPath, out.ReportFilename = rel, base.ReportFilename
+	} else {
+		return out, response.BadRequest("缺少实验报告 PDF")
 	}
-	// 在线与纯人工提交不发布离线 CSV；离线槽位必须已在规则中声明。
-	if mode == model.EvalModeOffline && !spec.PureManual && len(up.OfflineCSV) > 0 {
+	if up.Code != nil {
+		rel, err := s.store.PublishSubmissionFile(dir, up.Code, submissionCodeStorageName(up.CodeName))
+		if err != nil {
+			return out, err
+		}
+		out.CodePath, out.CodeFilename = rel, safeFilename(up.CodeName)
+	} else if base != nil && base.CodePath != "" {
+		// 使用源路径基名可正确保留 .tar.gz / .tgz / .zip 存储扩展名。
+		rel, err := s.store.CloneSubmissionFile(dir, baseDir, base.CodePath, filepath.Base(base.CodePath))
+		if err != nil {
+			return out, err
+		}
+		out.CodePath, out.CodeFilename = rel, base.CodeFilename
+	} else {
+		return out, response.BadRequest("缺少源码压缩包")
+	}
+	if !spec.PureManual {
+		if up.Watermark != nil {
+			rel, err := s.store.PublishSubmissionFile(dir, up.Watermark, "watermark.txt")
+			if err != nil {
+				return out, err
+			}
+			out.WatermarkPath = rel
+		} else if base != nil && base.WatermarkPath != "" {
+			rel, err := s.store.CloneSubmissionFile(dir, baseDir, base.WatermarkPath, "watermark.txt")
+			if err != nil {
+				return out, err
+			}
+			out.WatermarkPath = rel
+		}
+	}
+	// 在线与纯人工提交不发布离线 CSV；离线槽位必须已在规则中声明，未改动的槽位复用基准版本文件。
+	if mode == model.EvalModeOffline && !spec.PureManual {
 		// 这里的白名单是路径安全兜底：slotKey 参与正式文件路径拼接，
 		// 即使规则复核遗漏也绝不允许客户端自造槽位名落到磁盘。
 		declared := make(map[string]bool, len(spec.OfflineSlots))
 		for _, slot := range spec.OfflineSlots {
 			declared[slot.SlotKey] = true
 		}
-		out.OfflineFiles = make(map[string]model.OfflineFile, len(up.OfflineCSV))
-		for slotKey, saved := range up.OfflineCSV {
+		for slotKey := range up.OfflineCSV {
 			if !declared[slotKey] {
 				return out, response.BadRequest("上传了规则未声明的离线槽位：" + slotKey)
 			}
-			rel, err := s.store.PublishSubmissionFile(dir, saved, "csv_"+slotKey+".csv")
+		}
+		out.OfflineFiles = make(map[string]model.OfflineFile, len(spec.OfflineSlots))
+		for _, slot := range spec.OfflineSlots {
+			slotKey := slot.SlotKey
+			name := "csv_" + slotKey + ".csv"
+			if saved := up.OfflineCSV[slotKey]; saved != nil {
+				rel, err := s.store.PublishSubmissionFile(dir, saved, name)
+				if err != nil {
+					return out, err
+				}
+				out.OfflineFiles[slotKey] = model.OfflineFile{
+					Path: rel, Filename: up.OfflineCSVName[slotKey], Size: saved.Size,
+				}
+				continue
+			}
+			if base == nil || base.UsedEvalMode != model.EvalModeOffline {
+				continue
+			}
+			prev, ok := base.OfflineFiles[slotKey]
+			if !ok {
+				continue
+			}
+			rel, err := s.store.CloneSubmissionFile(dir, baseDir, prev.Path, name)
 			if err != nil {
 				return out, err
 			}
 			out.OfflineFiles[slotKey] = model.OfflineFile{
-				Path: rel, Filename: up.OfflineCSVName[slotKey], Size: saved.Size,
+				Path: rel, Filename: prev.Filename, Size: prev.Size,
 			}
 		}
 	}
