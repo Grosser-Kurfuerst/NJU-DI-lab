@@ -26,6 +26,8 @@ const router = useRouter()
 
 const submissions = ref<SubmissionRecord[]>([])
 const myGrades = ref<MyGrade[]>([])
+const gradesError = ref('')
+const gradesLoading = ref(false)
 const experiments = ref<ExperimentSummary[]>([])
 const loading = ref(true)
 const downloadingId = ref<number | null>(null)
@@ -66,16 +68,26 @@ function experimentTitle(id: number) {
 let loadSeq = 0
 let gradeLoadSeq = 0
 
-/** 轮询发现评测完成后单独刷新个人最终成绩；内部捕获异常，不向轮询器抛出未处理 Promise。 */
+/**
+ * 加载/刷新个人最终成绩（供列表加载、轮询完成与「刷新成绩」按钮共用）：
+ * 失败时立即隐藏过期成绩并展示错误与重试入口，不向轮询器抛出未处理 Promise。
+ */
 async function refreshMyGrades(filter: number | null) {
   const gSeq = ++gradeLoadSeq
+  gradesLoading.value = true
   try {
     const grades = await listMyGrades(filter ?? undefined)
     if (gSeq !== gradeLoadSeq || experimentFilter.value !== filter) return
     myGrades.value = grades
+    gradesError.value = ''
   } catch (error) {
-    if (gSeq !== gradeLoadSeq) return
-    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+    if (gSeq !== gradeLoadSeq || experimentFilter.value !== filter) return
+    // 立即隐藏过期成绩，避免接口失败时仍展示旧分数。
+    myGrades.value = []
+    gradesError.value = errorMessage(error) || '个人最终成绩加载失败'
+    if (!isForbiddenHandled(error)) ElMessage.error(gradesError.value)
+  } finally {
+    if (gSeq === gradeLoadSeq) gradesLoading.value = false
   }
 }
 
@@ -101,31 +113,34 @@ const polling = usePolling<SubmissionRecord[]>({
 })
 
 async function load() {
-  // 先停止轮询并递增序号，避免旧请求覆盖；再先拉列表与实验、最后拉个人成绩，
-  // 防止快速评测完成时成绩请求读到的仍是列表更新前的旧分。
+  // 先停止轮询并递增序号，避免旧请求覆盖；重置成绩状态防止旧成绩残留或按钮卡在 loading。
   polling.stop()
   const seq = ++loadSeq
   gradeLoadSeq++
   const filter = experimentFilter.value
+  myGrades.value = []
+  gradesError.value = ''
+  gradesLoading.value = false
   loading.value = true
   try {
+    // 列表与实验加载同成绩加载解耦：成绩接口失败不影响列表切换与轮询恢复。
     const [history, list] = await Promise.all([
       listGroupSubmissions(filter ?? undefined),
       experiments.value.length ? Promise.resolve(experiments.value) : listExperiments(),
     ])
     if (seq !== loadSeq) return
-    const grades = await listMyGrades(filter ?? undefined)
-    if (seq !== loadSeq) return
     submissions.value = history
     experiments.value = list
-    myGrades.value = grades
     // 刷新页面后依据数据恢复轮询（存在 QUEUED/TESTING 才会继续）。
     polling.resume(history)
   } catch (error) {
     if (seq === loadSeq && !isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+    return
   } finally {
     if (seq === loadSeq) loading.value = false
   }
+  // 列表与实验加载成功后，再单独加载个人最终成绩（错误由 refreshMyGrades 内部处理）。
+  await refreshMyGrades(filter)
 }
 
 /** 纯人工批阅实验不提供自动评测操作。 */
@@ -233,22 +248,34 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="myGrades.length > 0" class="surface-card my-grades">
+    <div v-if="myGrades.length > 0 || gradesError" class="surface-card my-grades">
       <div class="grades-title">我的最终成绩</div>
-      <div v-for="grade in myGrades" :key="grade.experiment_id" class="grade-row">
-        <span class="grade-exp">{{ experimentTitle(grade.experiment_id) }}</span>
-        <span class="tabular grade-score">{{ gradeText(grade) }}</span>
-        <span class="sub-meta">
-          归属第 {{ grade.group_no }} 组（{{ grade.group_name }}）· 提交 #{{ grade.submission_id }}
-        </span>
-        <span class="sub-meta tabular">
-          客观 {{ grade.auto_score ?? grade.graded_auto_score ?? '-' }}<template
-            v-if="gradeObjectiveNote(grade)"
-          >（{{ gradeObjectiveNote(grade) }}）</template> + 主观 {{ grade.manual_score ?? '-' }} + 加分
-          {{ grade.bonus_score }}
-        </span>
-        <span v-if="grade.review_comment" class="sub-meta">评语：{{ grade.review_comment }}</span>
+      <div v-if="gradesError" class="grade-error">
+        <span class="sub-meta error">个人最终成绩加载失败：{{ gradesError }}</span>
+        <el-button
+          size="small"
+          :loading="gradesLoading"
+          @click="refreshMyGrades(experimentFilter)"
+        >
+          刷新成绩
+        </el-button>
       </div>
+      <template v-else>
+        <div v-for="grade in myGrades" :key="grade.experiment_id" class="grade-row">
+          <span class="grade-exp">{{ experimentTitle(grade.experiment_id) }}</span>
+          <span class="tabular grade-score">{{ gradeText(grade) }}</span>
+          <span class="sub-meta">
+            归属第 {{ grade.group_no }} 组（{{ grade.group_name }}）· 提交 #{{ grade.submission_id }}
+          </span>
+          <span class="sub-meta tabular">
+            客观 {{ grade.auto_score ?? grade.graded_auto_score ?? '-' }}<template
+              v-if="gradeObjectiveNote(grade)"
+            >（{{ gradeObjectiveNote(grade) }}）</template> + 主观 {{ grade.manual_score ?? '-' }} + 加分
+            {{ grade.bonus_score }}
+          </span>
+          <span v-if="grade.review_comment" class="sub-meta">评语：{{ grade.review_comment }}</span>
+        </div>
+      </template>
     </div>
 
     <div v-loading="loading" class="surface-card table-wrap">
@@ -363,6 +390,13 @@ onBeforeUnmount(() => {
   gap: 10px;
   flex-wrap: wrap;
   padding: 4px 0;
+}
+
+.grade-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .grade-exp {

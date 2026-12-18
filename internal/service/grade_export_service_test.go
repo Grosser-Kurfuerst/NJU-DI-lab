@@ -924,4 +924,70 @@ func TestGradeExportRejectsCorruptReviewedRecords(t *testing.T) {
 			t.Fatal("StudentID 与 UserID 不一致时导出必须显式报错")
 		}
 	})
+	t.Run("同组两名成员快照互换用户 ID", func(t *testing.T) {
+		e := newGradeEnv(t)
+		exp := e.offlineExperiment(t)
+		first := e.seedRosterStudent(t, "C103", "互换甲", 2)
+		now := time.Now()
+		if err := e.db.Create(&model.CourseRoster{
+			StudentID: "C104", RealName: "互换乙", CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		secondUser := model.User{
+			StudentID: "C104", RealName: "互换乙", Username: "互换乙", PasswordHash: strPtr("hash"),
+			AuthSource: model.AuthSourceLocal, Role: model.RoleStudent, AuthVersion: 1,
+			CreatedAt: now, UpdatedAt: now,
+		}
+		if err := e.db.Create(&secondUser).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.Create(&model.LabGroupMember{GroupID: first.groupID, UserID: secondUser.ID}).Error; err != nil {
+			t.Fatal(err)
+		}
+		sub := e.submitFor(t, exp.ID, first, tenTablesCSV())
+		e.judgeFor(t, sub)
+		if _, err := e.review.Review(e.ctx, e.staffID(), sub, ReviewInput{
+			ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(10), BonusScore: reviewScore(0),
+			MemberAdjustments: map[string]model.MemberAdjustment{
+				fmt.Sprintf("%d", first.userID):  {Weight: 1, Offset: 0},
+				fmt.Sprintf("%d", secondUser.ID): {Weight: 0.5, Offset: 0},
+			},
+		}); err != nil {
+			t.Fatalf("批阅失败: %v", err)
+		}
+		// 互换两名成员的 user_id：若只按 student_id 建归属索引，两者仍都能命中对方条目而不报错。
+		swapped := fmt.Sprintf(
+			`[{"user_id":%d,"student_id":"C103","real_name":"互换甲","weight":1,"offset":0},`+
+				`{"user_id":%d,"student_id":"C104","real_name":"互换乙","weight":0.5,"offset":0}]`,
+			secondUser.ID, first.userID)
+		if err := e.db.Exec("UPDATE submissions SET member_snapshot = ?::jsonb WHERE id = ?",
+			swapped, sub).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.grades.Rows(e.ctx, exp.ID); err == nil ||
+			!strings.Contains(err.Error(), "成员快照学号与用户 ID 不一致") {
+			t.Fatalf("成员快照互换 user_id 时导出必须显式报错，实际 %v", err)
+		}
+	})
+	t.Run("快照学号指向不存在的账号", func(t *testing.T) {
+		e := newGradeEnv(t)
+		exp := e.offlineExperiment(t)
+		student := e.seedRosterStudent(t, "C105", "悬空学号", 2)
+		sub := e.submitFor(t, exp.ID, student, tenTablesCSV())
+		e.judgeFor(t, sub)
+		if _, err := e.review.Review(e.ctx, e.staffID(), sub, reviewInput(1, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		// 保留真实 user_id，把 student_id 改为不存在的学号：仅校验单向时会被漏过。
+		if err := e.db.Exec(
+			"UPDATE submissions SET member_snapshot = jsonb_set(member_snapshot, '{0,student_id}', to_jsonb(?::text)) WHERE id = ?",
+			"GHOST-9999", sub).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.grades.Rows(e.ctx, exp.ID); err == nil ||
+			!strings.Contains(err.Error(), "成员快照学号与用户 ID 不一致") {
+			t.Fatalf("快照学号指向不存在账号时导出必须显式报错，实际 %v", err)
+		}
+	})
 }

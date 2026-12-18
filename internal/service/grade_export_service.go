@@ -160,8 +160,10 @@ func buildGradeRows(exp *model.Experiment, roster []model.CourseRoster, users []
 		return &best
 	}
 	userByStudentID := make(map[string]model.User, len(users))
+	userByID := make(map[int64]model.User, len(users))
 	for i := range users {
 		userByStudentID[users[i].StudentID] = users[i]
+		userByID[users[i].ID] = users[i]
 	}
 	groupByUserID := make(map[int64]int64, len(members))
 	for i := range members {
@@ -184,6 +186,13 @@ func buildGradeRows(exp *model.Experiment, roster []model.CourseRoster, users []
 			if previous, dup := ownership[member.StudentID]; dup {
 				return nil, duplicateOwnershipConflict(member.StudentID, member.RealName,
 					previous, sub, groupByID)
+			}
+			// 双向校验快照的学号与用户 ID：防止同组两名成员互换 user_id 后仍能命中对方条目。
+			if u, ok := userByStudentID[member.StudentID]; ok && u.ID != member.UserID {
+				return nil, fmt.Errorf("提交 %d 的成员快照学号与用户 ID 不一致（学生 %s）", sub.ID, member.StudentID)
+			}
+			if u, ok := userByID[member.UserID]; ok && u.StudentID != member.StudentID {
+				return nil, fmt.Errorf("提交 %d 的成员快照学号与用户 ID 不一致（学生 %s）", sub.ID, member.StudentID)
 			}
 			ownership[member.StudentID] = sub
 		}
