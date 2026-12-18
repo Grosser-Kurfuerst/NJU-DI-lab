@@ -36,19 +36,21 @@ const (
 
 // GradeRowDTO 是名册中一名学生的成绩行；未产生的分值一律为 null。
 type GradeRowDTO struct {
-	StudentID     string   `json:"student_id"`
-	RealName      string   `json:"real_name"`
-	Status        string   `json:"status"`
-	GroupNo       *int     `json:"group_no"`
-	GroupName     string   `json:"group_name"`
-	SubmissionID  *int64   `json:"submission_id"`
-	AutoScore     *float64 `json:"auto_score"`
-	ManualScore   *float64 `json:"manual_score"`
-	BonusScore    *float64 `json:"bonus_score"`
-	Weight        *float64 `json:"weight"`
-	Offset        *float64 `json:"offset"`
-	FinalScore    *float64 `json:"final_score"`
-	ReviewComment string   `json:"review_comment"`
+	StudentID              string   `json:"student_id"`
+	RealName               string   `json:"real_name"`
+	Status                 string   `json:"status"`
+	GroupNo                *int     `json:"group_no"`
+	GroupName              string   `json:"group_name"`
+	SubmissionID           *int64   `json:"submission_id"`
+	AutoScore              *float64 `json:"auto_score"`
+	AutoSourceSubmissionID *int64   `json:"auto_source_submission_id"`
+	GradedAutoScore        *float64 `json:"graded_auto_score"`
+	ManualScore            *float64 `json:"manual_score"`
+	BonusScore             *float64 `json:"bonus_score"`
+	Weight                 *float64 `json:"weight"`
+	Offset                 *float64 `json:"offset"`
+	FinalScore             *float64 `json:"final_score"`
+	ReviewComment          string   `json:"review_comment"`
 }
 
 // GradeExportDTO 是成绩表数据（导出与学生端核对共用）。
@@ -99,7 +101,14 @@ func (s *GradeExportService) Rows(ctx context.Context, experimentID int64) (*Gra
 			Order("id ASC").Find(&finals).Error; err != nil {
 			return err
 		}
-		rows, err := buildGradeRows(&exp, roster, users, members, groups, finals)
+		metas := map[int64]experimentScoringMeta{
+			exp.ID: {ScoreCap: exp.ScoreCap, PureManual: isPureManualExperiment(&exp)},
+		}
+		bestScores, err := bestObjectiveScoresTx(tx, []int64{exp.ID}, metas)
+		if err != nil {
+			return err
+		}
+		rows, err := buildGradeRows(&exp, roster, users, members, groups, finals, bestScores)
 		if err != nil {
 			return err
 		}
@@ -138,8 +147,18 @@ func (s *GradeExportService) Export(ctx context.Context, experimentID int64, for
 }
 
 // buildGradeRows 逐名册条目匹配状态与分值；已批阅一律复用 finalScoreForStudent 折算。
+// bestScores 为各小组截止前最高有效客观分候选；已批阅记录损坏或快照学号与用户不一致时显式报错。
 func buildGradeRows(exp *model.Experiment, roster []model.CourseRoster, users []model.User,
-	members []model.LabGroupMember, groups []model.LabGroup, finals []model.Submission) ([]GradeRowDTO, error) {
+	members []model.LabGroupMember, groups []model.LabGroup, finals []model.Submission,
+	bestScores map[groupExpKey]objectiveScore) ([]GradeRowDTO, error) {
+	pureManual := isPureManualExperiment(exp)
+	bestForGroup := func(groupID int64) *objectiveScore {
+		best, ok := bestScores[groupExpKey{ExperimentID: exp.ID, GroupID: groupID}]
+		if !ok {
+			return nil
+		}
+		return &best
+	}
 	userByStudentID := make(map[string]model.User, len(users))
 	for i := range users {
 		userByStudentID[users[i].StudentID] = users[i]
@@ -186,13 +205,21 @@ func buildGradeRows(exp *model.Experiment, roster []model.CourseRoster, users []
 			ownerGroup := groupByID[reviewed.GroupID]
 			row.GroupNo = &ownerGroup.GroupNo
 			row.GroupName = ownerGroup.Name
-			score, err := finalScoreForStudent(reviewed, user.ID, exp.ScoreCap)
+			// 最高有效客观分按成绩所属小组（reviewed.GroupID）查询，不取当前所在新组。
+			score, obj, err := finalScoreForStudent(reviewed, user.ID, bestForGroup(reviewed.GroupID),
+				pureManual, exp.ScoreCap)
 			if err != nil {
 				return nil, err
 			}
+			if score == nil || obj == nil {
+				return nil, fmt.Errorf("提交 %d 的成员快照学号与用户 ID 不一致（学生 %s）",
+					reviewed.ID, entry.StudentID)
+			}
 			row.Status = GradeStatusReviewed
 			row.SubmissionID = &reviewed.ID
-			row.AutoScore = reviewed.GradedAutoScore
+			row.AutoScore = &obj.Score
+			row.AutoSourceSubmissionID = &obj.SubmissionID
+			row.GradedAutoScore = reviewed.GradedAutoScore
 			row.ManualScore = reviewed.ManualScore
 			bonus := reviewed.BonusScore
 			row.BonusScore = &bonus
@@ -225,19 +252,21 @@ func buildGradeRows(exp *model.Experiment, roster []model.CourseRoster, users []
 			continue
 		}
 		row.SubmissionID = &final.ID
-		auto := final.AutoScore
 		switch {
-		case isPureManualExperiment(exp):
-			// 纯人工实验永不自动评测：已提交未批阅一律归「未批阅」并输出实时客观分。
+		case pureManual:
+			// 纯人工实验永不自动评测：已提交未批阅一律归「未批阅」并输出生效客观分 0。
 			row.Status = GradeStatusPending
-			row.AutoScore = &auto
 		case final.ValidRunSeq == nil && final.TestStatus == model.TestStatusSystemError:
 			row.Status = GradeStatusSystemError
 		case final.ValidRunSeq == nil:
 			row.Status = GradeStatusNotTested
 		default:
 			row.Status = GradeStatusPending
-			row.AutoScore = &auto
+		}
+		// 未批阅正式版展示生效客观分与来源（纯人工固定 0；未测为空；其余取自身与组最高较大值）。
+		if obj := unreviewedObjectiveScore(final, bestForGroup(groupID), pureManual); obj != nil {
+			row.AutoScore = &obj.Score
+			row.AutoSourceSubmissionID = &obj.SubmissionID
 		}
 		rows = append(rows, row)
 	}
@@ -268,7 +297,8 @@ func duplicateOwnershipConflict(studentID, realName string, first, second *model
 // gradeHeader 是成绩表列头（CSV 与 XLSX 共用）。
 var gradeHeader = []string{
 	"学号", "姓名", "状态", "小组号", "小组名", "提交ID",
-	"客观分", "主观分", "加分", "个人权重", "个人加减分", "个人最终成绩", "评语",
+	"客观分", "客观分来源提交ID", "批阅时客观分",
+	"主观分", "加分", "个人权重", "个人加减分", "个人最终成绩", "评语",
 }
 
 // gradeRowValues 把成绩行转换为单元格文本（nil 输出空串）。
@@ -276,9 +306,11 @@ func gradeRowValues(row *GradeRowDTO) []string {
 	return []string{
 		row.StudentID, row.RealName, row.Status,
 		formatOptionalInt(row.GroupNo), row.GroupName, formatOptionalInt64(row.SubmissionID),
-		formatOptionalScore(row.AutoScore), formatOptionalScore(row.ManualScore),
-		formatOptionalScore(row.BonusScore), formatOptionalFloat(row.Weight),
-		formatOptionalFloat(row.Offset), formatOptionalScore(row.FinalScore), row.ReviewComment,
+		formatOptionalScore(row.AutoScore), formatOptionalInt64(row.AutoSourceSubmissionID),
+		formatOptionalScore(row.GradedAutoScore),
+		formatOptionalScore(row.ManualScore), formatOptionalScore(row.BonusScore),
+		formatOptionalFloat(row.Weight), formatOptionalFloat(row.Offset),
+		formatOptionalScore(row.FinalScore), row.ReviewComment,
 	}
 }
 

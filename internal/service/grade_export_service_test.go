@@ -3,12 +3,15 @@ package service
 import (
 	"bytes"
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/xuri/excelize/v2"
+	"gorm.io/gorm"
 
 	"njudilab/internal/model"
 	"njudilab/internal/pkg/filestore"
@@ -307,6 +310,14 @@ func assertThreeWayConsistent(t *testing.T, e *gradeEnv, experimentID int64,
 			t.Fatalf("XLSX 与导出行不一致（%s）: %v vs %v", row.StudentID, got, want)
 		}
 	}
+	progress, err := e.review.Progress(e.ctx, experimentID, "", "")
+	if err != nil {
+		t.Fatalf("读取批阅进度失败: %v", err)
+	}
+	progressByGroup := make(map[int64]GroupProgressDTO, len(progress.Groups))
+	for _, group := range progress.Groups {
+		progressByGroup[group.GroupID] = group
+	}
 	for _, student := range students {
 		items, err := e.subs.GroupSubmissions(e.ctx, student.userID, &experimentID)
 		if err != nil {
@@ -321,6 +332,42 @@ func assertThreeWayConsistent(t *testing.T, e *gradeEnv, experimentID int64,
 				t.Fatalf("学生端与导出成绩不一致（%s）: %v vs %v",
 					student.studentID, item.MyFinalScore, row.FinalScore)
 			}
+		}
+		// MyGrades 与导出的最终分、生效客观分、来源与批阅时客观分逐项一致。
+		grades, err := e.subs.MyGrades(e.ctx, student.userID, &experimentID)
+		if err != nil {
+			t.Fatalf("读取学生个人成绩失败: %v", err)
+		}
+		if row.Status == GradeStatusReviewed {
+			if len(grades) != 1 {
+				t.Fatalf("已批阅学生 %s 应有 1 条个人成绩: %+v", student.studentID, grades)
+			}
+			grade := grades[0]
+			if !sameScore(grade.FinalScore, row.FinalScore) || !sameScore(grade.AutoScore, row.AutoScore) ||
+				!sameInt64Ptr(grade.AutoSourceSubmissionID, row.AutoSourceSubmissionID) ||
+				!sameScore(grade.GradedAutoScore, row.GradedAutoScore) {
+				t.Fatalf("个人成绩与导出一致性不满足（%s）: %+v vs %+v", student.studentID, grade, row)
+			}
+		} else if len(grades) != 0 {
+			t.Fatalf("未批阅学生 %s 不应有个人成绩: %+v", student.studentID, grades)
+		}
+		// 所属小组进度与导出的生效客观分、来源、批阅时客观分一致（同一正式版时）。
+		ownerGroupID := student.groupID
+		if len(grades) == 1 {
+			ownerGroupID = grades[0].GroupID
+		}
+		group, ok := progressByGroup[ownerGroupID]
+		if !ok {
+			t.Fatalf("进度总览缺少小组 %d", ownerGroupID)
+		}
+		if group.FinalSubmission == nil || row.SubmissionID == nil ||
+			group.FinalSubmission.ID != *row.SubmissionID {
+			continue
+		}
+		if !sameScore(group.EffectiveAutoScore, row.AutoScore) ||
+			!sameInt64Ptr(group.EffectiveAutoSourceID, row.AutoSourceSubmissionID) ||
+			!sameScore(group.FinalSubmission.GradedAutoScore, row.GradedAutoScore) {
+			t.Fatalf("进度页生效客观分与导出不一致（%s）: %+v vs %+v", student.studentID, group, row)
 		}
 	}
 }
@@ -484,4 +531,397 @@ func TestGradeExportPureManualStatuses(t *testing.T) {
 		t.Fatalf("纯人工未批阅应归入待批阅: %v %+v", err, progress)
 	}
 	assertThreeWayConsistent(t, e, exp.ID, data, []rosterStudent{reviewed})
+}
+
+// sameInt64Ptr 比较可空整数 ID。
+func sameInt64Ptr(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// mapByStudent 按首列（学号）索引导出的字符串行。
+func mapByStudent(rows [][]string) map[string][]string {
+	out := make(map[string][]string, len(rows))
+	for _, row := range rows {
+		if len(row) > 0 {
+			out[row[0]] = row
+		}
+	}
+	return out
+}
+
+// markReviewedWithSnapshot 直接写入已批阅正式版与完整成员快照（模拟存量已批阅记录，不经过 Review 流程）。
+func (e *gradeEnv) markReviewedWithSnapshot(t *testing.T, submissionID int64,
+	graded, manual, bonus float64, snapshot []model.MemberSnapshot) {
+	t.Helper()
+	var sub model.Submission
+	if err := e.db.First(&sub, submissionID).Error; err != nil {
+		t.Fatalf("读取提交失败: %v", err)
+	}
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatalf("序列化成员快照失败: %v", err)
+	}
+	err = e.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Submission{}).
+			Where("experiment_id = ? AND group_id = ? AND is_final = TRUE", sub.ExperimentID, sub.GroupID).
+			Update("is_final", false).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.Submission{}).Where("id = ?", submissionID).Updates(map[string]any{
+			"is_final": true, "final_manual_selected": true, "reviewed_at": time.Now(),
+			"graded_auto_score": graded, "manual_score": manual, "bonus_score": bonus,
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Exec("UPDATE submissions SET member_snapshot = ?::jsonb WHERE id = ?",
+			string(raw), submissionID).Error
+	})
+	if err != nil {
+		t.Fatalf("写入已批阅正式版失败: %v", err)
+	}
+}
+
+// TestGradeExportFifteenColumns 独立断言 CSV/XLSX 的 15 列表头、顺序与关键单元格，
+// 期望表头与单元格均为独立字面量，不复用 gradeRowValues 生成。
+func TestGradeExportFifteenColumns(t *testing.T) {
+	e := newGradeEnv(t)
+	exp := e.offlineExperiment(t)
+	reviewed := e.seedRosterStudent(t, "S101", "已批阅甲", 2)
+	pending := e.seedRosterStudent(t, "S102", "未批阅乙", 3)
+	notTested := e.seedRosterStudent(t, "S103", "未测丙", 4)
+
+	// 已批阅：同组两版，vA 批阅时 30 分、vB 更高 60 分 → 生效客观分 60（来源 vB），批阅时 30。
+	reviewedA := e.submitFor(t, exp.ID, reviewed, tenTablesCSV())
+	e.judgeFor(t, reviewedA)
+	reviewedB := e.submitFor(t, exp.ID, reviewed, tenTablesCSV())
+	e.judgeFor(t, reviewedB)
+	if err := e.db.Exec("UPDATE submissions SET auto_score = 60 WHERE id = ?", reviewedB).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 批阅 vA（客观 30，主观 10，加分 5）→ 最终 60+10+5=75。
+	if _, err := e.review.Review(e.ctx, e.staffID(), reviewedA, ReviewInput{
+		ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(10), BonusScore: reviewScore(5),
+		ReviewComment: "完成度良好",
+	}); err != nil {
+		t.Fatalf("批阅失败: %v", err)
+	}
+	pendingSub := e.submitFor(t, exp.ID, pending, tenTablesCSV())
+	e.judgeFor(t, pendingSub)
+	notTestedSub := e.submitFor(t, exp.ID, notTested, tenTablesCSV())
+
+	data, err := e.grades.Rows(e.ctx, exp.ID)
+	if err != nil {
+		t.Fatalf("导出失败: %v", err)
+	}
+	rows := rowByStudentID(t, data)
+	got := rows["S101"]
+	if got.Status != GradeStatusReviewed ||
+		!sameScore(got.AutoScore, scorePtr(60)) ||
+		!sameInt64Ptr(got.AutoSourceSubmissionID, &reviewedB) ||
+		!sameScore(got.GradedAutoScore, scorePtr(30)) ||
+		!sameScore(got.FinalScore, scorePtr(75)) {
+		t.Fatalf("已批阅行分值不正确: %+v", got)
+	}
+	if pendingRow := rows["S102"]; pendingRow.Status != GradeStatusPending ||
+		!sameScore(pendingRow.AutoScore, scorePtr(30)) ||
+		!sameInt64Ptr(pendingRow.AutoSourceSubmissionID, &pendingSub) ||
+		pendingRow.GradedAutoScore != nil || pendingRow.FinalScore != nil {
+		t.Fatalf("未批阅行分值不正确: %+v", pendingRow)
+	}
+	if notTestedRow := rows["S103"]; notTestedRow.Status != GradeStatusNotTested ||
+		notTestedRow.AutoScore != nil || notTestedRow.AutoSourceSubmissionID != nil ||
+		notTestedRow.GradedAutoScore != nil || notTestedRow.FinalScore != nil ||
+		notTestedRow.SubmissionID == nil || *notTestedRow.SubmissionID != notTestedSub {
+		t.Fatalf("未测试行应保留提交 ID 且分值为空: %+v", notTestedRow)
+	}
+
+	header := []string{
+		"学号", "姓名", "状态", "小组号", "小组名", "提交ID",
+		"客观分", "客观分来源提交ID", "批阅时客观分",
+		"主观分", "加分", "个人权重", "个人加减分", "个人最终成绩", "评语",
+	}
+	csvBody, _, _, err := e.grades.Export(e.ctx, exp.ID, GradeFormatCSV)
+	if err != nil {
+		t.Fatalf("导出 CSV 失败: %v", err)
+	}
+	if !bytes.HasPrefix(csvBody, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatal("CSV 必须带 UTF-8 BOM")
+	}
+	records, err := csv.NewReader(bytes.NewReader(csvBody[3:])).ReadAll()
+	if err != nil {
+		t.Fatalf("解析 CSV 失败: %v", err)
+	}
+	if len(records[0]) != 15 || !equalCells(records[0], header) {
+		t.Fatalf("CSV 表头应为 15 列且顺序一致: %v", records[0])
+	}
+	csvByStudent := mapByStudent(records[1:])
+	csvReviewed := csvByStudent["S101"]
+	if len(csvReviewed) != 15 || csvReviewed[6] != "60.00" ||
+		csvReviewed[7] != strconv.FormatInt(reviewedB, 10) || csvReviewed[8] != "30.00" ||
+		csvReviewed[9] != "10.00" || csvReviewed[10] != "5.00" ||
+		csvReviewed[13] != "75.00" || csvReviewed[14] != "完成度良好" {
+		t.Fatalf("CSV 已批阅行单元格不正确: %v", csvReviewed)
+	}
+	csvPending := csvByStudent["S102"]
+	if csvPending[6] != "30.00" || csvPending[7] != strconv.FormatInt(pendingSub, 10) ||
+		csvPending[8] != "" || csvPending[13] != "" {
+		t.Fatalf("CSV 未批阅行单元格不正确: %v", csvPending)
+	}
+	csvNotTested := csvByStudent["S103"]
+	if csvNotTested[6] != "" || csvNotTested[7] != "" || csvNotTested[8] != "" || csvNotTested[13] != "" {
+		t.Fatalf("CSV 未测试行分值应为空: %v", csvNotTested)
+	}
+
+	xlsxBody, _, _, err := e.grades.Export(e.ctx, exp.ID, GradeFormatXLSX)
+	if err != nil {
+		t.Fatalf("导出 XLSX 失败: %v", err)
+	}
+	file, err := excelize.OpenReader(bytes.NewReader(xlsxBody))
+	if err != nil {
+		t.Fatalf("打开 XLSX 失败: %v", err)
+	}
+	defer func() { _ = file.Close() }()
+	xlsxRows, err := file.GetRows(file.GetSheetName(0))
+	if err != nil {
+		t.Fatalf("读取 XLSX 失败: %v", err)
+	}
+	if len(xlsxRows) != len(records) {
+		t.Fatalf("XLSX 行数应与 CSV 一致: %d vs %d", len(xlsxRows), len(records))
+	}
+	if len(xlsxRows[0]) != 15 || !equalCells(xlsxRows[0], header) {
+		t.Fatalf("XLSX 表头应为 15 列且顺序一致: %v", xlsxRows[0])
+	}
+	xlsxReviewed := mapByStudent(xlsxRows[1:])["S101"]
+	if len(xlsxReviewed) != 15 || xlsxReviewed[6] != "60.00" ||
+		xlsxReviewed[7] != strconv.FormatInt(reviewedB, 10) || xlsxReviewed[8] != "30.00" ||
+		xlsxReviewed[13] != "75.00" || xlsxReviewed[14] != "完成度良好" {
+		t.Fatalf("XLSX 已批阅行单元格不正确: %v", xlsxReviewed)
+	}
+	assertThreeWayConsistent(t, e, exp.ID, data, []rosterStudent{reviewed, pending, notTested})
+}
+
+// TestGradeExportUnreviewedManualSelectionConsistency 验证未批阅正式版手动指定未测/低分/高分版本时，
+// 进度总览与导出采用一致的组最高候选与生效客观分。
+func TestGradeExportUnreviewedManualSelectionConsistency(t *testing.T) {
+	e := newGradeEnv(t)
+	exp := e.offlineExperiment(t)
+	student := e.seedRosterStudent(t, "M101", "手动选版", 2)
+	v1 := e.submitFor(t, exp.ID, student, tenTablesCSV())
+	e.judgeFor(t, v1)
+	if err := e.db.Exec("UPDATE submissions SET auto_score = 60 WHERE id = ?", v1).Error; err != nil {
+		t.Fatal(err)
+	}
+	v2 := e.submitFor(t, exp.ID, student, tenTablesCSV())
+	v3 := e.submitFor(t, exp.ID, student, tenTablesCSV())
+	e.judgeFor(t, v3)
+	if err := e.db.Exec("UPDATE submissions SET auto_score = 20 WHERE id = ?", v3).Error; err != nil {
+		t.Fatal(err)
+	}
+	expectProgress := func(wantEffective *float64, wantSource *int64) {
+		t.Helper()
+		progress, err := e.review.Progress(e.ctx, exp.ID, "", "")
+		if err != nil {
+			t.Fatalf("读取进度失败: %v", err)
+		}
+		var group *GroupProgressDTO
+		for i := range progress.Groups {
+			if progress.Groups[i].GroupID == student.groupID {
+				group = &progress.Groups[i]
+			}
+		}
+		if group == nil {
+			t.Fatalf("进度缺少小组 %d", student.groupID)
+		}
+		if !sameScore(group.BestAutoScore, scorePtr(60)) ||
+			!sameInt64Ptr(group.BestAutoSubmissionID, idPtr(v1)) ||
+			!sameScore(group.EffectiveAutoScore, wantEffective) ||
+			!sameInt64Ptr(group.EffectiveAutoSourceID, wantSource) {
+			t.Fatalf("进度候选/生效分不符: best=%v/%v effective=%v/%v",
+				group.BestAutoScore, group.BestAutoSubmissionID,
+				group.EffectiveAutoScore, group.EffectiveAutoSourceID)
+		}
+	}
+	rowOf := func() GradeRowDTO {
+		t.Helper()
+		data, err := e.grades.Rows(e.ctx, exp.ID)
+		if err != nil {
+			t.Fatalf("导出失败: %v", err)
+		}
+		return rowByStudentID(t, data)["M101"]
+	}
+
+	// 手动指定未测 v2：生效分为空，进度仍保留组最高候选 60（v1）。
+	if _, err := e.review.SetFinal(e.ctx, v2, nil); err != nil {
+		t.Fatal(err)
+	}
+	expectProgress(nil, nil)
+	if row := rowOf(); row.Status != GradeStatusNotTested || row.SubmissionID == nil || *row.SubmissionID != v2 ||
+		row.AutoScore != nil || row.AutoSourceSubmissionID != nil ||
+		row.GradedAutoScore != nil || row.FinalScore != nil {
+		t.Fatalf("手动指定未测版导出行应生效分为空: %+v", row)
+	}
+
+	// 手动指定低分 v3（20）：进度与导出均采用组最高候选 60（v1）。
+	if _, err := e.review.SetFinal(e.ctx, v3, nil); err != nil {
+		t.Fatal(err)
+	}
+	expectProgress(scorePtr(60), idPtr(v1))
+	if row := rowOf(); row.Status != GradeStatusPending || row.SubmissionID == nil || *row.SubmissionID != v3 ||
+		!sameScore(row.AutoScore, scorePtr(60)) || !sameInt64Ptr(row.AutoSourceSubmissionID, idPtr(v1)) ||
+		row.GradedAutoScore != nil || row.FinalScore != nil {
+		t.Fatalf("手动指定低分版应采用一致的组最高候选 60: %+v", row)
+	}
+
+	// 手动指定高分 v1（60）：来源为自身。
+	if _, err := e.review.SetFinal(e.ctx, v1, nil); err != nil {
+		t.Fatal(err)
+	}
+	expectProgress(scorePtr(60), idPtr(v1))
+	if row := rowOf(); !sameScore(row.AutoScore, scorePtr(60)) ||
+		!sameInt64Ptr(row.AutoSourceSubmissionID, idPtr(v1)) {
+		t.Fatalf("手动指定高分版来源应为自身: %+v", row)
+	}
+}
+
+// TestGradeExportLegacyReviewedScoring 验证存量已批阅记录无需任何新操作即按
+// 「截止前最高有效客观分 60」与「批阅时客观分 40」较大值取 60，总评 60+30=90；
+// 不按实验状态过滤（归档实验同样生效），并核对导出、学生端与进度三方一致。
+func TestGradeExportLegacyReviewedScoring(t *testing.T) {
+	e := newGradeEnv(t)
+	exp := e.offlineExperiment(t)
+	student := rosterStudent{studentID: "1001", realName: "张三", userID: e.userID, groupID: e.groupID}
+	e.seedRosterOnly(t, "1001", "张三")
+	legacyFinal := e.submitFor(t, exp.ID, student, tenTablesCSV())
+	e.judgeFor(t, legacyFinal)
+	e.markReviewedWithSnapshot(t, legacyFinal, 40, 30, 0, []model.MemberSnapshot{
+		{UserID: e.userID, StudentID: "1001", RealName: "张三", Weight: 1, Offset: 0},
+	})
+	higher := e.submitFor(t, exp.ID, student, tenTablesCSV())
+	e.judgeFor(t, higher)
+	if err := e.db.Exec("UPDATE submissions SET auto_score = 60 WHERE id = ?", higher).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Exec("UPDATE experiments SET archived = TRUE WHERE id = ?", exp.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := e.grades.Rows(e.ctx, exp.ID)
+	if err != nil {
+		t.Fatalf("导出失败: %v", err)
+	}
+	row := rowByStudentID(t, data)["1001"]
+	if row.Status != GradeStatusReviewed || row.SubmissionID == nil || *row.SubmissionID != legacyFinal ||
+		!sameScore(row.AutoScore, scorePtr(60)) || !sameInt64Ptr(row.AutoSourceSubmissionID, idPtr(higher)) ||
+		!sameScore(row.GradedAutoScore, scorePtr(40)) || !sameScore(row.FinalScore, scorePtr(90)) {
+		t.Fatalf("存量已批阅记录应直接按 60+30=90 计算: %+v", row)
+	}
+	grades, err := e.subs.MyGrades(e.ctx, e.userID, &exp.ID)
+	if err != nil || len(grades) != 1 || !sameScore(grades[0].FinalScore, scorePtr(90)) ||
+		!sameScore(grades[0].AutoScore, scorePtr(60)) ||
+		!sameInt64Ptr(grades[0].AutoSourceSubmissionID, idPtr(higher)) ||
+		!sameScore(grades[0].GradedAutoScore, scorePtr(40)) {
+		t.Fatalf("存量记录学生端应为 90 且带来源: %v %+v", err, grades)
+	}
+	progress, err := e.review.Progress(e.ctx, exp.ID, "", "")
+	if err != nil || len(progress.Groups) != 1 {
+		t.Fatalf("读取进度失败: %v %+v", err, progress)
+	}
+	group := progress.Groups[0]
+	if !sameScore(group.BestAutoScore, scorePtr(60)) || !sameInt64Ptr(group.BestAutoSubmissionID, idPtr(higher)) ||
+		!sameScore(group.EffectiveAutoScore, scorePtr(60)) || !sameInt64Ptr(group.EffectiveAutoSourceID, idPtr(higher)) {
+		t.Fatalf("进度应展示最高 60 与来源 %d: %+v", higher, group)
+	}
+	assertThreeWayConsistent(t, e, exp.ID, data, []rosterStudent{student})
+}
+
+// TestGradeExportObjectiveUsesReviewedGroupAfterMove 验证批后调组学生按原成绩所属小组取最高客观分，
+// 绝不取新组更高分。
+func TestGradeExportObjectiveUsesReviewedGroupAfterMove(t *testing.T) {
+	e := newGradeEnv(t)
+	exp := e.offlineExperiment(t)
+	original := rosterStudent{studentID: "1001", realName: "张三", userID: e.userID, groupID: e.groupID}
+	e.seedRosterOnly(t, "1001", "张三")
+	vReviewed := e.submitFor(t, exp.ID, original, tenTablesCSV())
+	e.judgeFor(t, vReviewed)
+	if _, err := e.review.Review(e.ctx, e.staffID(), vReviewed, reviewInput(1, 10, 0)); err != nil {
+		t.Fatalf("批阅失败: %v", err)
+	}
+	vHigh := e.submitFor(t, exp.ID, original, tenTablesCSV())
+	e.judgeFor(t, vHigh)
+	if err := e.db.Exec("UPDATE submissions SET auto_score = 60 WHERE id = ?", vHigh).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 新组另一名学生评测得 90 分，随后把张三调入新组。
+	newGroupStudent := e.seedRosterStudent(t, "N201", "新组同学", 2)
+	newGroupSub := e.submitFor(t, exp.ID, newGroupStudent, tenTablesCSV())
+	e.judgeFor(t, newGroupSub)
+	if err := e.db.Exec("UPDATE submissions SET auto_score = 90 WHERE id = ?", newGroupSub).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := e.db.Model(&model.LabGroupMember{}).Where("user_id = ?", e.userID).
+		Update("group_id", newGroupStudent.groupID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	grades, err := e.subs.MyGrades(e.ctx, e.userID, &exp.ID)
+	if err != nil || len(grades) != 1 || !sameScore(grades[0].FinalScore, scorePtr(70)) ||
+		!sameScore(grades[0].AutoScore, scorePtr(60)) ||
+		!sameInt64Ptr(grades[0].AutoSourceSubmissionID, idPtr(vHigh)) {
+		t.Fatalf("调组后应按原组最高 60 计算 70，不取新组 90: %v %+v", err, grades)
+	}
+	data, err := e.grades.Rows(e.ctx, exp.ID)
+	if err != nil {
+		t.Fatalf("导出失败: %v", err)
+	}
+	rows := rowByStudentID(t, data)
+	if row := rows["1001"]; row.Status != GradeStatusReviewed || !sameScore(row.FinalScore, scorePtr(70)) ||
+		!sameScore(row.AutoScore, scorePtr(60)) || !sameInt64Ptr(row.AutoSourceSubmissionID, idPtr(vHigh)) {
+		t.Fatalf("导出应按原组最高 60 计算 70: %+v", row)
+	}
+	if other := rows["N201"]; other.Status != GradeStatusPending || !sameScore(other.AutoScore, scorePtr(90)) {
+		t.Fatalf("新组同学未批阅应按新组 90 输出: %+v", other)
+	}
+}
+
+// TestGradeExportRejectsCorruptReviewedRecords 验证导出遇到损坏的已批阅记录或
+// 快照学号与用户 ID 不一致时显式报错，不静默降级或空指针解引用。
+func TestGradeExportRejectsCorruptReviewedRecords(t *testing.T) {
+	t.Run("缺少批阅时客观分", func(t *testing.T) {
+		e := newGradeEnv(t)
+		exp := e.offlineExperiment(t)
+		student := e.seedRosterStudent(t, "C101", "损坏甲", 2)
+		sub := e.submitFor(t, exp.ID, student, tenTablesCSV())
+		e.judgeFor(t, sub)
+		if _, err := e.review.Review(e.ctx, e.staffID(), sub, reviewInput(1, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.db.Exec("UPDATE submissions SET graded_auto_score = NULL WHERE id = ?", sub).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.grades.Rows(e.ctx, exp.ID); err == nil {
+			t.Fatal("损坏的已批阅记录导出必须报错")
+		}
+	})
+	t.Run("快照学号与用户不一致", func(t *testing.T) {
+		e := newGradeEnv(t)
+		exp := e.offlineExperiment(t)
+		student := e.seedRosterStudent(t, "C102", "损坏乙", 2)
+		sub := e.submitFor(t, exp.ID, student, tenTablesCSV())
+		e.judgeFor(t, sub)
+		if _, err := e.review.Review(e.ctx, e.staffID(), sub, reviewInput(1, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		otherUser := e.newOtherStudent(t)
+		if err := e.db.Exec(
+			"UPDATE submissions SET member_snapshot = jsonb_set(member_snapshot, '{0,user_id}', to_jsonb(?::bigint)) WHERE id = ?",
+			otherUser, sub).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.grades.Rows(e.ctx, exp.ID); err == nil {
+			t.Fatal("StudentID 与 UserID 不一致时导出必须显式报错")
+		}
+	})
 }

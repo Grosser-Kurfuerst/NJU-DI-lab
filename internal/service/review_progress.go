@@ -25,16 +25,20 @@ type ProgressMemberDTO struct {
 
 // GroupProgressDTO 是单个小组的提交与批阅进度。
 type GroupProgressDTO struct {
-	GroupID           int64                 `json:"group_id"`
-	GroupNo           int                   `json:"group_no"`
-	Name              string                `json:"name"`
-	Locked            bool                  `json:"locked"`
-	LatestSubmittedAt *time.Time            `json:"latest_submitted_at"`
-	FinalSubmission   *ReviewSubmissionDTO  `json:"final_submission"`
-	SubmissionCount   int                   `json:"submission_count"`
-	ReviewStatus      string                `json:"review_status"`
-	Members           []ProgressMemberDTO   `json:"members"`
-	Submissions       []ReviewSubmissionDTO `json:"submissions"`
+	GroupID               int64                 `json:"group_id"`
+	GroupNo               int                   `json:"group_no"`
+	Name                  string                `json:"name"`
+	Locked                bool                  `json:"locked"`
+	LatestSubmittedAt     *time.Time            `json:"latest_submitted_at"`
+	FinalSubmission       *ReviewSubmissionDTO  `json:"final_submission"`
+	BestAutoScore         *float64              `json:"best_auto_score"`
+	BestAutoSubmissionID  *int64                `json:"best_auto_submission_id"`
+	EffectiveAutoScore    *float64              `json:"effective_auto_score"`
+	EffectiveAutoSourceID *int64                `json:"effective_auto_source_id"`
+	SubmissionCount       int                   `json:"submission_count"`
+	ReviewStatus          string                `json:"review_status"`
+	Members               []ProgressMemberDTO   `json:"members"`
+	Submissions           []ReviewSubmissionDTO `json:"submissions"`
 }
 
 // ExperimentProgressDTO 是全量小组进度总览。
@@ -109,7 +113,10 @@ func (s *ReviewService) Progress(ctx context.Context, experimentID int64, status
 	}
 	for i := range groups {
 		group := &groups[i]
-		progress := buildGroupProgress(group, byGroup[group.ID], membersByGroup[group.ID], userByID)
+		progress, err := buildGroupProgress(group, byGroup[group.ID], membersByGroup[group.ID], userByID, &exp)
+		if err != nil {
+			return nil, err
+		}
 		if !matchesProgressFilter(&progress, filter) || !matchesProgressKeyword(&progress, keyword) {
 			continue
 		}
@@ -118,14 +125,16 @@ func (s *ReviewService) Progress(ctx context.Context, experimentID int64, status
 	return out, nil
 }
 
-// buildGroupProgress 汇总单个小组的提交历史、正式版与成员系数（members 已按小组归拢）。
+// buildGroupProgress 汇总单个小组的提交历史、正式版、生效客观分与成员系数（members 已按小组归拢）。
+// 已批阅正式版缺少固化字段时直接返回错误暴露损坏数据，不静默降级。
 func buildGroupProgress(group *model.LabGroup, submissions []model.Submission,
-	members []model.LabGroupMember, userByID map[int64]model.User) GroupProgressDTO {
+	members []model.LabGroupMember, userByID map[int64]model.User, exp *model.Experiment) (GroupProgressDTO, error) {
 	progress := GroupProgressDTO{
 		GroupID: group.ID, GroupNo: group.GroupNo, Name: group.Name, Locked: group.Locked,
 		SubmissionCount: len(submissions), ReviewStatus: ReviewStatusNotSubmitted,
 		Members: make([]ProgressMemberDTO, 0), Submissions: make([]ReviewSubmissionDTO, 0, len(submissions)),
 	}
+	pureManual := isPureManualExperiment(exp)
 	var final *model.Submission
 	for i := range submissions {
 		sub := &submissions[i]
@@ -148,6 +157,33 @@ func buildGroupProgress(group *model.LabGroup, submissions []model.Submission,
 			progress.ReviewStatus = ReviewStatusPendingReview
 		}
 	}
+	// 纯人工实验不参与组内历史客观分取最大。
+	var best *objectiveScore
+	if !pureManual {
+		best = pickBestObjective(submissions, exp.Deadline)
+		if best != nil {
+			score, id := best.Score, best.SubmissionID
+			progress.BestAutoScore = &score
+			progress.BestAutoSubmissionID = &id
+		}
+	}
+	if final != nil {
+		var effective *objectiveScore
+		if final.ReviewedAt != nil {
+			obj, err := effectiveObjectiveScore(final, best, pureManual)
+			if err != nil {
+				return GroupProgressDTO{}, err
+			}
+			effective = &obj
+		} else {
+			effective = unreviewedObjectiveScore(final, best, pureManual)
+		}
+		if effective != nil {
+			score, id := effective.Score, effective.SubmissionID
+			progress.EffectiveAutoScore = &score
+			progress.EffectiveAutoSourceID = &id
+		}
+	}
 	for i := range members {
 		user := userByID[members[i].UserID]
 		member := ProgressMemberDTO{
@@ -161,7 +197,7 @@ func buildGroupProgress(group *model.LabGroup, submissions []model.Submission,
 		}
 		progress.Members = append(progress.Members, member)
 	}
-	return progress
+	return progress, nil
 }
 
 // matchesProgressFilter 判断小组是否命中批阅状态筛选。

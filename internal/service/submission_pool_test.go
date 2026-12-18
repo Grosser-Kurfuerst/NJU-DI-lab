@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -129,12 +130,43 @@ func (e *poolEnv) onlineUpload(t *testing.T) *SubmissionUpload {
 	}
 }
 
+// seedReviewedFinalForPool 在第 0 组写入一条已批阅正式版：批阅时客观分 20、主观分 10，
+// 另将本提交实时分置为 30，使并发提交时事务内必须执行 bestObjectiveScoresTx 才能算出 30+10=40。
+func seedReviewedFinalForPool(t *testing.T, e *poolEnv) (int64, float64) {
+	t.Helper()
+	dto, err := e.subs.Submit(context.Background(), e.userIDs[0], e.expID, e.groupIDs[0], e.onlineUpload(t))
+	if err != nil {
+		t.Fatalf("准备已批阅正式版提交失败: %v", err)
+	}
+	var user model.User
+	if err := e.db.First(&user, e.userIDs[0]).Error; err != nil {
+		t.Fatalf("读取用户失败: %v", err)
+	}
+	snapshot, err := json.Marshal([]model.MemberSnapshot{{
+		UserID: user.ID, StudentID: user.StudentID, RealName: user.RealName, Weight: 1, Offset: 0,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := e.db.Exec(`UPDATE submissions
+		SET is_final = TRUE, final_manual_selected = TRUE, reviewed_at = ?,
+		    graded_auto_score = 20, manual_score = 10, bonus_score = 0,
+		    member_snapshot = ?::jsonb,
+		    auto_score = 30, test_status = 'PASSED', run_seq = 1, valid_run_seq = 1, valid_judged_at = ?
+		WHERE id = ?`, now, string(snapshot), now, dto.ID).Error; err != nil {
+		t.Fatalf("写入已批阅正式版失败: %v", err)
+	}
+	return dto.ID, 10
+}
+
 // TestOnlineSubmitReusesTransactionConnection 验证在线提交在持锁事务内不再申请额外连接。
-// 未复用事务连接时，连接池上限等于并发事务数会让所有提交互相等待同一批连接而死锁。
+// 未复用事务连接时，连接池上限等于并发事务数（含已批阅正式版触发 bestObjectiveScoresTx）会互相等待同一批连接而死锁。
 func TestOnlineSubmitReusesTransactionConnection(t *testing.T) {
 	for _, poolSize := range []int{1, 3} {
 		t.Run(fmt.Sprintf("连接池上限%d并发%d", poolSize, 3), func(t *testing.T) {
 			e := newPoolEnv(t, 3)
+			reviewedID, reviewedManual := seedReviewedFinalForPool(t, e)
 			sqlDB, err := e.db.DB()
 			if err != nil {
 				t.Fatalf("获取连接池失败: %v", err)
@@ -148,6 +180,7 @@ func TestOnlineSubmitReusesTransactionConnection(t *testing.T) {
 
 			start := make(chan struct{})
 			var wg sync.WaitGroup
+			results := make([]*SubmissionDTO, len(e.userIDs))
 			errCh := make(chan error, len(e.userIDs))
 			for i := range e.userIDs {
 				wg.Add(1)
@@ -156,7 +189,10 @@ func TestOnlineSubmitReusesTransactionConnection(t *testing.T) {
 					<-start // 同步屏障：尽量让所有事务同时起跑
 					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()
-					_, err := e.subs.Submit(ctx, e.userIDs[idx], e.expID, e.groupIDs[idx], e.onlineUpload(t))
+					dto, err := e.subs.Submit(ctx, e.userIDs[idx], e.expID, e.groupIDs[idx], e.onlineUpload(t))
+					if err == nil {
+						results[idx] = dto
+					}
 					errCh <- err
 				}(i)
 			}
@@ -167,6 +203,19 @@ func TestOnlineSubmitReusesTransactionConnection(t *testing.T) {
 				if err != nil {
 					t.Fatalf("并发在线提交失败（连接池上限 %d）: %v", poolSize, err)
 				}
+			}
+
+			// 第 0 组带已批阅正式版：事务内执行 bestObjectiveScoresTx 取最高有效分 30 + 主观 10 = 40。
+			got := results[0]
+			if got == nil || got.MyFinalScore == nil || *got.MyFinalScore != 30+reviewedManual {
+				t.Fatalf("已批阅小组提交响应应返回 40（最高客观 30 + 主观 10），实际 %+v", got)
+			}
+			var reviewed model.Submission
+			if err := e.db.First(&reviewed, reviewedID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if reviewed.GradedAutoScore == nil || *reviewed.GradedAutoScore != 20 {
+				t.Fatalf("批阅时客观分快照应保持 20: %+v", reviewed)
 			}
 
 			var finals int64

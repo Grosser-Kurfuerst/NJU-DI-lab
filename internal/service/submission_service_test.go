@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -557,7 +558,7 @@ func TestFinalScoreForStudentFormula(t *testing.T) {
 	graded := 60.0
 	manual := 30.0
 	sub := &model.Submission{
-		AutoScore: 0, GradedAutoScore: &graded, ManualScore: &manual, BonusScore: 5,
+		ID: 101, AutoScore: 0, GradedAutoScore: &graded, ManualScore: &manual, BonusScore: 5,
 		ReviewedAt: &reviewed,
 		MemberSnapshot: []model.MemberSnapshot{
 			{UserID: 1, Weight: 1, Offset: 0},
@@ -565,46 +566,72 @@ func TestFinalScoreForStudentFormula(t *testing.T) {
 		},
 	}
 	cap := 90.0
-	got, err := finalScoreForStudent(sub, 1, &cap)
-	if err != nil || got == nil || *got != 90 {
-		t.Fatalf("封顶后应得 90，实际 %v/%v", got, err)
+	got, obj, err := finalScoreForStudent(sub, 1, nil, false, &cap)
+	if err != nil || got == nil || *got != 90 || obj == nil || obj.Score != 60 || obj.SubmissionID != 101 {
+		t.Fatalf("封顶后应得 90（来源自身 60），实际 %v/%v/%+v", got, err, obj)
 	}
-	got, err = finalScoreForStudent(sub, 2, &cap)
+	got, _, err = finalScoreForStudent(sub, 2, nil, false, &cap)
 	if err != nil || got == nil || *got != 70 {
 		t.Fatalf("个人系数折算应得 70，实际 %v/%v", got, err)
 	}
-	if got, err := finalScoreForStudent(sub, 3, nil); err != nil || got != nil {
-		t.Fatalf("不在快照中的成员应为 null，实际 %v/%v", got, err)
+	if got, obj, err := finalScoreForStudent(sub, 3, nil, false, nil); err != nil || got != nil || obj != nil {
+		t.Fatalf("不在快照中的成员应为 null，实际 %v/%v/%+v", got, err, obj)
 	}
-	if got, err := finalScoreForStudent(&model.Submission{}, 1, nil); err != nil || got != nil {
-		t.Fatalf("未批阅应为 null，实际 %v/%v", got, err)
+	if got, obj, err := finalScoreForStudent(&model.Submission{}, 1, nil, false, nil); err != nil || got != nil || obj != nil {
+		t.Fatalf("未批阅应为 null，实际 %v/%v/%+v", got, err, obj)
+	}
+
+	// best == nil / best < graded / best == graded（含容差内抖动）/ best > graded / 纯人工忽略 best。
+	lower := &objectiveScore{SubmissionID: 202, Score: 50}
+	got, obj, err = finalScoreForStudent(sub, 1, lower, false, nil)
+	if err != nil || got == nil || *got != 95 || obj == nil || obj.Score != 60 || obj.SubmissionID != 101 {
+		t.Fatalf("best < graded 应保留批阅快照 60：%v/%v/%+v", got, err, obj)
+	}
+	equal := &objectiveScore{SubmissionID: 202, Score: 60}
+	if _, obj, err = finalScoreForStudent(sub, 1, equal, false, nil); err != nil || obj == nil ||
+		obj.Score != 60 || obj.SubmissionID != 101 {
+		t.Fatalf("best == graded 来源应保留被批阅提交：%v/%+v", err, obj)
+	}
+	withinEpsilon := &objectiveScore{SubmissionID: 202, Score: 60 + judge.ScoreEpsilon/2}
+	if _, obj, err = finalScoreForStudent(sub, 1, withinEpsilon, false, nil); err != nil || obj == nil ||
+		obj.Score != 60 || obj.SubmissionID != 101 {
+		t.Fatalf("容差内抖动不应漂移来源：%v/%+v", err, obj)
+	}
+	higher := &objectiveScore{SubmissionID: 202, Score: 80}
+	got, obj, err = finalScoreForStudent(sub, 1, higher, false, nil)
+	if err != nil || got == nil || *got != 115 || obj == nil || obj.Score != 80 || obj.SubmissionID != 202 {
+		t.Fatalf("best > graded 应采用 80 与来源 202：%v/%v/%+v", got, err, obj)
+	}
+	got, obj, err = finalScoreForStudent(sub, 1, higher, true, nil)
+	if err != nil || got == nil || *got != 95 || obj == nil || obj.Score != 60 || obj.SubmissionID != 101 {
+		t.Fatalf("纯人工实验应忽略更高 best：%v/%v/%+v", got, err, obj)
 	}
 
 	// 已批阅但缺少固化字段必须显式报错，绝不回退实时分或默认 0 分。
 	missingGraded := &model.Submission{
-		AutoScore: 88, ManualScore: &manual, ReviewedAt: &reviewed,
+		ID: 102, AutoScore: 88, ManualScore: &manual, ReviewedAt: &reviewed,
 		MemberSnapshot: []model.MemberSnapshot{{UserID: 1, Weight: 1, Offset: 0}},
 	}
-	if _, err := finalScoreForStudent(missingGraded, 1, nil); err == nil {
+	if _, _, err := finalScoreForStudent(missingGraded, 1, higher, false, nil); err == nil {
 		t.Fatal("缺少固化客观分应返回数据异常")
 	}
 	missingManual := &model.Submission{
-		AutoScore: 88, GradedAutoScore: &graded, ReviewedAt: &reviewed,
+		ID: 103, AutoScore: 88, GradedAutoScore: &graded, ReviewedAt: &reviewed,
 		MemberSnapshot: []model.MemberSnapshot{{UserID: 1, Weight: 1, Offset: 0}},
 	}
-	if _, err := finalScoreForStudent(missingManual, 1, nil); err == nil {
+	if _, _, err := finalScoreForStudent(missingManual, 1, nil, false, nil); err == nil {
 		t.Fatal("缺少人工分应返回数据异常")
 	}
 	// 固化客观分为 0 时应正常计算。
 	zero := 0.0
 	zeroSub := &model.Submission{
-		AutoScore: 88, GradedAutoScore: &zero, ManualScore: &manual, BonusScore: 0,
+		ID: 104, AutoScore: 88, GradedAutoScore: &zero, ManualScore: &manual, BonusScore: 0,
 		ReviewedAt:     &reviewed,
 		MemberSnapshot: []model.MemberSnapshot{{UserID: 1, Weight: 1, Offset: 0}},
 	}
-	got, err = finalScoreForStudent(zeroSub, 1, nil)
-	if err != nil || got == nil || *got != 30 {
-		t.Fatalf("固化 0 分应得 30，实际 %v/%v", got, err)
+	got, obj, err = finalScoreForStudent(zeroSub, 1, nil, false, nil)
+	if err != nil || got == nil || *got != 30 || obj == nil || obj.Score != 0 || obj.SubmissionID != 104 {
+		t.Fatalf("固化 0 分应得 30，实际 %v/%v/%+v", got, err, obj)
 	}
 }
 
@@ -1052,4 +1079,190 @@ func TestSubmitRollsBackWhenFinalScoreQueryFails(t *testing.T) {
 		t.Fatalf("成绩查询失败应整体回滚，仅保留历史提交，实际 %d", got)
 	}
 	e.assertNoTempFiles(t)
+}
+
+// setSubmissionScoreState 直接写入提交的实时评测状态，用于构造最高有效客观分、截止边界与存量历史场景。
+func (e *submissionEnv) setSubmissionScoreState(t *testing.T, id int64,
+	autoScore float64, runSeq int, validJudgedAt *time.Time, createdAt time.Time) {
+	t.Helper()
+	var judged any
+	if validJudgedAt != nil {
+		judged = *validJudgedAt
+	}
+	if err := e.db.Exec(`UPDATE submissions
+		SET auto_score = ?, test_status = 'PASSED', run_seq = ?, valid_run_seq = ?,
+		    valid_judged_at = ?, created_at = ?
+		WHERE id = ?`, autoScore, runSeq, runSeq, judged, createdAt, id).Error; err != nil {
+		t.Fatalf("写入提交评测状态失败: %v", err)
+	}
+}
+
+// loadGroupSubmissions 直接读取某实验某小组的全部提交，供 SQL 与内存选优对比。
+func (e *submissionEnv) loadGroupSubmissions(t *testing.T, experimentID, groupID int64) []model.Submission {
+	t.Helper()
+	var submissions []model.Submission
+	if err := e.db.Where("experiment_id = ? AND group_id = ?", experimentID, groupID).
+		Order("id ASC").Find(&submissions).Error; err != nil {
+		t.Fatalf("读取提交失败: %v", err)
+	}
+	return submissions
+}
+
+// TestBestObjectiveCutoffAndOrdering 验证最高有效客观分的排序规则、截止边界与纯人工排除，
+// 且 SQL 批量查询与内存选优 pickBestObjective 返回完全相同的候选。
+func TestBestObjectiveCutoffAndOrdering(t *testing.T) {
+	e := newSubmissionEnv(t)
+	base := time.Now().Add(-3 * time.Hour).Truncate(time.Microsecond)
+	t0 := base.Add(-10 * time.Minute)
+	t1 := base
+
+	// 同分排序：valid_judged_at 非空优于空值、较新者优先、仍相同取较大提交 ID。
+	tieExp := e.offlineExperiment(t)
+	tieSub := func(score float64, judgedAt *time.Time) int64 {
+		dto, err := e.subs.Submit(e.ctx, e.userID, tieExp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatalf("提交失败: %v", err)
+		}
+		e.setSubmissionScoreState(t, dto.ID, score, 1, judgedAt, base)
+		return dto.ID
+	}
+	_ = tieSub(30, &t0)
+	_ = tieSub(60, nil)
+	_ = tieSub(60, &t0)
+	_ = tieSub(60, &t1)
+	winner := tieSub(60, &t1)
+	_ = tieSub(60, nil)
+
+	loaded := e.loadGroupSubmissions(t, tieExp.ID, e.groupID)
+	picked := pickBestObjective(loaded, nil)
+	if picked == nil || picked.SubmissionID != winner || picked.Score != 60 {
+		t.Fatalf("内存选优应取最新时间且 ID 更大的 %d，实际 %+v", winner, picked)
+	}
+	scores, err := bestObjectiveScoresTx(e.db, []int64{tieExp.ID},
+		map[int64]experimentScoringMeta{tieExp.ID: {}})
+	if err != nil {
+		t.Fatalf("查询最高客观分失败: %v", err)
+	}
+	got, ok := scores[groupExpKey{ExperimentID: tieExp.ID, GroupID: e.groupID}]
+	if !ok || got.SubmissionID != winner || got.Score != 60 {
+		t.Fatalf("SQL 选优应与内存一致取 %d，实际 %+v/%v", winner, got, ok)
+	}
+	// 纯人工实验不参与取最高：SQL 不返回该实验条目。
+	pureScores, err := bestObjectiveScoresTx(e.db, []int64{tieExp.ID},
+		map[int64]experimentScoringMeta{tieExp.ID: {PureManual: true}})
+	if err != nil || len(pureScores) != 0 {
+		t.Fatalf("纯人工实验不应查询组最高客观分: %v %+v", err, pureScores)
+	}
+
+	// 截止边界：created_at == deadline 排除；截止前提交即使截止后完成评测仍纳入；deadline 为空不限制。
+	cutExp := e.offlineExperiment(t)
+	deadline := base.Add(10 * time.Minute)
+	cutSub := func(score float64, judgedAt time.Time, createdAt time.Time) int64 {
+		dto, err := e.subs.Submit(e.ctx, e.userID, cutExp.ID, e.groupID, e.upload(t))
+		if err != nil {
+			t.Fatalf("提交失败: %v", err)
+		}
+		e.setSubmissionScoreState(t, dto.ID, score, 1, &judgedAt, createdAt)
+		return dto.ID
+	}
+	atDeadline := cutSub(90, t0, deadline)
+	judgedAfterDeadline := cutSub(60, base.Add(20*time.Minute), base)
+	_ = cutSub(40, t1, base.Add(-5*time.Minute))
+	if err := e.db.Model(&model.Experiment{}).Where("id = ?", cutExp.ID).
+		Update("deadline", deadline).Error; err != nil {
+		t.Fatal(err)
+	}
+	checkCut := func(expectDeadline *time.Time, want int64) {
+		t.Helper()
+		loaded := e.loadGroupSubmissions(t, cutExp.ID, e.groupID)
+		if picked := pickBestObjective(loaded, expectDeadline); picked == nil || picked.SubmissionID != want {
+			t.Fatalf("内存选优应为 %d，实际 %+v", want, picked)
+		}
+		scores, err := bestObjectiveScoresTx(e.db, []int64{cutExp.ID},
+			map[int64]experimentScoringMeta{cutExp.ID: {}})
+		if err != nil {
+			t.Fatalf("查询最高客观分失败: %v", err)
+		}
+		got, ok := scores[groupExpKey{ExperimentID: cutExp.ID, GroupID: e.groupID}]
+		if !ok || got.SubmissionID != want {
+			t.Fatalf("SQL 选优应为 %d，实际 %+v/%v", want, got, ok)
+		}
+	}
+	checkCut(&deadline, judgedAfterDeadline)
+	// deadline 为空：created_at == deadline 的候选重新纳入并因 90 分胜出。
+	if err := e.db.Model(&model.Experiment{}).Where("id = ?", cutExp.ID).
+		Update("deadline", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	checkCut(nil, atDeadline)
+}
+
+// TestStudentQueriesUseSingleRepeatableReadSnapshot 验证 MyGrades 与 GroupSubmissions 的只读
+// REPEATABLE READ 事务：首条查询后由另一连接提交提分/降分，同一次响应内部不混用不同时间点的成绩。
+func TestStudentQueriesUseSingleRepeatableReadSnapshot(t *testing.T) {
+	e := newSubmissionEnv(t)
+	exp := e.offlineExperiment(t)
+	sub, err := e.subs.Submit(e.ctx, e.userID, exp.ID, e.groupID, e.upload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	e.setSubmissionScoreState(t, sub.ID, 30, 1, &now, now)
+	e.markReviewedFinal(t, sub.ID, 20, 10, 0) // 快照 30+10=40
+
+	var fired atomic.Bool
+	cbName := "test:separate_scoring_snapshot"
+	if err := e.db.Callback().Query().After("gorm:query").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement.Table != "submissions" || !fired.CompareAndSwap(false, true) {
+			return
+		}
+		// 在只读事务完成首条查询后、后续查询前，由另一连接提交分数变更。
+		if err := e.db.Session(&gorm.Session{NewDB: true}).
+			Exec("UPDATE submissions SET auto_score = 60 WHERE id = ?", sub.ID).Error; err != nil {
+			t.Errorf("并发更新 auto_score 失败: %v", err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = e.db.Callback().Query().Remove(cbName)
+	}()
+
+	grades, err := e.subs.MyGrades(e.ctx, e.userID, &exp.ID)
+	if err != nil {
+		t.Fatalf("读取个人成绩失败: %v", err)
+	}
+	if !fired.Load() {
+		t.Fatal("未触发并发更新")
+	}
+	if len(grades) != 1 || grades[0].FinalScore == nil || *grades[0].FinalScore != 40 ||
+		grades[0].AutoScore == nil || *grades[0].AutoScore != 30 {
+		t.Fatalf("MyGrades 单次响应应来自同一快照（30+10=40），实际 %+v", grades)
+	}
+	grades, err = e.subs.MyGrades(e.ctx, e.userID, &exp.ID)
+	if err != nil || len(grades) != 1 || grades[0].FinalScore == nil || *grades[0].FinalScore != 70 ||
+		grades[0].AutoScore == nil || *grades[0].AutoScore != 60 {
+		t.Fatalf("新请求应读取最新成绩 70，实际 %v %+v", err, grades)
+	}
+
+	// GroupSubmissions：历史查询后发生并发提分，同一次响应仍应保持旧快照（40）。
+	if err := e.db.Exec("UPDATE submissions SET auto_score = 30 WHERE id = ?", sub.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	fired.Store(false)
+	items, err := e.subs.GroupSubmissions(e.ctx, e.userID, &exp.ID)
+	if err != nil {
+		t.Fatalf("读取提交历史失败: %v", err)
+	}
+	if !fired.Load() {
+		t.Fatal("未触发并发更新")
+	}
+	if len(items) != 1 || items[0].MyFinalScore == nil || *items[0].MyFinalScore != 40 ||
+		items[0].AutoScore != 30 {
+		t.Fatalf("GroupSubmissions 单次响应应保持旧快照 40 与自身实时分 30，实际 %+v", items)
+	}
+	items, err = e.subs.GroupSubmissions(e.ctx, e.userID, &exp.ID)
+	if err != nil || len(items) != 1 || items[0].MyFinalScore == nil || *items[0].MyFinalScore != 70 {
+		t.Fatalf("新请求应读取最新成绩 70，实际 %v %+v", err, items)
+	}
 }

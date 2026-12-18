@@ -197,8 +197,9 @@ func (s *SubmissionService) Submit(ctx context.Context, userID, experimentID, gr
 			return err
 		}
 		isFinal = winnerID == created.ID
-		// 个人最终成绩按该实验已批阅正式版折算，同样在事务内完成读取。
-		if myFinalScore, err = reviewedFinalScoreTx(tx, experimentID, userID, locked.ScoreCap); err != nil {
+		// 个人最终成绩按该实验已批阅正式版折算（含截止前最高有效客观分），同样在事务内完成读取。
+		meta := experimentScoringMeta{ScoreCap: locked.ScoreCap, PureManual: isPureManualExperiment(&locked)}
+		if myFinalScore, err = reviewedFinalScoreTx(tx, experimentID, userID, meta); err != nil {
 			return err
 		}
 		return nil

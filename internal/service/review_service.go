@@ -141,6 +141,11 @@ func (s *ReviewService) Review(ctx context.Context, reviewerID, submissionID int
 			return err
 		}
 		gradedAuto, gradedRunSeq := gradedObjective(sub, exp)
+		// 纯人工实验不把历史自动评测明细固化为本次人工评分明细。
+		gradedResults := sub.ValidationResults
+		if isPureManualExperiment(exp) {
+			gradedResults = []judge.CheckResultItem{}
+		}
 		now := time.Now()
 		if err := setFinalSubmissionTx(tx, sub.ExperimentID, sub.GroupID, sub.ID); err != nil {
 			return err
@@ -149,7 +154,7 @@ func (s *ReviewService) Review(ctx context.Context, reviewerID, submissionID int
 			FinalManualSelected: true,
 			GradedAutoScore:     &gradedAuto,
 			GradedRunSeq:        &gradedRunSeq,
-			GradedResults:       sub.ValidationResults,
+			GradedResults:       gradedResults,
 			MemberSnapshot:      members,
 			MemberAdjustments:   in.MemberAdjustments,
 			ManualScore:         in.ManualScore,
@@ -238,7 +243,7 @@ func checkReviewableState(sub *model.Submission, exp *model.Experiment, expected
 	if sub.TestStatus == model.TestStatusQueued || sub.TestStatus == model.TestStatusTesting {
 		return response.Conflict(response.CodeReviewStale, "该提交正在排队或评测中，请等待本次评测完成")
 	}
-	if isPureManualExperiment(exp) && sub.TestStatus == model.TestStatusNotTested {
+	if isPureManualExperiment(exp) {
 		return nil
 	}
 	if sub.ValidRunSeq == nil {
@@ -268,7 +273,7 @@ func checkReviewScores(exp *model.Experiment, in ReviewInput) error {
 
 // gradedObjective 返回应固化的客观分与对应有效评测序号。
 func gradedObjective(sub *model.Submission, exp *model.Experiment) (float64, int) {
-	if isPureManualExperiment(exp) && sub.ValidRunSeq == nil {
+	if isPureManualExperiment(exp) {
 		return 0, 0
 	}
 	return sub.AutoScore, *sub.ValidRunSeq

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
@@ -43,45 +44,53 @@ type SubmissionDTO struct {
 }
 
 // GroupSubmissions 返回本组提交历史（可按实验过滤），并附带当前学生的折算最终成绩。
+// 整体在短只读 REPEATABLE READ 事务内完成，避免同一次响应混用重测前后的分数。
 func (s *SubmissionService) GroupSubmissions(ctx context.Context, userID int64, experimentID *int64) ([]SubmissionDTO, error) {
-	var member model.LabGroupMember
-	err := s.db.WithContext(ctx).Where("user_id = ?", userID).First(&member).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return []SubmissionDTO{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	q := s.db.WithContext(ctx).Model(&model.Submission{}).Where("group_id = ?", member.GroupID)
-	if experimentID != nil {
-		q = q.Where("experiment_id = ?", *experimentID)
-	}
-	var submissions []model.Submission
-	if err := q.Order("id DESC").Find(&submissions).Error; err != nil {
-		return nil, err
-	}
-	experimentIDs := distinctExperimentIDs(submissions)
-	scoreCaps, err := s.scoreCaps(ctx, experimentIDs)
-	if err != nil {
-		return nil, err
-	}
-	names, err := s.submitterNames(ctx, submissions)
-	if err != nil {
-		return nil, err
-	}
-	// 个人最终成绩统一按该实验当前正式且已批阅版本折算，与提交响应、成绩导出同一口径。
-	finalScores, err := finalScoresTx(s.db.WithContext(ctx), experimentIDs, userID, scoreCaps)
-	if err != nil {
-		return nil, err
-	}
-	items := make([]SubmissionDTO, 0, len(submissions))
-	for i := range submissions {
-		sub := &submissions[i]
-		dto := toSubmissionDTO(sub, names[sub.SubmitterID])
-		if score, ok := finalScores[sub.ExperimentID]; ok {
-			dto.MyFinalScore = score
+	items := []SubmissionDTO{}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var member model.LabGroupMember
+		err := tx.Where("user_id = ?", userID).First(&member).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
 		}
-		items = append(items, dto)
+		if err != nil {
+			return err
+		}
+		q := tx.Model(&model.Submission{}).Where("group_id = ?", member.GroupID)
+		if experimentID != nil {
+			q = q.Where("experiment_id = ?", *experimentID)
+		}
+		var submissions []model.Submission
+		if err := q.Order("id DESC").Find(&submissions).Error; err != nil {
+			return err
+		}
+		experimentIDs := distinctExperimentIDs(submissions)
+		metas, err := scoringMetasTx(tx, experimentIDs)
+		if err != nil {
+			return err
+		}
+		names, err := submitterNamesTx(tx, submissions)
+		if err != nil {
+			return err
+		}
+		// 个人最终成绩统一按该实验当前正式且已批阅版本折算，与提交响应、成绩导出同一口径。
+		finalScores, err := finalScoresTx(tx, experimentIDs, userID, metas)
+		if err != nil {
+			return err
+		}
+		items = make([]SubmissionDTO, 0, len(submissions))
+		for i := range submissions {
+			sub := &submissions[i]
+			dto := toSubmissionDTO(sub, names[sub.SubmitterID])
+			if score, ok := finalScores[sub.ExperimentID]; ok {
+				dto.MyFinalScore = score
+			}
+			items = append(items, dto)
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -123,8 +132,8 @@ func (s *SubmissionService) SubmissionFile(ctx context.Context, userID int64, st
 	}
 }
 
-// submitterNames 批量读取提交人姓名（避免 N+1）。
-func (s *SubmissionService) submitterNames(ctx context.Context, submissions []model.Submission) (map[int64]string, error) {
+// submitterNamesTx 批量读取提交人姓名（避免 N+1），必须使用调用方传入的 db/tx。
+func submitterNamesTx(db *gorm.DB, submissions []model.Submission) (map[int64]string, error) {
 	ids := make([]int64, 0, len(submissions))
 	seen := make(map[int64]bool, len(submissions))
 	for i := range submissions {
@@ -137,7 +146,7 @@ func (s *SubmissionService) submitterNames(ctx context.Context, submissions []mo
 		return map[int64]string{}, nil
 	}
 	var users []model.User
-	if err := s.db.WithContext(ctx).Select("id, real_name").Where("id IN ?", ids).Find(&users).Error; err != nil {
+	if err := db.Select("id, real_name").Where("id IN ?", ids).Find(&users).Error; err != nil {
 		return nil, err
 	}
 	names := make(map[int64]string, len(users))
@@ -160,20 +169,24 @@ func distinctExperimentIDs(submissions []model.Submission) []int64 {
 	return ids
 }
 
-// scoreCaps 读取若干实验的分数封顶值，供个人成绩折算使用。
-func (s *SubmissionService) scoreCaps(ctx context.Context, ids []int64) (map[int64]*float64, error) {
+// scoringMetasTx 读取若干实验的分数封顶与是否纯人工，供个人成绩折算与最高客观分查询使用。
+func scoringMetasTx(db *gorm.DB, ids []int64) (map[int64]experimentScoringMeta, error) {
+	metas := make(map[int64]experimentScoringMeta, len(ids))
 	if len(ids) == 0 {
-		return map[int64]*float64{}, nil
+		return metas, nil
 	}
 	var experiments []model.Experiment
-	if err := s.db.WithContext(ctx).Select("id, score_cap").Where("id IN ?", ids).Find(&experiments).Error; err != nil {
+	if err := db.Select("id, score_cap, auto_max_score, test_unit_id").Where("id IN ?", ids).
+		Find(&experiments).Error; err != nil {
 		return nil, err
 	}
-	caps := make(map[int64]*float64, len(experiments))
 	for i := range experiments {
-		caps[experiments[i].ID] = experiments[i].ScoreCap
+		metas[experiments[i].ID] = experimentScoringMeta{
+			ScoreCap:   experiments[i].ScoreCap,
+			PureManual: isPureManualExperiment(&experiments[i]),
+		}
 	}
-	return caps, nil
+	return metas, nil
 }
 
 // toSubmissionDTO 转换为视图；个人最终成绩由调用方按 finalScoresTx 结果填充。
@@ -206,71 +219,83 @@ func toSubmissionDTO(sub *model.Submission, submitterName string) SubmissionDTO 
 // MyGradeDTO 是学生在某实验的个人最终成绩与归属，独立于当前小组的提交历史。
 // 只暴露该学生自己的成绩与归属小组信息，不含其他小组的提交记录或文件。
 type MyGradeDTO struct {
-	ExperimentID    int64      `json:"experiment_id"`
-	SubmissionID    int64      `json:"submission_id"`
-	GroupID         int64      `json:"group_id"`
-	GroupNo         int        `json:"group_no"`
-	GroupName       string     `json:"group_name"`
-	FinalScore      *float64   `json:"final_score"`
-	GradedAutoScore *float64   `json:"graded_auto_score"`
-	ManualScore     *float64   `json:"manual_score"`
-	BonusScore      float64    `json:"bonus_score"`
-	ReviewComment   string     `json:"review_comment"`
-	ReviewedAt      *time.Time `json:"reviewed_at"`
+	ExperimentID           int64      `json:"experiment_id"`
+	SubmissionID           int64      `json:"submission_id"`
+	GroupID                int64      `json:"group_id"`
+	GroupNo                int        `json:"group_no"`
+	GroupName              string     `json:"group_name"`
+	FinalScore             *float64   `json:"final_score"`
+	AutoScore              *float64   `json:"auto_score"`
+	AutoSourceSubmissionID *int64     `json:"auto_source_submission_id"`
+	GradedAutoScore        *float64   `json:"graded_auto_score"`
+	ManualScore            *float64   `json:"manual_score"`
+	BonusScore             float64    `json:"bonus_score"`
+	ReviewComment          string     `json:"review_comment"`
+	ReviewedAt             *time.Time `json:"reviewed_at"`
 }
 
 // MyGrades 返回学生的实验维度个人成绩：按已批阅正式版成员快照归属，
 // 覆盖批后调组、新组无提交/未批阅、已被移出小组等场景。
+// 整体在短只读 REPEATABLE READ 事务内完成，保证生效客观分与最终成绩来自同一快照。
 func (s *SubmissionService) MyGrades(ctx context.Context, userID int64, experimentID *int64) ([]MyGradeDTO, error) {
-	db := s.db.WithContext(ctx)
-	var experimentIDs []int64
-	if experimentID != nil {
-		experimentIDs = []int64{*experimentID}
-	} else {
-		if err := db.Model(&model.Submission{}).
-			Where("is_final = TRUE AND reviewed_at IS NOT NULL").
-			Distinct().Order("experiment_id ASC").Pluck("experiment_id", &experimentIDs).Error; err != nil {
-			return nil, err
+	items := []MyGradeDTO{}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var experimentIDs []int64
+		if experimentID != nil {
+			experimentIDs = []int64{*experimentID}
+		} else {
+			if err := tx.Model(&model.Submission{}).
+				Where("is_final = TRUE AND reviewed_at IS NOT NULL").
+				Distinct().Order("experiment_id ASC").Pluck("experiment_id", &experimentIDs).Error; err != nil {
+				return err
+			}
 		}
-	}
-	scoreCaps, err := s.scoreCaps(ctx, experimentIDs)
+		metas, err := scoringMetasTx(tx, experimentIDs)
+		if err != nil {
+			return err
+		}
+		grades, err := reviewedGradesTx(tx, experimentIDs, userID, metas)
+		if err != nil {
+			return err
+		}
+		if len(grades) == 0 {
+			return nil
+		}
+		groupIDs := make([]int64, 0, len(grades))
+		for _, grade := range grades {
+			groupIDs = append(groupIDs, grade.Submission.GroupID)
+		}
+		var groups []model.LabGroup
+		if err := tx.Select("id", "group_no", "name").Where("id IN ?", groupIDs).Find(&groups).Error; err != nil {
+			return err
+		}
+		groupByID := make(map[int64]model.LabGroup, len(groups))
+		for i := range groups {
+			groupByID[groups[i].ID] = groups[i]
+		}
+		items = make([]MyGradeDTO, 0, len(grades))
+		for _, experimentID := range experimentIDs {
+			grade, ok := grades[experimentID]
+			if !ok {
+				continue
+			}
+			sub := grade.Submission
+			group := groupByID[sub.GroupID]
+			obj := grade.Objective
+			items = append(items, MyGradeDTO{
+				ExperimentID: experimentID, SubmissionID: sub.ID,
+				GroupID: sub.GroupID, GroupNo: group.GroupNo, GroupName: group.Name,
+				FinalScore: grade.Score,
+				AutoScore:  &obj.Score, AutoSourceSubmissionID: &obj.SubmissionID,
+				GradedAutoScore: sub.GradedAutoScore,
+				ManualScore:     sub.ManualScore, BonusScore: sub.BonusScore,
+				ReviewComment: sub.ReviewComment, ReviewedAt: sub.ReviewedAt,
+			})
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
-	}
-	grades, err := reviewedGradesTx(db, experimentIDs, userID, scoreCaps)
-	if err != nil {
-		return nil, err
-	}
-	if len(grades) == 0 {
-		return []MyGradeDTO{}, nil
-	}
-	groupIDs := make([]int64, 0, len(grades))
-	for _, grade := range grades {
-		groupIDs = append(groupIDs, grade.Submission.GroupID)
-	}
-	var groups []model.LabGroup
-	if err := db.Select("id", "group_no", "name").Where("id IN ?", groupIDs).Find(&groups).Error; err != nil {
-		return nil, err
-	}
-	groupByID := make(map[int64]model.LabGroup, len(groups))
-	for i := range groups {
-		groupByID[groups[i].ID] = groups[i]
-	}
-	items := make([]MyGradeDTO, 0, len(grades))
-	for _, experimentID := range experimentIDs {
-		grade, ok := grades[experimentID]
-		if !ok {
-			continue
-		}
-		sub := grade.Submission
-		group := groupByID[sub.GroupID]
-		items = append(items, MyGradeDTO{
-			ExperimentID: experimentID, SubmissionID: sub.ID,
-			GroupID: sub.GroupID, GroupNo: group.GroupNo, GroupName: group.Name,
-			FinalScore: grade.Score, GradedAutoScore: sub.GradedAutoScore,
-			ManualScore: sub.ManualScore, BonusScore: sub.BonusScore,
-			ReviewComment: sub.ReviewComment, ReviewedAt: sub.ReviewedAt,
-		})
 	}
 	return items, nil
 }

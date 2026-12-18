@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -168,6 +169,14 @@ func TestReviewProgressHTTPShape(t *testing.T) {
 	if len(group.Members) != 1 || group.Members[0].Weight != 1 {
 		t.Fatalf("应返回组员与默认权重: %+v", group.Members)
 	}
+	if group.BestAutoScore == nil || group.BestAutoSubmissionID == nil ||
+		*group.BestAutoSubmissionID != f.submissionID ||
+		group.EffectiveAutoScore == nil || group.EffectiveAutoSourceID == nil ||
+		*group.EffectiveAutoSourceID != f.submissionID ||
+		*group.BestAutoScore != group.FinalSubmission.AutoScore ||
+		*group.EffectiveAutoScore != *group.BestAutoScore {
+		t.Fatalf("进度应返回组最高与生效客观分及来源: %+v", group)
+	}
 	if rec, _ := e.do(t, http.MethodGet, path+"?status=bogus", f.taToken, nil); rec.Code != http.StatusBadRequest {
 		t.Fatalf("非法筛选应 400，实际 %d", rec.Code)
 	}
@@ -331,6 +340,19 @@ func TestExportGradesHTTP(t *testing.T) {
 		!strings.Contains(string(body), "未注册") {
 		t.Fatalf("CSV 应含名册学生与状态: %s", body)
 	}
+	wantHeader := []string{
+		"学号", "姓名", "状态", "小组号", "小组名", "提交ID",
+		"客观分", "客观分来源提交ID", "批阅时客观分",
+		"主观分", "加分", "个人权重", "个人加减分", "个人最终成绩", "评语",
+	}
+	records, err := csv.NewReader(bytes.NewReader(body[3:])).ReadAll()
+	if err != nil {
+		t.Fatalf("解析 CSV 失败: %v", err)
+	}
+	if len(records) == 0 || len(records[0]) != 15 ||
+		strings.Join(records[0], "|") != strings.Join(wantHeader, "|") {
+		t.Fatalf("CSV 应输出 15 列新表头: %v", records)
+	}
 
 	rec = e.doRaw(http.MethodGet, path+"?format=xlsx", f.adminToken, nil)
 	if rec.Code != http.StatusOK {
@@ -347,6 +369,9 @@ func TestExportGradesHTTP(t *testing.T) {
 	}
 	if rows[0][0] != "学号" || rows[1][0] != "20260001" {
 		t.Fatalf("XLSX 内容不正确: %+v", rows[:2])
+	}
+	if len(rows[0]) != 15 || strings.Join(rows[0], "|") != strings.Join(wantHeader, "|") {
+		t.Fatalf("XLSX 应输出 15 列新表头: %v", rows[0])
 	}
 
 	rec, resp := e.do(t, http.MethodGet, path+"?format=pdf", f.taToken, nil)
@@ -462,6 +487,21 @@ func TestMyGradesEndpoint(t *testing.T) {
 	if grade.ReviewComment != "批阅完成" {
 		t.Fatalf("应带评语: %+v", grade)
 	}
+	if grade.AutoScore == nil || grade.AutoSourceSubmissionID == nil ||
+		*grade.AutoSourceSubmissionID != f.submissionID ||
+		grade.GradedAutoScore == nil || *grade.AutoScore != *grade.GradedAutoScore {
+		t.Fatalf("应返回生效客观分、来源与批阅时客观分: %+v", grade)
+	}
+	var rawGrades []map[string]any
+	if err := json.Unmarshal(resp.Data, &rawGrades); err != nil || len(rawGrades) != 1 {
+		t.Fatalf("解析个人成绩原始 JSON 失败: %v %s", err, resp.Data)
+	}
+	if _, ok := rawGrades[0]["auto_score"]; !ok {
+		t.Fatalf("个人成绩缺少 auto_score 字段: %s", resp.Data)
+	}
+	if _, ok := rawGrades[0]["auto_source_submission_id"]; !ok {
+		t.Fatalf("个人成绩缺少 auto_source_submission_id 字段: %s", resp.Data)
+	}
 	// 只暴露自己的成绩，不含其他小组提交明细或文件路径。
 	if strings.Contains(string(resp.Data), "report_filename") ||
 		strings.Contains(string(resp.Data), "offline_files") ||
@@ -474,5 +514,121 @@ func TestMyGradesEndpoint(t *testing.T) {
 	}
 	if rec, _ := e.do(t, http.MethodGet, "/api/submissions/my-grades", "", nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("未登录应 401，实际 %d", rec.Code)
+	}
+}
+
+// TestSeparateScoringAndPureManualHTTPFlow 验证 HTTP 接口的轻量主客观分离计分：
+// 跨版本最高客观分自动更新学生个人成绩，切换纯人工后沿用批阅时客观分，重新保存固化 0/0/[]。
+func TestSeparateScoringAndPureManualHTTPFlow(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	if rec, resp := e.do(t, http.MethodPost,
+		fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID), f.adminToken,
+		map[string]any{"expected_run_seq": 1, "manual_score": 12, "bonus_score": 3,
+			"review_comment": "批阅完成"}); rec.Code != http.StatusOK {
+		t.Fatalf("批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var original model.Submission
+	if err := e.db.First(&original, f.submissionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if original.GradedAutoScore == nil || *original.GradedAutoScore >= 60 {
+		t.Fatalf("批阅固化客观分应小于 60 以便构造跨版提分: %+v", original)
+	}
+	graded := *original.GradedAutoScore
+
+	// 同组再交一版并评测，把该版实时分提高到 60（高于批阅时客观分）。
+	secondID := e.submitOfflineForJudge(t, f.experiment.ID, f.studentToken)
+	if rec, resp := e.do(t, http.MethodPost, "/api/judge/run", f.studentToken,
+		map[string]any{"submission_id": secondID}); rec.Code != http.StatusOK {
+		t.Fatalf("触发评测失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	e.waitJudgeTerminal(t, secondID, f.studentToken)
+	if err := e.db.Exec("UPDATE submissions SET auto_score = 60 WHERE id = ?", secondID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	readGrade := func() service.MyGradeDTO {
+		t.Helper()
+		rec, resp := e.do(t, http.MethodGet,
+			fmt.Sprintf("/api/submissions/my-grades?experiment_id=%d", f.experiment.ID), f.studentToken, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("读取个人成绩失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+		}
+		var grades []service.MyGradeDTO
+		decodeData(t, resp, &grades)
+		if len(grades) != 1 {
+			t.Fatalf("应有 1 条个人成绩: %+v", grades)
+		}
+		return grades[0]
+	}
+	expectGrade := func(wantFinal, wantAuto, wantGraded float64, wantSource int64) {
+		t.Helper()
+		grade := readGrade()
+		if grade.FinalScore == nil || *grade.FinalScore != wantFinal ||
+			grade.AutoScore == nil || *grade.AutoScore != wantAuto ||
+			grade.GradedAutoScore == nil || *grade.GradedAutoScore != wantGraded ||
+			grade.AutoSourceSubmissionID == nil || *grade.AutoSourceSubmissionID != wantSource {
+			t.Fatalf("个人成绩应为 final=%v auto=%v graded=%v source=%d，实际 %+v",
+				wantFinal, wantAuto, wantGraded, wantSource, grade)
+		}
+	}
+	// 跨版最高 60 + 主观 12 + 加分 3 = 75。
+	expectGrade(60+12+3, 60, graded, secondID)
+
+	progressPath := fmt.Sprintf("/api/admin/experiments/%d/submissions", f.experiment.ID)
+	readProgress := func() service.ExperimentProgressDTO {
+		t.Helper()
+		rec, resp := e.do(t, http.MethodGet, progressPath, f.taToken, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("读取进度失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+		}
+		var progress service.ExperimentProgressDTO
+		decodeData(t, resp, &progress)
+		if len(progress.Groups) != 1 {
+			t.Fatalf("应有 1 个小组: %+v", progress)
+		}
+		return progress
+	}
+	group := readProgress().Groups[0]
+	if group.BestAutoScore == nil || *group.BestAutoScore != 60 ||
+		group.BestAutoSubmissionID == nil || *group.BestAutoSubmissionID != secondID ||
+		group.EffectiveAutoScore == nil || *group.EffectiveAutoScore != 60 ||
+		group.EffectiveAutoSourceID == nil || *group.EffectiveAutoSourceID != secondID {
+		t.Fatalf("进度应取跨版最高 60 与来源 %d: %+v", secondID, group)
+	}
+
+	// 切换为纯人工（不重新保存）：忽略组最高，沿用批阅时客观分。
+	if err := e.db.Exec(`UPDATE experiments
+		SET auto_max_score = 0, test_unit_id = NULL WHERE id = ?`, f.experiment.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	expectGrade(graded+12+3, graded, graded, f.submissionID)
+	progress := readProgress()
+	group = progress.Groups[0]
+	if !progress.PureManual || group.BestAutoScore != nil || group.BestAutoSubmissionID != nil ||
+		group.EffectiveAutoScore == nil || *group.EffectiveAutoScore != graded ||
+		group.EffectiveAutoSourceID == nil || *group.EffectiveAutoSourceID != f.submissionID {
+		t.Fatalf("纯人工未重新保存应沿用批阅时客观分 %v: %+v", graded, progress)
+	}
+
+	// 切纯人工后重新保存：固化 0 / 0 / []，最终 0+12+3=15。
+	rec, resp := e.do(t, http.MethodPost,
+		fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID), f.adminToken,
+		map[string]any{"expected_run_seq": 1, "manual_score": 12, "bonus_score": 3, "review_comment": "纯人工复核"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("纯人工重新保存失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var saved service.ReviewSubmissionDTO
+	decodeData(t, resp, &saved)
+	if saved.GradedAutoScore == nil || *saved.GradedAutoScore != 0 ||
+		saved.GradedRunSeq == nil || *saved.GradedRunSeq != 0 || len(saved.GradedResults) != 0 {
+		t.Fatalf("切纯人工重新保存应固化 0/0/[]: %+v", saved)
+	}
+	expectGrade(12+3, 0, 0, f.submissionID)
+	group = readProgress().Groups[0]
+	if group.EffectiveAutoScore == nil || *group.EffectiveAutoScore != 0 ||
+		group.EffectiveAutoSourceID == nil || *group.EffectiveAutoSourceID != f.submissionID {
+		t.Fatalf("纯人工重新保存后进度生效客观分应固定 0: %+v", group)
 	}
 }
