@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"njudilab/internal/judge"
 	"njudilab/internal/model"
@@ -838,4 +839,395 @@ func TestSeparateScoringPureManualSwitchKeepsSingleVersionGraded(t *testing.T) {
 	}
 	expectFinal(40)
 	e.expectGroupProgress(t, exp.ID, nil, nil, scorePtr(30), idPtr(submissionID))
+}
+
+// submitIncrementalFrom 以指定基准完成一次增量提交，可按需附加本次替换的材料。
+func (e *reviewEnv) submitIncrementalFrom(t *testing.T, experimentID, baseID int64,
+	mutate func(up *SubmissionUpload)) *SubmissionDTO {
+	t.Helper()
+	up := e.incrementalUpload(baseID)
+	if mutate != nil {
+		mutate(up)
+	}
+	dto, err := e.subs.Submit(e.ctx, e.userID, experimentID, e.groupID, up)
+	if err != nil {
+		t.Fatalf("增量提交失败: %v", err)
+	}
+	return dto
+}
+
+// stampSubmissionTimes 显式写入提交创建时间与批阅时间，避免依赖真实时钟精度构造时间线。
+func (e *reviewEnv) stampSubmissionTimes(t *testing.T, id int64, created time.Time, reviewed *time.Time) {
+	t.Helper()
+	var err error
+	if reviewed == nil {
+		err = e.db.Exec("UPDATE submissions SET created_at = ? WHERE id = ?", created, id).Error
+	} else {
+		err = e.db.Exec("UPDATE submissions SET created_at = ?, reviewed_at = ? WHERE id = ?",
+			created, *reviewed, id).Error
+	}
+	if err != nil {
+		t.Fatalf("写入提交时间线失败: %v", err)
+	}
+}
+
+// groupProgress 按小组 ID 读取进度总览中的小组行。
+func (e *reviewEnv) groupProgress(t *testing.T, experimentID, groupID int64) GroupProgressDTO {
+	t.Helper()
+	progress, err := e.review.Progress(e.ctx, experimentID, "", "")
+	if err != nil {
+		t.Fatalf("读取批阅进度失败: %v", err)
+	}
+	for _, group := range progress.Groups {
+		if group.GroupID == groupID {
+			return group
+		}
+	}
+	t.Fatalf("进度中缺少小组 %d: %+v", groupID, progress.Groups)
+	return GroupProgressDTO{}
+}
+
+// assertPostReviewUpdate 断言小组的批阅后更新类型与最新报告提交 ID。
+func (e *reviewEnv) assertPostReviewUpdate(t *testing.T, experimentID int64,
+	wantKind string, wantLatest *int64) GroupProgressDTO {
+	t.Helper()
+	group := e.groupProgress(t, experimentID, e.groupID)
+	if group.PostReviewUpdate != wantKind || !sameInt64PtrForReview(group.LatestReportSubmissionID, wantLatest) {
+		t.Fatalf("post_review_update 不正确：kind=%s latest=%v，期望 kind=%s latest=%v",
+			group.PostReviewUpdate, group.LatestReportSubmissionID, wantKind, wantLatest)
+	}
+	return group
+}
+
+func sameInt64PtrForReview(got, want *int64) bool {
+	if got == nil || want == nil {
+		return got == nil && want == nil
+	}
+	return *got == *want
+}
+
+// TestPostReviewUpdateTimelines 覆盖批阅后更新派生的全部时间线与优先级。
+func TestPostReviewUpdateTimelines(t *testing.T) {
+	e := newReviewEnv(t)
+	baseTime := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	stamp := func(id int64, createdOffset int, reviewedOffset *int) {
+		var reviewed *time.Time
+		if reviewedOffset != nil {
+			ts := baseTime.Add(time.Duration(*reviewedOffset) * time.Second)
+			reviewed = &ts
+		}
+		e.stampSubmissionTimes(t, id, baseTime.Add(time.Duration(createdOffset)*time.Second), reviewed)
+	}
+
+	t.Run("未批阅为NONE", func(t *testing.T) {
+		exp := e.offlineExperiment(t)
+		e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateNone, nil)
+	})
+
+	t.Run("已批阅无后续为NONE", func(t *testing.T) {
+		exp := e.offlineExperiment(t)
+		v1, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		if _, err := e.review.Review(e.ctx, e.staffID(), v1, reviewInput(1, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateNone, nil)
+	})
+
+	t.Run("批阅前已存在v2后批阅v1及历史全量不误报", func(t *testing.T) {
+		exp := e.offlineExperiment(t)
+		v1, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		v2, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		if _, err := e.review.Review(e.ctx, e.staffID(), v1, reviewInput(1, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		legacy := e.mustSubmission(t, v2)
+		if legacy.BaseSubmissionID != nil || len(legacy.ChangedFields) != 0 {
+			t.Fatalf("全量历史提交应为无基准且改动字段为空: %+v", legacy)
+		}
+		stamp(v1, 0, intPtrForReview(20))
+		stamp(v2, 10, nil)
+		e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateNone, nil)
+	})
+
+	t.Run("仅改CSV为EVAL_ONLY且新增源码优先为CODE", func(t *testing.T) {
+		exp := e.offlineExperiment(t)
+		v1, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		if _, err := e.review.Review(e.ctx, e.staffID(), v1, reviewInput(1, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		v2 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+			e.setOfflineCSV(t, up, "tables_summary",
+				"table_name,row_count\npri_cust_contact_info,6\n", "tables_summary.csv")
+		})
+		stamp(v1, 0, intPtrForReview(10))
+		stamp(v2.ID, 20, nil)
+		e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateEvalOnly, nil)
+
+		v3 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+			e.attachCode(t, up, "PK\x03\x04updated-code", "updated.zip", ".zip")
+		})
+		stamp(v3.ID, 30, nil)
+		e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateCode, nil)
+	})
+
+	t.Run("报告更新保留最新报告ID且全新提交按REPORT", func(t *testing.T) {
+		exp := e.offlineExperiment(t)
+		v1, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		if _, err := e.review.Review(e.ctx, e.staffID(), v1, reviewInput(1, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		v2 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+			e.attachReport(t, up, "%PDF-1.5\nv2 report", "v2.pdf")
+		})
+		v3 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+			e.attachCode(t, up, "PK\x03\x04v3-code", "v3.zip", ".zip")
+		})
+		v4 := e.submitIncrementalFrom(t, exp.ID, v2.ID, func(up *SubmissionUpload) {
+			e.attachReport(t, up, "%PDF-1.5\nv4 report", "v4.pdf")
+		})
+		v5 := e.submitIncrementalFrom(t, exp.ID, v4.ID, func(up *SubmissionUpload) {
+			e.setOfflineCSV(t, up, "tables_summary",
+				"table_name,row_count\npri_cust_contact_info,7\n", "tables_summary.csv")
+		})
+		v6 := e.submitOffline(t, exp.ID, tenTablesCSV())
+		stamp(v1, 0, intPtrForReview(10))
+		stamp(v2.ID, 20, nil)
+		stamp(v3.ID, 30, nil)
+		stamp(v4.ID, 40, nil)
+		stamp(v5.ID, 50, nil)
+		stamp(v6.ID, 60, nil)
+		// 最新报告 ID 为全新提交 v6（ID 最大且非增量按新报告处理）。
+		e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateReport, &v6.ID)
+		// 去掉全新提交后，应指向最近一次增量报告 v4，而非仅改评测材料的 v5。
+		if err := e.db.Exec("UPDATE submissions SET created_at = ? WHERE id = ?",
+			baseTime.Add(-10*time.Second), v6.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateReport, &v4.ID)
+	})
+
+	t.Run("混合变更为REPORT优先", func(t *testing.T) {
+		exp := e.offlineExperiment(t)
+		v1, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		if _, err := e.review.Review(e.ctx, e.staffID(), v1, reviewInput(1, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+		v2 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+			e.attachReport(t, up, "%PDF-1.5\nmixed report", "mixed.pdf")
+			e.attachCode(t, up, "PK\x03\x04mixed-code", "mixed.zip", ".zip")
+			e.setOfflineCSV(t, up, "tables_summary",
+				"table_name,row_count\npri_cust_contact_info,8\n", "tables_summary.csv")
+		})
+		stored := e.mustSubmission(t, v2.ID)
+		if len(stored.ChangedFields) != 3 || stored.ChangedFields[0] != "report" ||
+			stored.ChangedFields[1] != "code" || stored.ChangedFields[2] != "csv:tables_summary" {
+			t.Fatalf("混合改动字段不正确: %v", stored.ChangedFields)
+		}
+		stamp(v1, 0, intPtrForReview(10))
+		stamp(v2.ID, 20, nil)
+		e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateReport, &v2.ID)
+	})
+}
+
+func intPtrForReview(v int) *int { return &v }
+
+// TestPostReviewUpdateChainAndSetFinal 验证链式更新、重新批阅清除提示以及切回历史已批阅版仍按最近批阅时间判定。
+func TestPostReviewUpdateChainAndSetFinal(t *testing.T) {
+	e := newReviewEnv(t)
+	exp := e.offlineExperiment(t)
+	baseTime := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+
+	v1, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+	if _, err := e.review.Review(e.ctx, e.staffID(), v1, reviewInput(1, 10, 0)); err != nil {
+		t.Fatalf("批阅 v1 失败: %v", err)
+	}
+	v2 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+		e.attachReport(t, up, "%PDF-1.5\nv2 report", "v2.pdf")
+	})
+	v3 := e.submitIncrementalFrom(t, exp.ID, v2.ID, func(up *SubmissionUpload) {
+		e.setOfflineCSV(t, up, "tables_summary",
+			"table_name,row_count\npri_cust_contact_info,9\n", "tables_summary.csv")
+	})
+	review1 := baseTime.Add(10 * time.Second)
+	e.stampSubmissionTimes(t, v1, baseTime, &review1)
+	e.stampSubmissionTimes(t, v2.ID, baseTime.Add(20*time.Second), nil)
+	e.stampSubmissionTimes(t, v3.ID, baseTime.Add(30*time.Second), nil)
+	e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateReport, &v2.ID)
+
+	// v2 继承分带有效序号 1，可直接按 expected_run_seq=1 重新批阅。
+	if _, err := e.review.Review(e.ctx, e.staffID(), v2.ID, reviewInput(1, 15, 0)); err != nil {
+		t.Fatalf("批阅 v2 失败: %v", err)
+	}
+	review2 := baseTime.Add(40 * time.Second)
+	e.stampSubmissionTimes(t, v2.ID, baseTime.Add(20*time.Second), &review2)
+	e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateNone, nil)
+
+	// SetFinal 切回历史已批阅 v1：最近批阅时间仍为 v2，v3 早于该时间，保持 NONE。
+	if _, err := e.review.SetFinal(e.ctx, v1, nil); err != nil {
+		t.Fatalf("切回 v1 失败: %v", err)
+	}
+	group := e.assertPostReviewUpdate(t, exp.ID, PostReviewUpdateNone, nil)
+	if group.FinalSubmission == nil || group.FinalSubmission.ID != v1 {
+		t.Fatalf("SetFinal 后正式版应为 v1: %+v", group.FinalSubmission)
+	}
+}
+
+// TestPostReviewProtectsFinalAndReviewedFields 验证正式版保护与批阅字段不被增量更新覆盖：
+// 存在更高分未批阅版本时增量提交不取代已批阅正式版；历史已批阅基准不夺回另一条手动指定正式版。
+func TestPostReviewProtectsFinalAndReviewedFields(t *testing.T) {
+	e := newReviewEnv(t)
+	exp := e.offlineExperiment(t)
+
+	v1, _ := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+	if _, err := e.review.Review(e.ctx, e.staffID(), v1, ReviewInput{
+		ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(10), BonusScore: reviewScore(2),
+		ReviewComment: "受保护评语",
+	}); err != nil {
+		t.Fatalf("批阅 v1 失败: %v", err)
+	}
+	v2 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+		e.setOfflineCSV(t, up, "tables_summary",
+			"table_name,row_count\npri_cust_contact_info,11\n", "tables_summary.csv")
+	})
+	if _, err := e.svc.RunJudge(e.ctx, e.userID, false, v2.ID); err != nil {
+		t.Fatalf("v2 入队失败: %v", err)
+	}
+	e.runAll(t)
+	e.setAutoScore(t, v2.ID, 60)
+
+	v3 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+		e.attachReport(t, up, "%PDF-1.5\nv3 report", "v3.pdf")
+	})
+	storedV1 := e.mustSubmission(t, v1)
+	if !storedV1.IsFinal || storedV1.GradedAutoScore == nil || *storedV1.GradedAutoScore != 30 ||
+		storedV1.ManualScore == nil || *storedV1.ManualScore != 10 || storedV1.BonusScore != 2 ||
+		storedV1.ReviewComment != "受保护评语" {
+		t.Fatalf("增量提交不得覆盖已批阅正式版字段: %+v", storedV1)
+	}
+	if storedV2 := e.mustSubmission(t, v2.ID); storedV2.IsFinal {
+		t.Fatal("更高分未批阅版本不得夺走已批阅正式版")
+	}
+	if storedV3 := e.mustSubmission(t, v3.ID); storedV3.IsFinal {
+		t.Fatal("基于受保护正式版的增量版本不得自动成为正式版")
+	}
+	group := e.expectGroupProgress(t, exp.ID, scorePtr(60), idPtr(v2.ID), scorePtr(60), idPtr(v2.ID))
+	if group.FinalSubmission == nil || group.FinalSubmission.ID != v1 {
+		t.Fatalf("正式版应保持 v1: %+v", group.FinalSubmission)
+	}
+
+	// 手动将 v2 指定为正式版后，v1 成为历史已批阅版；再基于 v1 增量提交不得让 v1 夺回正式版。
+	if _, err := e.review.SetFinal(e.ctx, v2.ID, nil); err != nil {
+		t.Fatalf("手动指定 v2 失败: %v", err)
+	}
+	v4 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+		e.attachCode(t, up, "PK\x03\x04v4-code", "v4.zip", ".zip")
+	})
+	if stored := e.mustSubmission(t, v2.ID); !stored.IsFinal {
+		t.Fatal("手动指定的 v2 应保持正式版")
+	}
+	if stored := e.mustSubmission(t, v1); stored.IsFinal {
+		t.Fatal("历史已批阅 v1 不得因增量提交夺回正式版")
+	}
+	if stored := e.mustSubmission(t, v4.ID); stored.IsFinal {
+		t.Fatal("基于历史已批阅版的新提交不得自动成为正式版")
+	}
+}
+
+// TestPureManualSwitchAutoFinalSelectionAndReview 覆盖切换纯人工后的自动选版、批阅固化 0/0/[] 与已批阅成绩保留。
+func TestPureManualSwitchAutoFinalSelectionAndReview(t *testing.T) {
+	t.Run("未批阅自动选最新版并固化0分", func(t *testing.T) {
+		e := newReviewEnv(t)
+		exp := e.offlineExperiment(t)
+		v1, score := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		if score != 30 {
+			t.Fatalf("v1 自动评测应为 30，实际 %v", score)
+		}
+		if err := e.db.Exec(`UPDATE experiments
+			SET auto_max_score = 0, test_unit_id = NULL WHERE id = ?`, exp.ID).Error; err != nil {
+			t.Fatalf("切换纯人工失败: %v", err)
+		}
+		v2 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+			e.attachReport(t, up, "%PDF-1.5\npure manual report", "manual.pdf")
+		})
+		storedV2 := e.mustSubmission(t, v2.ID)
+		if !storedV2.IsFinal || storedV2.TestStatus != model.TestStatusNotTested ||
+			storedV2.RunSeq != 0 || storedV2.ValidRunSeq != nil || storedV2.AutoScore != 0 {
+			t.Fatalf("纯人工增量 v2 应为未测试且按最新提交成为正式版: %+v", storedV2)
+		}
+		if storedV1 := e.mustSubmission(t, v1); storedV1.IsFinal {
+			t.Fatal("纯人工下 v1 不应继续占据正式版")
+		}
+		group := e.groupProgress(t, exp.ID, e.groupID)
+		if group.ReviewStatus != ReviewStatusPendingReview || group.FinalSubmission == nil ||
+			group.FinalSubmission.ID != v2.ID ||
+			group.EffectiveAutoScore == nil || *group.EffectiveAutoScore != 0 ||
+			group.EffectiveAutoSourceID == nil || *group.EffectiveAutoSourceID != v2.ID ||
+			group.BestAutoScore != nil || group.BestAutoSubmissionID != nil {
+			t.Fatalf("纯人工进度应取最新版且生效客观分为 0: %+v", group)
+		}
+		if storedV2.OfflineFiles == nil || len(storedV2.OfflineFiles) != 0 || storedV2.WatermarkPath != "" {
+			t.Fatalf("纯人工提交不应沿用离线 CSV/水印: %+v", storedV2)
+		}
+
+		// 批阅历史自动评测版本 v1：固化 0 / 0 / []。
+		dto, err := e.review.Review(e.ctx, e.staffID(), v1, reviewInput(1, 30, 5))
+		if err != nil {
+			t.Fatalf("纯人工批阅 v1 失败: %v", err)
+		}
+		if dto.GradedAutoScore == nil || *dto.GradedAutoScore != 0 ||
+			dto.GradedRunSeq == nil || *dto.GradedRunSeq != 0 || len(dto.GradedResults) != 0 {
+			t.Fatalf("纯人工批阅应固化 0/0/[]: %+v", dto)
+		}
+		if !dto.IsFinal {
+			t.Fatal("批阅 v1 后应成为正式版")
+		}
+		if stored := e.mustSubmission(t, v2.ID); stored.IsFinal {
+			t.Fatal("批阅 v1 后 v2 应退出正式版")
+		}
+	})
+
+	t.Run("切换前已批阅保留原固化客观分且受保护", func(t *testing.T) {
+		e := newReviewEnv(t)
+		exp := e.offlineExperiment(t)
+		v1, score := e.judgedSubmission(t, exp.ID, tenTablesCSV())
+		if score != 30 {
+			t.Fatalf("v1 自动评测应为 30，实际 %v", score)
+		}
+		if _, err := e.review.Review(e.ctx, e.staffID(), v1, ReviewInput{
+			ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(10), BonusScore: reviewScore(0),
+			ReviewComment: "切换前批阅",
+		}); err != nil {
+			t.Fatalf("切换前批阅失败: %v", err)
+		}
+		if err := e.db.Exec(`UPDATE experiments
+			SET auto_max_score = 0, test_unit_id = NULL WHERE id = ?`, exp.ID).Error; err != nil {
+			t.Fatalf("切换纯人工失败: %v", err)
+		}
+		storedV1 := e.mustSubmission(t, v1)
+		if !storedV1.IsFinal || storedV1.GradedAutoScore == nil || *storedV1.GradedAutoScore != 30 ||
+			storedV1.GradedRunSeq == nil || *storedV1.GradedRunSeq != 1 {
+			t.Fatalf("切换纯人工不得改写已批阅固化成绩: %+v", storedV1)
+		}
+		group := e.groupProgress(t, exp.ID, e.groupID)
+		if group.ReviewStatus != ReviewStatusReviewed || group.FinalSubmission == nil ||
+			group.FinalSubmission.ID != v1 ||
+			group.EffectiveAutoScore == nil || *group.EffectiveAutoScore != 30 ||
+			group.EffectiveAutoSourceID == nil || *group.EffectiveAutoSourceID != v1 {
+			t.Fatalf("切换纯人工后已批阅版应沿用原固化客观分 30: %+v", group)
+		}
+		// 再基于 v1 提交纯人工 v2，不得替换已批阅受保护正式版。
+		v2 := e.submitIncrementalFrom(t, exp.ID, v1, func(up *SubmissionUpload) {
+			e.attachReport(t, up, "%PDF-1.5\nprotected manual report", "manual.pdf")
+		})
+		if stored := e.mustSubmission(t, v1); !stored.IsFinal ||
+			stored.GradedAutoScore == nil || *stored.GradedAutoScore != 30 ||
+			stored.ManualScore == nil || *stored.ManualScore != 10 ||
+			stored.ReviewComment != "切换前批阅" {
+			t.Fatalf("纯人工增量不得覆盖已批阅正式版: %+v", stored)
+		}
+		if stored := e.mustSubmission(t, v2.ID); stored.IsFinal {
+			t.Fatal("纯人工增量不得成为已受保护正式版的替代")
+		}
+	})
 }

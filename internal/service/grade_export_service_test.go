@@ -991,3 +991,283 @@ func TestGradeExportRejectsCorruptReviewedRecords(t *testing.T) {
 		}
 	})
 }
+
+// submitUpdateFor 以指定学生与基准完成一次增量提交（按需替换材料）。
+func (e *gradeEnv) submitUpdateFor(t *testing.T, experimentID int64, student rosterStudent,
+	baseID int64, mutate func(up *SubmissionUpload)) int64 {
+	t.Helper()
+	up := e.incrementalUpload(baseID)
+	if mutate != nil {
+		mutate(up)
+	}
+	dto, err := e.subs.Submit(e.ctx, student.userID, experimentID, student.groupID, up)
+	if err != nil {
+		t.Fatalf("增量提交失败: %v", err)
+	}
+	return dto.ID
+}
+
+// TestIncrementalAndSeparateScoringJointRegression 联合回归第 3 项增量继承与第 6 项主客观分离计分：
+// v1 已批阅 20 → v2 更新 CSV 评测得 60（生效 60/来源 v2）→ v3 基于 v2 仅更新报告继承 60（生效 60/来源 v3）
+// → v2 重测降为 0（生效仍 60/来源 v3）→ v3 重测降为 0（生效回落 20/来源 v1）；
+// 全过程 v1 保持正式版且主观分/评语不变，学生成绩、批阅进度与导出成绩一致。
+func TestIncrementalAndSeparateScoringJointRegression(t *testing.T) {
+	e := newGradeEnv(t)
+	exp := e.offlineExperiment(t)
+	student := e.seedRosterStudent(t, "J001", "联合回归", 2)
+
+	v1 := e.submitFor(t, exp.ID, student, tenTablesCSV())
+	e.judgeFor(t, v1)
+	e.setAutoScore(t, v1, 20)
+	if _, err := e.review.Review(e.ctx, e.staffID(), v1, ReviewInput{
+		ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(10), BonusScore: reviewScore(0),
+		ReviewComment: "v1 评语",
+	}); err != nil {
+		t.Fatalf("批阅 v1 失败: %v", err)
+	}
+	baseTime := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+
+	verify := func(label string, wantEffective float64, wantSource int64, wantFinal float64) {
+		t.Helper()
+		storedV1 := e.reloadSubmission(t, v1)
+		if !storedV1.IsFinal || storedV1.GradedAutoScore == nil || *storedV1.GradedAutoScore != 20 ||
+			storedV1.GradedRunSeq == nil || *storedV1.GradedRunSeq != 1 ||
+			storedV1.ManualScore == nil || *storedV1.ManualScore != 10 ||
+			storedV1.ReviewComment != "v1 评语" {
+			t.Fatalf("%s: v1 正式版与批阅字段不得改变: %+v", label, storedV1)
+		}
+		group := e.groupProgress(t, exp.ID, student.groupID)
+		if group.FinalSubmission == nil || group.FinalSubmission.ID != v1 ||
+			group.ReviewStatus != ReviewStatusReviewed ||
+			group.BestAutoScore == nil || *group.BestAutoScore != wantEffective ||
+			group.BestAutoSubmissionID == nil || *group.BestAutoSubmissionID != wantSource ||
+			group.EffectiveAutoScore == nil || *group.EffectiveAutoScore != wantEffective ||
+			group.EffectiveAutoSourceID == nil || *group.EffectiveAutoSourceID != wantSource {
+			t.Fatalf("%s: 进度客观分应为 %v/#%d，实际 %+v", label, wantEffective, wantSource, group)
+		}
+		grades, err := e.subs.MyGrades(e.ctx, student.userID, &exp.ID)
+		if err != nil || len(grades) != 1 || grades[0].FinalScore == nil || *grades[0].FinalScore != wantFinal ||
+			grades[0].AutoScore == nil || *grades[0].AutoScore != wantEffective ||
+			grades[0].AutoSourceSubmissionID == nil || *grades[0].AutoSourceSubmissionID != wantSource ||
+			grades[0].GradedAutoScore == nil || *grades[0].GradedAutoScore != 20 {
+			t.Fatalf("%s: 学生成绩应为 final=%v effective=%v source=%d，实际 %v %+v",
+				label, wantFinal, wantEffective, wantSource, err, grades)
+		}
+		items, err := e.subs.GroupSubmissions(e.ctx, student.userID, &exp.ID)
+		if err != nil || len(items) == 0 {
+			t.Fatalf("%s: 读取提交历史失败: %v %+v", label, err, items)
+		}
+		for i := range items {
+			if items[i].MyFinalScore == nil || *items[i].MyFinalScore != wantFinal {
+				t.Fatalf("%s: 历史每行个人最终成绩均应为 %v: %+v", label, wantFinal, items[i])
+			}
+		}
+		data, err := e.grades.Rows(e.ctx, exp.ID)
+		if err != nil {
+			t.Fatalf("%s: 导出失败: %v", label, err)
+		}
+		row := rowByStudentID(t, data)[student.studentID]
+		if row.Status != GradeStatusReviewed || !sameScore(row.AutoScore, scorePtr(wantEffective)) ||
+			!sameInt64Ptr(row.AutoSourceSubmissionID, &wantSource) ||
+			!sameScore(row.GradedAutoScore, scorePtr(20)) ||
+			!sameScore(row.FinalScore, scorePtr(wantFinal)) ||
+			!sameInt64Ptr(row.SubmissionID, &v1) || row.ReviewComment != "v1 评语" {
+			t.Fatalf("%s: 导出行不一致，期望 effective=%v source=%d final=%v，实际 %+v",
+				label, wantEffective, wantSource, wantFinal, row)
+		}
+	}
+
+	// 初始：v1 已批阅客观分 20 → 总评 20+10=30。
+	verify("初始批阅", 20, v1, 30)
+
+	// v2 基于 v1 更新 CSV 并真实评测得 30，再模拟评测得 60：v1 保持正式版，生效客观分 60 来源 v2。
+	changedCSV := strings.Replace(tenTablesCSV(), "pri_cust_contact_info,1", "pri_cust_contact_info,100", 1)
+	v2 := e.submitUpdateFor(t, exp.ID, student, v1, func(up *SubmissionUpload) {
+		e.setOfflineCSV(t, up, "tables_summary", changedCSV, "tables_summary.csv")
+	})
+	if stored := e.reloadSubmission(t, v2); stored.IsFinal || stored.ValidRunSeq != nil {
+		t.Fatalf("更新 CSV 的 v2 应为未测试增量版本: %+v", stored)
+	}
+	e.judgeFor(t, v2)
+	e.setAutoScore(t, v2, 60)
+	review1 := baseTime.Add(10 * time.Second)
+	e.stampSubmissionTimes(t, v1, baseTime, &review1)
+	e.stampSubmissionTimes(t, v2, baseTime.Add(20*time.Second), nil)
+	if group := e.assertPostReviewUpdateForGroup(t, exp.ID, student.groupID, PostReviewUpdateEvalOnly, nil); group.FinalSubmission == nil ||
+		group.FinalSubmission.ID != v1 {
+		t.Fatalf("v2 评测后正式版仍应为 v1: %+v", group.FinalSubmission)
+	}
+	verify("v2 评测得 60", 60, v2, 70)
+
+	// v3 基于 v2 仅更新报告，免重测继承 60（来源根 v2）；生效 60 来源 v3。
+	v3 := e.submitUpdateFor(t, exp.ID, student, v2, func(up *SubmissionUpload) {
+		e.attachReport(t, up, "%PDF-1.5\nv3 report", "v3.pdf")
+	})
+	storedV3 := e.reloadSubmission(t, v3)
+	if storedV3.ScoreInheritedFromID == nil || *storedV3.ScoreInheritedFromID != v2 ||
+		storedV3.AutoScore != 60 || storedV3.ValidRunSeq == nil || *storedV3.ValidRunSeq != 1 || storedV3.IsFinal {
+		t.Fatalf("v3 应继承 v2 的 60 分且不影响正式版: %+v", storedV3)
+	}
+	e.stampSubmissionTimes(t, v3, baseTime.Add(30*time.Second), nil)
+	e.assertPostReviewUpdateForGroup(t, exp.ID, student.groupID, PostReviewUpdateReport, &v3)
+	verify("v3 继承 60", 60, v3, 70)
+
+	// 规则收紧且取消小组预期水印后，v2 真实重测降为 0；v3 已继承的快照仍保留 60，生效仍为 60 来源 v3。
+	payload := rulePayload(20)
+	payload.OfflineSlotsAndRules.Rules[0].Assertion.Expected = float64(99)
+	payload.OnlineRules[0] = payload.OfflineSlotsAndRules.Rules[0]
+	if _, err := e.units.Update(e.ctx, *exp.TestUnitID, TestUnitInput{Payload: payload}); err != nil {
+		t.Fatalf("收紧规则失败: %v", err)
+	}
+	e.setGroupWatermarks(t, student.groupID, nil)
+	e.judgeFor(t, v2)
+	storedV2 := e.reloadSubmission(t, v2)
+	if storedV2.AutoScore != 0 || storedV2.ValidRunSeq == nil {
+		t.Fatalf("v2 重测应降为有效 0 分: %+v", storedV2)
+	}
+	storedV3 = e.reloadSubmission(t, v3)
+	if storedV3.AutoScore != 60 || storedV3.ScoreInheritedFromID == nil || *storedV3.ScoreInheritedFromID != v2 {
+		t.Fatalf("v2 重测不得反向修改已继承的 v3 快照: %+v", storedV3)
+	}
+	verify("v2 重测降为 0", 60, v3, 70)
+
+	// v3 真实重测降为 0：清空继承来源，生效客观分回落至 v1 批阅时客观分 20，总评回落至 30。
+	e.judgeFor(t, v3)
+	storedV3 = e.reloadSubmission(t, v3)
+	if storedV3.AutoScore != 0 || storedV3.ValidRunSeq == nil || storedV3.ScoreInheritedFromID != nil {
+		t.Fatalf("v3 重测应降为有效 0 分并清空继承来源: %+v", storedV3)
+	}
+	verify("v3 重测降为 0", 20, v1, 30)
+}
+
+// assertPostReviewUpdateForGroup 按指定小组断言批阅后更新类型与最新报告 ID。
+func (e *gradeEnv) assertPostReviewUpdateForGroup(t *testing.T, experimentID, groupID int64,
+	wantKind string, wantLatest *int64) GroupProgressDTO {
+	t.Helper()
+	group := e.groupProgress(t, experimentID, groupID)
+	if group.PostReviewUpdate != wantKind || !sameInt64Ptr(group.LatestReportSubmissionID, wantLatest) {
+		t.Fatalf("post_review_update 不正确：kind=%s latest=%v，期望 kind=%s latest=%v",
+			group.PostReviewUpdate, group.LatestReportSubmissionID, wantKind, wantLatest)
+	}
+	return group
+}
+
+// TestGradeExportPureManualSwitchSelection 覆盖切换纯人工后的自动选版、未批阅导出 0 分、
+// 批阅历史自动评测版本固化 0/0/[]，以及切换前已批阅版本保留原固化客观分且受保护。
+func TestGradeExportPureManualSwitchSelection(t *testing.T) {
+	t.Run("未批阅切换后自动选最新版并导出0分", func(t *testing.T) {
+		e := newGradeEnv(t)
+		exp := e.offlineExperiment(t)
+		student := e.seedRosterStudent(t, "P101", "切换导出", 2)
+
+		v1 := e.submitFor(t, exp.ID, student, tenTablesCSV())
+		e.judgeFor(t, v1)
+		if stored := e.reloadSubmission(t, v1); stored.AutoScore != 30 || !stored.IsFinal {
+			t.Fatalf("v1 自动评测应为 30 且为初始正式版: %+v", stored)
+		}
+		if err := e.db.Exec(`UPDATE experiments
+			SET auto_max_score = 0, test_unit_id = NULL WHERE id = ?`, exp.ID).Error; err != nil {
+			t.Fatalf("切换纯人工失败: %v", err)
+		}
+		v2 := e.submitUpdateFor(t, exp.ID, student, v1, func(up *SubmissionUpload) {
+			e.attachReport(t, up, "%PDF-1.5\npure manual export report", "manual.pdf")
+		})
+		storedV2 := e.reloadSubmission(t, v2)
+		if !storedV2.IsFinal || storedV2.TestStatus != model.TestStatusNotTested ||
+			storedV2.ValidRunSeq != nil || storedV2.AutoScore != 0 {
+			t.Fatalf("纯人工 v2 应自动成为最新正式版且未测试: %+v", storedV2)
+		}
+		if stored := e.reloadSubmission(t, v1); stored.IsFinal {
+			t.Fatal("纯人工切换后 v1 不应继续占据正式版")
+		}
+		group := e.groupProgress(t, exp.ID, student.groupID)
+		if group.EffectiveAutoScore == nil || *group.EffectiveAutoScore != 0 ||
+			group.EffectiveAutoSourceID == nil || *group.EffectiveAutoSourceID != v2 ||
+			group.BestAutoScore != nil || group.FinalSubmission == nil || group.FinalSubmission.ID != v2 {
+			t.Fatalf("纯人工进度应取最新版且生效客观分 0: %+v", group)
+		}
+		data, err := e.grades.Rows(e.ctx, exp.ID)
+		if err != nil {
+			t.Fatalf("导出失败: %v", err)
+		}
+		row := rowByStudentID(t, data)[student.studentID]
+		if row.Status != GradeStatusPending || !sameInt64Ptr(row.SubmissionID, &v2) ||
+			!sameScore(row.AutoScore, scorePtr(0)) || row.GradedAutoScore != nil || row.FinalScore != nil {
+			t.Fatalf("纯人工未批阅导出应输出客观分 0 且最终成绩留空: %+v", row)
+		}
+
+		// 批阅切换前的历史自动评测版本 v1：固化 0 / 0 / []，总评 30+5=35。
+		dto, err := e.review.Review(e.ctx, e.staffID(), v1, reviewInput(1, 30, 5))
+		if err != nil {
+			t.Fatalf("纯人工批阅 v1 失败: %v", err)
+		}
+		if dto.GradedAutoScore == nil || *dto.GradedAutoScore != 0 ||
+			dto.GradedRunSeq == nil || *dto.GradedRunSeq != 0 || len(dto.GradedResults) != 0 {
+			t.Fatalf("纯人工批阅 v1 应固化 0/0/[]: %+v", dto)
+		}
+		data, err = e.grades.Rows(e.ctx, exp.ID)
+		if err != nil {
+			t.Fatalf("导出失败: %v", err)
+		}
+		row = rowByStudentID(t, data)[student.studentID]
+		if row.Status != GradeStatusReviewed || !sameScore(row.AutoScore, scorePtr(0)) ||
+			!sameInt64Ptr(row.AutoSourceSubmissionID, &v1) ||
+			!sameScore(row.GradedAutoScore, scorePtr(0)) ||
+			!sameScore(row.FinalScore, scorePtr(35)) {
+			t.Fatalf("纯人工批阅 v1 后导出行不正确: %+v", row)
+		}
+	})
+
+	t.Run("切换前已批阅保留原固化客观分且不被增量替代", func(t *testing.T) {
+		e := newGradeEnv(t)
+		exp := e.offlineExperiment(t)
+		student := e.seedRosterStudent(t, "P102", "已批阅切换", 2)
+
+		v1 := e.submitFor(t, exp.ID, student, tenTablesCSV())
+		e.judgeFor(t, v1)
+		if _, err := e.review.Review(e.ctx, e.staffID(), v1, ReviewInput{
+			ExpectedRunSeq: reviewSeq(1), ManualScore: reviewScore(10), BonusScore: reviewScore(0),
+			ReviewComment: "切换前批阅",
+		}); err != nil {
+			t.Fatalf("切换前批阅失败: %v", err)
+		}
+		if err := e.db.Exec(`UPDATE experiments
+			SET auto_max_score = 0, test_unit_id = NULL WHERE id = ?`, exp.ID).Error; err != nil {
+			t.Fatalf("切换纯人工失败: %v", err)
+		}
+		checkPreserved := func(label string) {
+			t.Helper()
+			stored := e.reloadSubmission(t, v1)
+			if !stored.IsFinal || stored.GradedAutoScore == nil || *stored.GradedAutoScore != 30 ||
+				stored.GradedRunSeq == nil || *stored.GradedRunSeq != 1 ||
+				stored.ReviewComment != "切换前批阅" {
+				t.Fatalf("%s: 切换前已批阅字段不得改变: %+v", label, stored)
+			}
+			group := e.groupProgress(t, exp.ID, student.groupID)
+			if group.EffectiveAutoScore == nil || *group.EffectiveAutoScore != 30 ||
+				group.EffectiveAutoSourceID == nil || *group.EffectiveAutoSourceID != v1 ||
+				group.FinalSubmission == nil || group.FinalSubmission.ID != v1 {
+				t.Fatalf("%s: 进度应沿用原固化客观分 30 且正式版为 v1: %+v", label, group)
+			}
+			data, err := e.grades.Rows(e.ctx, exp.ID)
+			if err != nil {
+				t.Fatalf("%s: 导出失败: %v", label, err)
+			}
+			row := rowByStudentID(t, data)[student.studentID]
+			if row.Status != GradeStatusReviewed || !sameScore(row.AutoScore, scorePtr(30)) ||
+				!sameInt64Ptr(row.AutoSourceSubmissionID, &v1) ||
+				!sameScore(row.GradedAutoScore, scorePtr(30)) ||
+				!sameScore(row.FinalScore, scorePtr(40)) || row.ReviewComment != "切换前批阅" {
+				t.Fatalf("%s: 导出行不得改变: %+v", label, row)
+			}
+		}
+		checkPreserved("切换后")
+		v2 := e.submitUpdateFor(t, exp.ID, student, v1, func(up *SubmissionUpload) {
+			e.attachReport(t, up, "%PDF-1.5\nprotected manual export", "manual.pdf")
+		})
+		if stored := e.reloadSubmission(t, v2); stored.IsFinal || stored.TestStatus != model.TestStatusNotTested {
+			t.Fatalf("纯人工增量 v2 不应替换已批阅正式版: %+v", stored)
+		}
+		checkPreserved("增量提交后")
+	})
+}

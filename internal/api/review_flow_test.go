@@ -632,3 +632,99 @@ func TestSeparateScoringAndPureManualHTTPFlow(t *testing.T) {
 		t.Fatalf("纯人工重新保存后进度生效客观分应固定 0: %+v", group)
 	}
 }
+
+// TestReviewProgressPostUpdateHTTPFlow 验证批阅进度接口暴露 post_review_update 与
+// latest_report_submission_id：未批阅/批阅后无更新为 NONE，增量更新报告后为 REPORT，
+// 仅更新 CSV 不改写最新报告 ID。
+func TestReviewProgressPostUpdateHTTPFlow(t *testing.T) {
+	f := newReviewFixture(t)
+	e := f.env
+	progressPath := fmt.Sprintf("/api/admin/experiments/%d/submissions", f.experiment.ID)
+	readGroup := func() (service.GroupProgressDTO, string) {
+		t.Helper()
+		rec, resp := e.do(t, http.MethodGet, progressPath, f.taToken, nil)
+		if rec.Code != http.StatusOK || resp.Code != 0 {
+			t.Fatalf("读取进度失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+		}
+		var progress service.ExperimentProgressDTO
+		decodeData(t, resp, &progress)
+		for _, group := range progress.Groups {
+			if group.GroupID == f.group.ID {
+				return group, string(resp.Data)
+			}
+		}
+		t.Fatalf("进度中缺少小组 %d: %s", f.group.ID, resp.Data)
+		return service.GroupProgressDTO{}, ""
+	}
+
+	// 未批阅：NONE，最新报告 ID 为空且 JSON 显式输出字段。
+	group, raw := readGroup()
+	if group.PostReviewUpdate != service.PostReviewUpdateNone || group.LatestReportSubmissionID != nil {
+		t.Fatalf("未批阅应为 NONE/null: %+v", group)
+	}
+	if !strings.Contains(raw, `"post_review_update":"NONE"`) ||
+		!strings.Contains(raw, `"latest_report_submission_id":null`) {
+		t.Fatalf("进度 JSON 缺少新增字段或空值形态不正确: %s", raw)
+	}
+
+	// 批阅 v1 后无后续提交：保持 NONE。
+	if rec, resp := e.do(t, http.MethodPost,
+		fmt.Sprintf("/api/admin/submissions/%d/review", f.submissionID), f.taToken,
+		map[string]any{"expected_run_seq": 1, "manual_score": 10, "bonus_score": 0}); rec.Code != http.StatusOK {
+		t.Fatalf("批阅失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	group, _ = readGroup()
+	if group.ReviewStatus != service.ReviewStatusReviewed ||
+		group.PostReviewUpdate != service.PostReviewUpdateNone || group.LatestReportSubmissionID != nil {
+		t.Fatalf("批阅后无后续提交应为 NONE: %+v", group)
+	}
+
+	submitPath := fmt.Sprintf("/api/experiments/%d/submit", f.experiment.ID)
+	// 增量仅更新报告：成绩沿用 v1，进度提示有新报告并指向新提交。
+	rec, resp := e.submitMultipart(t, submitPath, f.studentToken,
+		map[string]string{"base_submission_id": fmt.Sprintf("%d", f.submissionID)},
+		[]submissionFile{{field: "report", name: "v2.pdf", content: []byte("%PDF-1.5\nv2 report")}})
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("增量更新报告失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var reportUpdate service.SubmissionDTO
+	decodeData(t, resp, &reportUpdate)
+	if reportUpdate.BaseSubmissionID == nil || *reportUpdate.BaseSubmissionID != f.submissionID ||
+		len(reportUpdate.ChangedFields) != 1 || reportUpdate.ChangedFields[0] != "report" ||
+		reportUpdate.ScoreInheritedFromID == nil || *reportUpdate.ScoreInheritedFromID != f.submissionID {
+		t.Fatalf("增量报告提交摘要不正确: %+v", reportUpdate)
+	}
+	group, raw = readGroup()
+	if group.PostReviewUpdate != service.PostReviewUpdateReport ||
+		group.LatestReportSubmissionID == nil ||
+		*group.LatestReportSubmissionID != reportUpdate.ID ||
+		group.FinalSubmission == nil || group.FinalSubmission.ID != f.submissionID {
+		t.Fatalf("进度应提示新报告并保持 v1 正式版: %+v", group)
+	}
+	if !strings.Contains(raw, `"post_review_update":"REPORT"`) {
+		t.Fatalf("进度 JSON 应输出 REPORT: %s", raw)
+	}
+
+	// 再基于 v2 仅替换 CSV：不影响最新报告 ID，仍指向 v2。
+	rec, resp = e.submitMultipart(t, submitPath, f.studentToken,
+		map[string]string{
+			"base_submission_id": fmt.Sprintf("%d", reportUpdate.ID),
+			"used_eval_mode":     model.EvalModeOffline,
+		},
+		[]submissionFile{{field: "csv_tables_summary", name: "tables_summary.csv",
+			content: []byte("table_name,row_count\npri_cust_contact_info,6\n")}})
+	if rec.Code != http.StatusCreated || resp.Code != 0 {
+		t.Fatalf("增量更新 CSV 失败: %d/%d %s", rec.Code, resp.Code, resp.Message)
+	}
+	var evalUpdate service.SubmissionDTO
+	decodeData(t, resp, &evalUpdate)
+	if evalUpdate.TestStatus != model.TestStatusNotTested {
+		t.Fatalf("仅更新 CSV 应为未测试版本: %+v", evalUpdate)
+	}
+	group, _ = readGroup()
+	if group.PostReviewUpdate != service.PostReviewUpdateReport ||
+		group.LatestReportSubmissionID == nil ||
+		*group.LatestReportSubmissionID != reportUpdate.ID {
+		t.Fatalf("仅更新 CSV 后最新报告 ID 应保持 v2: %+v", group)
+	}
+}

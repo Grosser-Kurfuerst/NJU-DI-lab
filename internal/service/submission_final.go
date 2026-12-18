@@ -29,7 +29,7 @@ func RecomputeFinalSubmissionTx(tx *gorm.DB, experimentID, groupID int64) (int64
 	}
 
 	var exp model.Experiment
-	if err := tx.Select("id", "deadline").First(&exp, experimentID).Error; err != nil {
+	if err := tx.Select("id", "deadline", "auto_max_score", "test_unit_id").First(&exp, experimentID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return 0, nil
 		}
@@ -44,12 +44,18 @@ func RecomputeFinalSubmissionTx(tx *gorm.DB, experimentID, groupID int64) (int64
 
 	// 选版只需要提交 ID，避免加载完整 Submission（含 JSONB 明细）。
 	var winner model.Submission
-	err = beforeDeadline(tx.Select("id").Where("experiment_id = ? AND group_id = ? AND valid_run_seq IS NOT NULL",
-		experimentID, groupID)).
-		Order("auto_score DESC, valid_judged_at DESC, id DESC").Take(&winner).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if isPureManualExperiment(&exp) {
+		// 纯人工实验不按历史自动评测有效分排序，直接取最近一次提交（已批阅/手动指定版已在上面保护）。
 		err = beforeDeadline(tx.Select("id").Where("experiment_id = ? AND group_id = ?", experimentID, groupID)).
 			Order("created_at DESC, id DESC").Take(&winner).Error
+	} else {
+		err = beforeDeadline(tx.Select("id").Where("experiment_id = ? AND group_id = ? AND valid_run_seq IS NOT NULL",
+			experimentID, groupID)).
+			Order("auto_score DESC, valid_judged_at DESC, id DESC").Take(&winner).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			err = beforeDeadline(tx.Select("id").Where("experiment_id = ? AND group_id = ?", experimentID, groupID)).
+				Order("created_at DESC, id DESC").Take(&winner).Error
+		}
 	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return 0, nil

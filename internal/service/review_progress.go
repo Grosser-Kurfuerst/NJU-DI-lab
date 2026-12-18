@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,21 +26,31 @@ type ProgressMemberDTO struct {
 
 // GroupProgressDTO 是单个小组的提交与批阅进度。
 type GroupProgressDTO struct {
-	GroupID               int64                 `json:"group_id"`
-	GroupNo               int                   `json:"group_no"`
-	Name                  string                `json:"name"`
-	Locked                bool                  `json:"locked"`
-	LatestSubmittedAt     *time.Time            `json:"latest_submitted_at"`
-	FinalSubmission       *ReviewSubmissionDTO  `json:"final_submission"`
-	BestAutoScore         *float64              `json:"best_auto_score"`
-	BestAutoSubmissionID  *int64                `json:"best_auto_submission_id"`
-	EffectiveAutoScore    *float64              `json:"effective_auto_score"`
-	EffectiveAutoSourceID *int64                `json:"effective_auto_source_id"`
-	SubmissionCount       int                   `json:"submission_count"`
-	ReviewStatus          string                `json:"review_status"`
-	Members               []ProgressMemberDTO   `json:"members"`
-	Submissions           []ReviewSubmissionDTO `json:"submissions"`
+	GroupID                  int64                 `json:"group_id"`
+	GroupNo                  int                   `json:"group_no"`
+	Name                     string                `json:"name"`
+	Locked                   bool                  `json:"locked"`
+	LatestSubmittedAt        *time.Time            `json:"latest_submitted_at"`
+	FinalSubmission          *ReviewSubmissionDTO  `json:"final_submission"`
+	BestAutoScore            *float64              `json:"best_auto_score"`
+	BestAutoSubmissionID     *int64                `json:"best_auto_submission_id"`
+	EffectiveAutoScore       *float64              `json:"effective_auto_score"`
+	EffectiveAutoSourceID    *int64                `json:"effective_auto_source_id"`
+	PostReviewUpdate         string                `json:"post_review_update"`
+	LatestReportSubmissionID *int64                `json:"latest_report_submission_id"`
+	SubmissionCount          int                   `json:"submission_count"`
+	ReviewStatus             string                `json:"review_status"`
+	Members                  []ProgressMemberDTO   `json:"members"`
+	Submissions              []ReviewSubmissionDTO `json:"submissions"`
 }
+
+// 批阅后更新类型常量，按助教关注优先级 REPORT > CODE > EVAL_ONLY > NONE。
+const (
+	PostReviewUpdateNone     = "NONE"
+	PostReviewUpdateReport   = "REPORT"
+	PostReviewUpdateCode     = "CODE"
+	PostReviewUpdateEvalOnly = "EVAL_ONLY"
+)
 
 // ExperimentProgressDTO 是全量小组进度总览。
 type ExperimentProgressDTO struct {
@@ -157,6 +168,7 @@ func buildGroupProgress(group *model.LabGroup, submissions []model.Submission,
 			progress.ReviewStatus = ReviewStatusPendingReview
 		}
 	}
+	progress.PostReviewUpdate, progress.LatestReportSubmissionID = computePostReviewUpdate(final, submissions)
 	// 纯人工实验不参与组内历史客观分取最大。
 	var best *objectiveScore
 	if !pureManual {
@@ -198,6 +210,50 @@ func buildGroupProgress(group *model.LabGroup, submissions []model.Submission,
 		progress.Members = append(progress.Members, member)
 	}
 	return progress, nil
+}
+
+// computePostReviewUpdate 按本组最近一次批阅时间判定批阅之后是否又出现新的报告、源码或仅评测材料更新。
+// 直接复用已加载的小组全量提交，零额外 SQL；仅统计未批阅且创建时间晚于最近批阅时间的记录。
+func computePostReviewUpdate(final *model.Submission, submissions []model.Submission) (string, *int64) {
+	if final == nil || final.ReviewedAt == nil {
+		return PostReviewUpdateNone, nil
+	}
+	lastReviewedAt := *final.ReviewedAt
+	for i := range submissions {
+		reviewedAt := submissions[i].ReviewedAt
+		if reviewedAt != nil && reviewedAt.After(lastReviewedAt) {
+			lastReviewedAt = *reviewedAt
+		}
+	}
+	kind := PostReviewUpdateNone
+	var latestReportID *int64
+	for i := range submissions {
+		sub := &submissions[i]
+		if sub.ReviewedAt != nil || !sub.CreatedAt.After(lastReviewedAt) {
+			continue
+		}
+		if sub.BaseSubmissionID == nil || slices.Contains(sub.ChangedFields, "report") {
+			kind = PostReviewUpdateReport
+			if latestReportID == nil || sub.ID > *latestReportID {
+				id := sub.ID
+				latestReportID = &id
+			}
+			continue
+		}
+		if slices.Contains(sub.ChangedFields, "code") {
+			if kind != PostReviewUpdateReport {
+				kind = PostReviewUpdateCode
+			}
+			continue
+		}
+		if kind == PostReviewUpdateNone {
+			kind = PostReviewUpdateEvalOnly
+		}
+	}
+	if kind != PostReviewUpdateReport {
+		return kind, nil
+	}
+	return kind, latestReportID
 }
 
 // matchesProgressFilter 判断小组是否命中批阅状态筛选。
