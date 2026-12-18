@@ -372,6 +372,8 @@ export interface MyGrade {
   group_no: number
   group_name: string
   final_score: number | null
+  auto_score: number | null
+  auto_source_submission_id: number | null
   graded_auto_score: number | null
   manual_score: number | null
   bonus_score: number
@@ -415,6 +417,10 @@ export interface GroupProgress {
   locked: boolean
   latest_submitted_at: string | null
   final_submission: ReviewSubmissionRecord | null
+  best_auto_score: number | null
+  best_auto_submission_id: number | null
+  effective_auto_score: number | null
+  effective_auto_source_id: number | null
   submission_count: number
   review_status: ReviewStatus
   members: ProgressMember[]

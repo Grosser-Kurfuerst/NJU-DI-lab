@@ -20,6 +20,7 @@ import {
   initialReviewForm,
   groupTotalScore,
   ownershipConflicts,
+  previewGroupObjective,
   reviewScoreView,
   toConflictResolutions,
   type ConflictChoice,
@@ -81,10 +82,21 @@ const scoreView = computed(() =>
     : null,
 )
 
+// 保存当前版本后实际计入小组总评的客观分：纯人工固定 0，否则取当前提交与组最高候选的较大值。
+const previewObjective = computed(() =>
+  previewGroupObjective(
+    scoreView.value?.objective ?? null,
+    currentId.value,
+    currentGroup.value?.best_auto_score ?? null,
+    currentGroup.value?.best_auto_submission_id ?? null,
+    Boolean(progress.value?.pure_manual),
+  ),
+)
+
 const groupTotal = computed(() =>
-  scoreView.value
+  previewObjective.value.score !== null
     ? groupTotalScore(
-        scoreView.value.objective,
+        previewObjective.value.score,
         manualScore.value ?? 0,
         bonusScore.value ?? 0,
         progress.value?.score_cap ?? null,
@@ -373,8 +385,27 @@ onMounted(() => load({ resetForm: true }))
             </span>
           </div>
           <div class="score-block wide">
-            <span class="score-k">小组总评</span>
+            <span class="score-k">小组总评预览</span>
             <span class="score-v tabular">{{ groupTotal ?? '—' }}</span>
+            <span
+              v-if="previewObjective.sourceId !== null && previewObjective.sourceId !== currentId"
+              class="score-note"
+            >
+              按 #{{ previewObjective.sourceId }} 最高客观分 {{ previewObjective.score }} 计算
+            </span>
+            <span
+              v-if="
+                current?.is_final &&
+                current?.reviewed_at &&
+                currentGroup &&
+                currentGroup.effective_auto_score !== null &&
+                previewObjective.score !== null &&
+                Math.abs(currentGroup.effective_auto_score - previewObjective.score) > 1e-6
+              "
+              class="score-note"
+            >
+              重新保存后生效；当前已生效客观分 {{ currentGroup.effective_auto_score }}
+            </span>
             <span v-if="progress?.score_cap !== null" class="score-note">
               封顶 {{ progress?.score_cap }}
             </span>

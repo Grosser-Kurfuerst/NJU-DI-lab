@@ -82,10 +82,9 @@ function finalTime(group: GroupProgress) {
 }
 
 function objectiveText(group: GroupProgress) {
-  const final = group.final_submission
-  if (!final) return '—'
-  if (final.valid_run_seq === null) return '未测'
-  return `${final.auto_score}`
+  if (!group.final_submission) return '—'
+  if (group.effective_auto_score !== null) return `${group.effective_auto_score}`
+  return '未测'
 }
 
 onMounted(load)
@@ -162,10 +161,31 @@ onMounted(load)
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="客观分" width="130">
+        <el-table-column label="客观分" width="160">
           <template #default="{ row }">
             <div class="tabular score-main">{{ objectiveText(row) }}</div>
-            <div v-if="row.final_submission?.graded_auto_score !== null && row.final_submission" class="group-meta tabular">
+            <div
+              v-if="
+                row.effective_auto_score !== null &&
+                row.final_submission &&
+                row.effective_auto_source_id !== null &&
+                row.effective_auto_source_id !== row.final_submission.id
+              "
+              class="group-meta tabular"
+            >
+              来自 #{{ row.effective_auto_source_id }}
+            </div>
+            <div
+              v-if="
+                row.effective_auto_score === null &&
+                row.best_auto_score !== null &&
+                row.best_auto_submission_id !== null
+              "
+              class="group-meta tabular"
+            >
+              最高 {{ row.best_auto_score }}（#{{ row.best_auto_submission_id }}）
+            </div>
+            <div v-if="row.final_submission?.graded_auto_score != null" class="group-meta tabular">
               批阅时 {{ row.final_submission.graded_auto_score }}
             </div>
           </template>

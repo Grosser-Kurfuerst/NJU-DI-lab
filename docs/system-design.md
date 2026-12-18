@@ -156,15 +156,15 @@ flowchart TB
 - **按最高分选取正式计分版本与截止约束（对应 `FR-05.2`, `FR-07`, `C-06`）**：
   - **默认按最高分计分**：每组每实验通过部分唯一索引 `UNIQUE (experiment_id, group_id) WHERE is_final = true` 保证唯一正式计分版本。未进入人工指定/已批阅状态前，每当小组新提交或自动评测完成，后端在小组行锁短事务内自动比较该组截止前所有提交，**取自动评测得分 `auto_score` 最高者（同分取时间最新；均未评测取最新提交）置为 `is_final = true`**，避免后续未测或低分提交覆盖此前高分记录。
   - **截止时间统一边界**：超过实验 `deadline` 后，**学生侧禁止一切新提交与手动触发评测（含 `NOT_TESTED` 记录的首次测试与重测）**；但截止前已成功入队的评测任务照常执行完成。
-  - **助教手动指定、批阅防串分与快照固化**：助教可在批阅页随时查看该组历史提交列表，按需手动切换任意历史版本为正式计分版本（`POST /api/admin/submissions/{id}/set-final`）或由助教发起重测；已被助教批阅或手动指定的版本不会被后续自动评测静默覆盖。页面主区域直接通过 `pdfjs-dist` 流式渲染学生 PDF 报告（支持缩放翻页及一键下载源码包），M3 验收后已调整为桌面端左侧 PDF / 右侧常驻批阅栏，窄屏回退上下堆叠。**保存评分请求须携带页面当前看到的 `run_seq`**（服务端校验与该提交已完成 `run_seq` 一致，防止并发重测串分），保存时同步记录 `reviewed_at`、固化当时采用的客观分（`graded_auto_score`）与逐项明细及小组成员/个人系数快照（`member_snapshot`）。
+  - **助教手动指定、批阅防串分与快照固化**：助教可在批阅页随时查看该组历史提交列表，按需手动切换任意历史版本为正式计分版本（`POST /api/admin/submissions/{id}/set-final`）或由助教发起重测；已被助教批阅或手动指定的版本不会被后续自动评测静默覆盖。页面主区域直接通过 `pdfjs-dist` 流式渲染学生 PDF 报告（支持缩放翻页及一键下载源码包），M3 验收后已调整为桌面端左侧 PDF / 右侧常驻批阅栏，窄屏回退上下堆叠。**保存评分请求须携带页面当前看到的 `run_seq`**（服务端校验与该提交已完成 `run_seq` 一致，防止并发重测串分），保存时同步记录 `reviewed_at`、固化当时采用的客观分（`graded_auto_score`，仅记录被批阅提交自身的客观分，供核对与保底）与逐项明细及小组成员/个人系数快照（`member_snapshot`）。**轻量主客观分离**：主观分部分绑定已批阅正式版；计入最终总评的客观分在每次查询/导出时按截止前该组所有提交的最高有效客观分与 `graded_auto_score` 取较大值（`bestObjectiveScoresTx` / `pickBestObjective` 统一 SQL 与内存选优排序；纯人工实验不参与取最高），重测会覆盖该版本分数，跨版本降分时最终总评会随最高有效客观分回落。
   - **防批后调组重复归属**：保存批阅及成绩导出时按 `(experiment_id, student_id)` 核查归属；若因批后调组导致同一学生在另一组也出现已批阅归属，**直接拦截并提示助教显式指定该生归属哪一组**（不做隐式覆盖）。
-  - **成绩公式与个人系数预留**：组总分 `group_total = graded_auto_score + manual_score + bonus_score`（支持实验级 `score_cap` 封顶）。通过 `lab_group_members.default_weight` 与 `submissions.member_adjustments` 预留 `weight`（默认 `1.00`）和 `offset`（默认 `0`）：
+  - **成绩公式与个人系数预留**：生效客观分 `effective_auto_score = max(截止前该组各版最高有效客观分, graded_auto_score)`（纯人工实验忽略前者；已批阅正式版缺少 `graded_auto_score` 等损坏数据时显式报错，不静默降级），组总分 `group_total = effective_auto_score + manual_score + bonus_score`（支持实验级 `score_cap` 封顶）。通过 `lab_group_members.default_weight` 与 `submissions.member_adjustments` 预留 `weight`（默认 `1.00`）和 `offset`（默认 `0`）：
 
 $$
-\text{个人最终得分} = \text{round}(\text{group\_total} \times \text{weight} + \text{offset},\ 2)
+\text{个人最终得分} = \max(0,\ \text{round}(\text{group\_total} \times \text{weight} + \text{offset},\ 2))
 $$
 
-- **全班名册基准成绩导出**：导出全班成绩单（`.csv` / `.xlsx`）时，以 `course_roster`（全班学号 + 真实姓名）为左表关联学生账号、小组归属及正式计分提交（已批阅优先读取固化的 `member_snapshot`），确保未注册、未入组、零提交、未测试、未批阅与已批 0 分均清晰区分并准确展示真实姓名。
+- **全班名册基准成绩导出**：导出全班成绩单（`.csv` / `.xlsx`）时，以 `course_roster`（全班学号 + 真实姓名）为左表关联学生账号、小组归属及正式计分提交（已批阅优先读取固化的 `member_snapshot`，生效客观分按成绩所属小组取最高有效分与批阅时客观分较大值），确保未注册、未入组、零提交、未测试、未批阅与已批 0 分均清晰区分并准确展示真实姓名；导出为 15 列（新增「客观分来源提交ID」「批阅时客观分」），批阅进度、学生个人成绩与导出对同一学号的生效客观分、来源提交与最终分保持一致。
 
 ---
 

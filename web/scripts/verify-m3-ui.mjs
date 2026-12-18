@@ -25,7 +25,9 @@ import {
   currentMemberAdjustments,
   initialReviewForm,
   groupTotalScore,
+  gradeObjectiveNote,
   ownershipConflicts,
+  previewGroupObjective,
   reviewScoreView,
   reviewStatusView,
   toConflictResolutions,
@@ -466,6 +468,64 @@ console.log('成员系数只保留在组成员')
   kept['7'].weight = 0.5
   check('过滤结果不污染源数据', stored['7'].weight === 0.9)
 }
+
+console.log('批阅页总评预览与客观分来源')
+check(
+  '无有效客观分时预览为空',
+  previewGroupObjective(null, 1, 60, 2, false).score === null &&
+    previewGroupObjective(null, 1, 60, 2, false).sourceId === null,
+)
+const preview_pureManual = previewGroupObjective(0, 3, 60, 2, true)
+check('纯人工预览固定 0 且来源当前提交', preview_pureManual.score === 0 && preview_pureManual.sourceId === 3)
+const preview_self = previewGroupObjective(30, 3, 20, 2, false)
+check('组最高不超过当前客观分时保留当前提交', preview_self.score === 30 && preview_self.sourceId === 3)
+const preview_cross = previewGroupObjective(20, 3, 60, 2, false)
+check('组最高更高时采用最高分与来源', preview_cross.score === 60 && preview_cross.sourceId === 2)
+const preview_equal = previewGroupObjective(30, 3, 30, 2, false)
+check('同分保留当前提交作为来源', preview_equal.score === 30 && preview_equal.sourceId === 3)
+const preview_eps = previewGroupObjective(30, 3, 30 + 1e-7, 2, false)
+check('容差内抖动不漂移来源', preview_eps.score === 30 && preview_eps.sourceId === 3)
+const preview_noBest = previewGroupObjective(28, 5, null, null, false)
+check('无组最高候选时使用当前客观分', preview_noBest.score === 28 && preview_noBest.sourceId === 5)
+const preview_pureNull = previewGroupObjective(null, 5, 60, 2, true)
+check('纯人工无当前客观分时预览仍为空', preview_pureNull.score === null && preview_pureNull.sourceId === null)
+
+console.log('学生最终成绩客观分来源说明')
+check(
+  '同分同来源无附加说明',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 60, auto_source_submission_id: 10, graded_auto_score: 60 }) === '',
+)
+check(
+  '跨版本更高分说明来源与批阅时分数',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 60, auto_source_submission_id: 12, graded_auto_score: 30 }) ===
+    '来自 #12，批阅时 30',
+)
+check(
+  '同版本更高分只说明批阅时分数',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 60, auto_source_submission_id: 10, graded_auto_score: 30 }) ===
+    '批阅时 30',
+)
+check(
+  '生效分等于批阅时分数无说明',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 40, auto_source_submission_id: 10, graded_auto_score: 40 }) === '',
+)
+check(
+  '缺少生效客观分无说明',
+  gradeObjectiveNote({ submission_id: 10, auto_score: null, auto_source_submission_id: null, graded_auto_score: 30 }) === '',
+)
+check(
+  '缺少批阅时客观分无说明',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 30, auto_source_submission_id: 10, graded_auto_score: null }) === '',
+)
+check(
+  '同分容差内不显示多余说明',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 30 + 1e-7, auto_source_submission_id: 10, graded_auto_score: 30 }) === '',
+)
+check(
+  '来源为空但分数不同仍说明批阅时分数',
+  gradeObjectiveNote({ submission_id: 10, auto_score: 40, auto_source_submission_id: null, graded_auto_score: 30 }) ===
+    '批阅时 30',
+)
 
 console.log('小组总评与封顶')
 check('无有效成绩时总评为空', groupTotalScore(null, 10, 5, 100) === null)

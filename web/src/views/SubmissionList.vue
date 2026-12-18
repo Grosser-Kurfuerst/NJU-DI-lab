@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Download, VideoPlay } from '@element-plus/icons-vue'
 import { downloadSubmissionFile, listGroupSubmissions, listMyGrades } from '@/api/submission'
 import { runJudge } from '@/api/judge'
+import { gradeObjectiveNote } from '@/utils/review'
 import { listExperiments } from '@/api/experiment'
 import { errorMessage, isForbiddenHandled } from '@/api/http'
 import JudgeResultModal from '@/components/JudgeResultModal.vue'
@@ -61,6 +62,23 @@ function experimentTitle(id: number) {
   return experimentTitles.value.get(id) ?? `实验 #${id}`
 }
 
+// 加载与成绩刷新各用独立序号：筛选切换、轮询结果乱序返回或组件卸载后一律作废旧响应。
+let loadSeq = 0
+let gradeLoadSeq = 0
+
+/** 轮询发现评测完成后单独刷新个人最终成绩；内部捕获异常，不向轮询器抛出未处理 Promise。 */
+async function refreshMyGrades(filter: number | null) {
+  const gSeq = ++gradeLoadSeq
+  try {
+    const grades = await listMyGrades(filter ?? undefined)
+    if (gSeq !== gradeLoadSeq || experimentFilter.value !== filter) return
+    myGrades.value = grades
+  } catch (error) {
+    if (gSeq !== gradeLoadSeq) return
+    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+  }
+}
+
 // 评测轮询：QUEUED 3s、TESTING 1s；由列表数据决定是否继续，卸载自动清理。
 const polling = usePolling<SubmissionRecord[]>({
   fetcher: () => listGroupSubmissions(experimentFilter.value ?? undefined),
@@ -68,6 +86,10 @@ const polling = usePolling<SubmissionRecord[]>({
   onData: (records) => {
     const finished = newlyFinished(statusSnapshot(submissions.value), records)
     submissions.value = records
+    if (finished.length > 0) {
+      // 评测完成后组最高客观分可能变化，单独刷新个人最终成绩。
+      void refreshMyGrades(experimentFilter.value)
+    }
     // 评测完成后同步刷新正式版状态：本次列表已含 is_final/auto_score，重开明细即可。
     if (finished.length > 0 && resultVisible.value && resultSubmissionId.value !== null) {
       if (finished.includes(resultSubmissionId.value)) void modal.value?.reload()
@@ -79,22 +101,30 @@ const polling = usePolling<SubmissionRecord[]>({
 })
 
 async function load() {
+  // 先停止轮询并递增序号，避免旧请求覆盖；再先拉列表与实验、最后拉个人成绩，
+  // 防止快速评测完成时成绩请求读到的仍是列表更新前的旧分。
+  polling.stop()
+  const seq = ++loadSeq
+  gradeLoadSeq++
+  const filter = experimentFilter.value
   loading.value = true
   try {
-    const [history, list, grades] = await Promise.all([
-      listGroupSubmissions(experimentFilter.value ?? undefined),
+    const [history, list] = await Promise.all([
+      listGroupSubmissions(filter ?? undefined),
       experiments.value.length ? Promise.resolve(experiments.value) : listExperiments(),
-      listMyGrades(experimentFilter.value ?? undefined),
     ])
+    if (seq !== loadSeq) return
+    const grades = await listMyGrades(filter ?? undefined)
+    if (seq !== loadSeq) return
     submissions.value = history
     experiments.value = list
     myGrades.value = grades
     // 刷新页面后依据数据恢复轮询（存在 QUEUED/TESTING 才会继续）。
     polling.resume(history)
   } catch (error) {
-    if (!isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
+    if (seq === loadSeq && !isForbiddenHandled(error)) ElMessage.error(errorMessage(error))
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -168,6 +198,11 @@ function gradeText(grade: MyGrade) {
 }
 
 onMounted(load)
+// 卸载时作废所有在途请求，避免异步返回后写响应式状态（轮询销毁由 usePolling 自身负责）。
+onBeforeUnmount(() => {
+  loadSeq++
+  gradeLoadSeq++
+})
 </script>
 
 <template>
@@ -176,7 +211,7 @@ onMounted(load)
       <div>
         <h1 class="page-title">我的提交</h1>
         <p class="page-subtitle">
-          查看本组历次提交和计分版本。重新评测会更新测试结果，不会改变本次提交已批阅的成绩。
+          客观分取截止前各版最高分，重测会更新对应版本分数。
         </p>
       </div>
       <div class="page-actions">
@@ -207,7 +242,10 @@ onMounted(load)
           归属第 {{ grade.group_no }} 组（{{ grade.group_name }}）· 提交 #{{ grade.submission_id }}
         </span>
         <span class="sub-meta tabular">
-          客观 {{ grade.graded_auto_score ?? '-' }} + 主观 {{ grade.manual_score ?? '-' }} + 加分 {{ grade.bonus_score }}
+          客观 {{ grade.auto_score ?? grade.graded_auto_score ?? '-' }}<template
+            v-if="gradeObjectiveNote(grade)"
+          >（{{ gradeObjectiveNote(grade) }}）</template> + 主观 {{ grade.manual_score ?? '-' }} + 加分
+          {{ grade.bonus_score }}
         </span>
         <span v-if="grade.review_comment" class="sub-meta">评语：{{ grade.review_comment }}</span>
       </div>

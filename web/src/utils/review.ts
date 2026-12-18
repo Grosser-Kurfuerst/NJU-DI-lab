@@ -155,6 +155,40 @@ export function canSaveReview(
   return ready && Boolean(view?.canReview) && manualScore !== null && bonusScore !== null
 }
 
+const SCORE_EPSILON = 1e-6
+
+/** 预览在批阅页保存当前版本后实际计入小组总评的客观分及其来源。 */
+export function previewGroupObjective(
+  currentObjective: number | null,
+  currentId: number,
+  bestScore: number | null,
+  bestSourceId: number | null,
+  pureManual: boolean,
+): { score: number | null; sourceId: number | null } {
+  if (currentObjective === null) return { score: null, sourceId: null }
+  if (pureManual) return { score: 0, sourceId: currentId }
+  if (bestScore !== null && bestSourceId !== null && bestScore > currentObjective + SCORE_EPSILON) {
+    return { score: bestScore, sourceId: bestSourceId }
+  }
+  return { score: currentObjective, sourceId: currentId }
+}
+
+/** 生成学生「我的最终成绩」卡片中客观分的补充来源说明；无差异时返回空串。 */
+export function gradeObjectiveNote(grade: {
+  submission_id: number
+  auto_score: number | null
+  auto_source_submission_id: number | null
+  graded_auto_score: number | null
+}): string {
+  if (grade.auto_score === null || grade.graded_auto_score === null) return ''
+  const sameScore = Math.abs(grade.auto_score - grade.graded_auto_score) <= SCORE_EPSILON
+  const sameSource =
+    grade.auto_source_submission_id === null || grade.auto_source_submission_id === grade.submission_id
+  if (sameScore && sameSource) return ''
+  if (!sameSource) return `来自 #${grade.auto_source_submission_id}，批阅时 ${grade.graded_auto_score}`
+  return `批阅时 ${grade.graded_auto_score}`
+}
+
 /** 小组总评：客观分 + 主观分 + 加分，按 score_cap 封顶。 */
 export function groupTotalScore(
   objective: number | null,

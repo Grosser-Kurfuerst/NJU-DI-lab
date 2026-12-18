@@ -356,7 +356,7 @@ CREATE INDEX idx_submissions_pending_queue
 ### 4.5 在线批阅、冲突显式裁定与名册基准成绩导出（`review_service.go` & `grade_export_service.go`）
 
 1. **全量小组进度总览（`GET /api/admin/experiments/:id/submissions`）**：
-   - 以 `lab_groups` 为左表，返回每组的 `latest_submitted_at`（全部提交中的最新提交时间，独立于正式版时间）、`final_submission`（正式版摘要，含实时 `auto_score`、`valid_run_seq`、`last_error` 与已固化 `graded_auto_score`）、`submission_count`、当前组员与权重及全部历史提交列表；支持按 `all`/`not_submitted`/`pending_review`/`reviewed` 筛选（纯人工实验的 `NOT_TESTED && reviewed_at == NULL` 归入 `pending_review`）。
+   - 以 `lab_groups` 为左表，返回每组的 `latest_submitted_at`（全部提交中的最新提交时间，独立于正式版时间）、`final_submission`（正式版摘要，含实时 `auto_score`、`valid_run_seq`、`last_error` 与已固化 `graded_auto_score`）、`best_auto_score`/`best_auto_submission_id`（内存选优 `pickBestObjective`，纯人工为空）、`effective_auto_score`/`effective_auto_source_id`（已批阅走 `effectiveObjectiveScore`、未批阅走 `unreviewedObjectiveScore`，损坏记录直接报错）、`submission_count`、当前组员与权重及全部历史提交列表；支持按 `all`/`not_submitted`/`pending_review`/`reviewed` 筛选（纯人工实验已提交未批阅归入 `pending_review`）。
 2. **手动切版（`POST /api/admin/submissions/:id/set-final`）**：
    - 请求体（可选，空对象 `{}` 兼容）：`{ conflict_resolutions?: [{ student_id, owner_group_id }] }`；
    - 获取实验级批阅咨询锁 + 小组行锁 `FOR UPDATE`；
@@ -369,22 +369,22 @@ CREATE INDEX idx_submissions_pending_queue
    - 事务内按全局锁序获取：① 实验级批阅咨询锁 `pg_advisory_xact_lock(hashtext(fmt.Sprintf("exp_review_%d", expID)))`；② 目标 `lab_groups` 行锁；③ 目标 `submissions` 行锁；
    - **序号、可批终态与分值范围校验**：
      - 校验 `manual_score ∈ [0, experiment.manual_max_score]`、`bonus_score ∈ [0, 9999.99]`、`weight ∈ [0, 2]`、`offset ∈ [-100, 100]`，且 `member_adjustments` 中每个 `user_id` 必须属于当前小组成员（否则 `400`）；
-     - 纯人工实验（`experiment.auto_max_score == 0 && experiment.test_unit_id == NULL`）允许在 `sub.TestStatus == 'NOT_TESTED'` 时直接批阅（固化 `graded_auto_score = 0`）；
+     - 纯人工实验（`experiment.auto_max_score == 0 && experiment.test_unit_id == NULL`）忽略历史 `valid_run_seq` 与自动评测明细，只要不在途（非 `QUEUED`/`TESTING`）即可批阅（固化 `graded_auto_score = 0`）；
      - 其余实验严格校验 `sub.RunSeq == req.ExpectedRunSeq`、不在进行中（`sub.TestStatus NOT IN ('QUEUED', 'TESTING')`）且**存在有效评测结果（`sub.ValidRunSeq != nil`）**（正常已测 0 分及重测报错但保留上一次有效分均按 `sub.AutoScore` 与 `*sub.ValidRunSeq` 固化；从未完成有效评测的 `NOT_TESTED`/`SYSTEM_ERROR` 或在途 `QUEUED`/`TESTING` 返回 `40910` 拒绝把未测或系统故障固化为 0 分）；
    - **正式快照归属冲突检查与显式裁定**：
      - 仅扫描同实验其他**当前正式已批阅提交**（`is_final = true AND reviewed_at IS NOT NULL AND group_id <> sub.GroupID`）的 `member_snapshot`（历史非 `is_final` 快照不干扰当前归属）；
      - 若某当前组成员 `student_id` 已在另一正式已批组中出现，且未在 `req.ConflictResolutions` 中给出明确 `{ student_id, owner_group_id }` 决议：返回 `409`（`40911`）及 `details.conflicts: [{ student_id, real_name, previous_group_no, previous_group_id, previous_submission_id }]`；
      - 若助教已传入明确决议：选 `owner_group_id == sub.GroupID` 时同事务从原组正式快照中移除该学号并写入本组快照；选 `owner_group_id == previous_group_id` 时本组快照排除该学号（明确保留原组归属）；
-   - 同事务将本提交置为唯一 `is_final = true, final_manual_selected = true`，固化 `graded_auto_score = sub.AutoScore`、`graded_run_seq = valid_run_seq`（纯人工实验为 `0`）、`graded_results_snapshot = sub.ValidationResults`、`member_snapshot`、`manual_score`、`bonus_score`、`review_comment`、`reviewer_id`、`reviewed_at = NOW()`。
+   - 同事务将本提交置为唯一 `is_final = true, final_manual_selected = true`，固化 `graded_auto_score = sub.AutoScore`（仅当前被批阅提交自身实时分，不写入其他版本更高分）、`graded_run_seq = valid_run_seq`、`graded_results_snapshot = sub.ValidationResults`；纯人工实验一律固化 `graded_auto_score = 0`、`graded_run_seq = 0`、`graded_results_snapshot = []`；另固化 `member_snapshot`、`manual_score`、`bonus_score`、`review_comment`、`reviewer_id`、`reviewed_at = NOW()`。
 4. **名册基准全班成绩单导出（`GET /api/admin/experiments/:id/export-grades?format=csv|xlsx`）**：
-   - 在 `REPEATABLE READ` 只读事务内一次性读取 `course_roster`、`users`、`lab_group_members`、`lab_groups` 及该实验全部 `is_final = true` 的提交；
+   - 在 `REPEATABLE READ` 只读事务内一次性读取 `course_roster`、`users`、`lab_group_members`、`lab_groups` 及该实验全部 `is_final = true` 的提交，并调用 `bestObjectiveScoresTx(tx, ...)` 取各小组截止前最高有效客观分（不加行锁，纯人工实验不参与）；
    - 先对所有 `is_final = true AND reviewed_at IS NOT NULL` 的 `member_snapshot` 做一次 `(experiment_id, student_id)` 唯一性复核（发现双归属立即中断导出并返回 `40911` 列出具体学生与小组）；
    - 按 `course_roster` 每人匹配状态与分值：
-     1. 命中正式已批阅快照 → 状态 `已批阅`，统一读 `graded_auto_score` 与快照中的 `weight`/`offset`：`raw_total = graded_auto_score + manual_score + bonus_score`，当 `score_cap != NULL` 时 `group_total = min(raw_total, score_cap)`（否则 `group_total = raw_total`），个人最终分 `max(0, round(group_total * weight + offset, 2))`；
-     2. 否则按用户注册/组/正式提交状态精确区分：`未注册` / `未入组` / `未提交` / `未批阅`（纯人工实验已提交且 `reviewed_at IS NULL`，或非纯人工实验已有 `valid_run_seq IS NOT NULL` 且 `reviewed_at IS NULL`，输出实时 `auto_score`、最终成绩列留空）/ `未测试`（非纯人工且 `valid_run_seq IS NULL`，状态为 `NOT_TESTED`/`QUEUED`/`TESTING`）/ `系统异常`（`valid_run_seq IS NULL` 且 `SYSTEM_ERROR`）；
+     1. 命中正式已批阅快照 → 状态 `已批阅`，按成绩所属小组（`reviewed.GroupID`，绝不取学生当前新组）取该组最高有效客观分与该版 `graded_auto_score` 的较大值作为生效客观分（`finalScoreForStudent` → `effectiveObjectiveScore`，同分/容差内来源保留被批阅提交；返回空时显式报错，避免快照学号与用户 ID 不一致时解引用空值），再折算个人最终分：`raw_total = effective_auto_score + manual_score + bonus_score`，当 `score_cap != NULL` 时 `group_total = min(raw_total, score_cap)`（否则 `group_total = raw_total`），个人最终分 `max(0, round(group_total * weight + offset, 2))`；行内输出 `auto_score`、`auto_source_submission_id` 与 `graded_auto_score`；
+     2. 否则按用户注册/组/正式提交状态精确区分：`未注册` / `未入组` / `未提交` / `未批阅`（纯人工实验已提交且 `reviewed_at IS NULL`，或非纯人工实验已有 `valid_run_seq IS NOT NULL` 且 `reviewed_at IS NULL`，输出生效客观分与来源、最终成绩列留空）/ `未测试`（非纯人工且 `valid_run_seq IS NULL`，状态为 `NOT_TESTED`/`QUEUED`/`TESTING`，生效客观分两列为空）/ `系统异常`（`valid_run_seq IS NULL` 且 `SYSTEM_ERROR`）；未批阅生效客观分统一由 `unreviewedObjectiveScore` 计算（纯人工固定 `0`，其余取正式版自身与组最高候选较大值），`graded_auto_score` 恒为空；
    - **三方一致性与导出格式细节**：
-     - `GET /api/submissions/group` 与 `GET /api/submissions/my-grades` 计算当前登录学生本实验的个人最终成绩时，复用同一归属查找与折算函数（`reviewedGradesTx` → `finalScoreForStudent`）；后者独立于本组提交历史，保证批后调组、新组无提交/未批阅、已被移出小组时仍可见既有成绩（优先匹配该实验所有 `is_final = true AND reviewed_at IS NOT NULL` 提交的 `member_snapshot` 中归属该学号的记录），确保即使发生“批后调组 + 裁定保留原组”，CSV、XLSX 与学生端页面对同一学号的归属和最终成绩仍 100% 一致；
-     - `format=csv` 响应头设为 `text/csv; charset=utf-8` 并在文件头写入 UTF-8 BOM（`\xEF\xBB\xBF`）防止 Windows Excel 中文乱码；`csv`/`xlsx` 均复用 `filestore.ContentDisposition`。
+     - `GET /api/submissions/group` 与 `GET /api/submissions/my-grades` 均在短只读 `REPEATABLE READ` 事务内完成（全部查询复用 `tx`），计算当前登录学生本实验的个人最终成绩时复用同一归属查找与折算函数（`reviewedGradesTx` → `bestObjectiveScoresTx` → `finalScoreForStudent`）；后者返回生效客观分与来源（`auto_score`/`auto_source_submission_id`），独立于本组提交历史，保证批后调组、新组无提交/未批阅、已被移出小组时仍可见既有成绩（优先匹配该实验所有 `is_final = true AND reviewed_at IS NOT NULL` 提交的 `member_snapshot` 中归属该学号的记录；先匹配快照再校验 `graded_auto_score`，无关组损坏记录不影响当前学生）；确保 CSV、XLSX、批阅进度与学生端对同一学号的归属、生效客观分、来源提交与最终成绩一致；
+     - 导出列由 13 列扩至 15 列：`学号、姓名、状态、小组号、小组名、提交ID、客观分、客观分来源提交ID、批阅时客观分、主观分、加分、个人权重、个人加减分、个人最终成绩、评语`（外部按列号读取的模板需适配）；`format=csv` 响应头设为 `text/csv; charset=utf-8` 并在文件头写入 UTF-8 BOM（`\xEF\xBB\xBF`）防止 Windows Excel 中文乱码；`csv`/`xlsx` 均复用 `filestore.ContentDisposition`。
 
 ---
 
@@ -394,8 +394,8 @@ CREATE INDEX idx_submissions_pending_queue
 | --- | --- | --- | --- |
 | `POST /api/judge/ping-clickhouse` | `STUDENT` | `{ database, username, password, experiment_id? }` | 整次 3s 预算 + 3s 限流（`42901`），无 `experiment_id` 返 `{ ok, stage:"AUTH", version }`，有则含 `TABLES` 匹配结果 |
 | `POST /api/experiments/:id/submit` | `STUDENT` | `multipart/form-data`（`used_eval_mode`, `report`, `code`, `watermark`, 凭据或离线 `csv_*`） | 事务内复核归属/归档/模式/截止（`40303`）；不可覆盖落盘 + 锁组 + `RecomputeFinalSubmissionTx`；`201` |
-| `GET /api/submissions/group` | `STUDENT` | Query: `experiment_id?` | 返回本组提交历史（含 `is_final`、实时分、固化 `graded_auto_score`、**当前登录学生的折算最终成绩**与评语；不含密文） |
-| `GET /api/submissions/my-grades` | `STUDENT` | Query: `experiment_id?` | 实验维度个人最终成绩与归属（小组号/名、提交 ID、固化分构成、评语），按已批阅 `member_snapshot` 归属，独立于本组提交历史；不含他人提交与文件 |
+| `GET /api/submissions/group` | `STUDENT` | Query: `experiment_id?` | 返回本组提交历史（每条提交的 `auto_score` 保持自身实时分，另含 `is_final`、固化 `graded_auto_score`、**当前登录学生的折算最终成绩**与评语；短 `REPEATABLE READ` 只读事务；不含密文） |
+| `GET /api/submissions/my-grades` | `STUDENT` | Query: `experiment_id?` | 实验维度个人最终成绩与归属（小组号/名、提交 ID、生效客观分 `auto_score` 与来源 `auto_source_submission_id`、批阅时 `graded_auto_score`、主观/加分构成、评语），按已批阅 `member_snapshot` 归属，独立于本组提交历史；不含他人提交与文件 |
 | `POST /api/judge/run` | 已登录 | `{ submission_id }` | 同事务校验学生归属（非本组 `40301`）与截止（`40303`）、槽位完备（`40005`）、固化快照入队；重复 `40909` |
 | `GET /api/judge/result/:submissionId` | 已登录 | 无 | 本组成员或 `TA`/`ADMIN`；返回 `experiment_id`、`group_id`、状态、`run_seq`、`valid_run_seq`、`last_error`、实时分/固化分与逐项诊断明细（不含水印原文） |
 | `GET /api/submissions/:id/report` | 已登录 | 无（支持 `Range`） | 共享受控端点：本组成员或 `TA`/`ADMIN`（非本组学生 `40301`）；二进制 `200`/`206` PDF 流 |
@@ -404,10 +404,10 @@ CREATE INDEX idx_submissions_pending_queue
 | `POST /api/admin/test-units` | `ADMIN` | `TestUnit` JSON | 校验同构 `check_id`/标识符正则，创建并写首版不可变快照（`201`） |
 | `PUT /api/admin/test-units/:id` | `ADMIN` | `TestUnit` JSON | 复核已绑实验兼容后递增 `version` 并写入新快照 |
 | `PUT /api/admin/experiments/:id/test-unit` | `ADMIN` | `{ test_unit_id }` | 校验规则满分与评测模式匹配后绑定 |
-| `GET /api/admin/experiments/:id/submissions` | `TA`/`ADMIN` | Query: `status`, `keyword` | 全量小组进度（独立 `latest_submitted_at`、正式版、全部历史提交、成员及默认权重） |
+| `GET /api/admin/experiments/:id/submissions` | `TA`/`ADMIN` | Query: `status`, `keyword` | 全量小组进度（独立 `latest_submitted_at`、正式版、`best_auto_score`/`best_auto_submission_id`、`effective_auto_score`/`effective_auto_source_id`、全部历史提交、成员及默认权重） |
 | `POST /api/admin/submissions/:id/set-final` | `TA`/`ADMIN` | `{ conflict_resolutions? }`（可选） | 实验咨询锁 + 组行锁切换唯一正式计分版；若目标为已批阅历史版则同步执行跨组归属冲突校验（`40911`） |
 | `POST /api/admin/submissions/:id/review` | `TA`/`ADMIN` | `{ expected_run_seq, manual_score, bonus_score, review_comment, member_adjustments?, conflict_resolutions? }` | 校验 `run_seq` + 可批终态（`40910`）与同生双归属（`40911`），固化分数与成员快照 |
-| `GET /api/admin/experiments/:id/export-grades` | `TA`/`ADMIN` | Query: `format=csv\|xlsx` | `REPEATABLE READ` 事务内以 `course_roster` 为左表复核归属并导出二进制成绩单 |
+| `GET /api/admin/experiments/:id/export-grades` | `TA`/`ADMIN` | Query: `format=csv\|xlsx` | `REPEATABLE READ` 事务内以 `course_roster` 为左表复核归属、查询各组最高有效客观分并导出 15 列二进制成绩单 |
 
 ---
 
@@ -420,11 +420,11 @@ CREATE INDEX idx_submissions_pending_queue
    - `/admin/submissions/:id/review`（`TA`/`ADMIN`，`meta: { roles: ['TA', 'ADMIN'], fullWidth: true }`）→ `SubmissionReview.vue`：`MainLayout.vue` 检测到 `route.meta.fullWidth` 时放开 `.main-inner` 的 `1240px` 宽度上限并收紧内边距；桌面端为左 PDF / 右批阅栏双栏各自独立滚动，`≤ 1024px` 回退上下堆叠。
 2. **`ChPingButton.vue`（双入口共享组件）**：同时挂载在 `MyEnv.vue`（托管 `RUNNING` 或静态模式下可见，不含 `experiment_id`）与 `SubmitDialog.vue` 在线 Tab（传入 `experiment_id`），共享同一凭据输入表单与 `{ ok, stage, version, matched_count, missing_tables, hint }` 诊断展示，内置 3s 冷却倒计时。
 3. **`SubmitDialog.vue`**：直接消费 `GET /api/experiments/:id` 返回的 `submission_spec` 动态渲染在线/离线表单、离线 CSV 槽位、单文件/总大小上限校验、标准一键导表命令及上传进度条；当 `submission_spec.pure_manual === true` 时仅展示报告与源码上传区。
-4. **`SubmissionList.vue` & `JudgeResultModal.vue`**：`usePolling.ts`（`TESTING` 1s / `QUEUED` 3s，组件卸载清理）；列表高亮正式计分版并明确展示当前学生个人最终成绩（若批阅后后台曾重测，分开标注“当前有效客观分/最近一次评测”与“批阅时的客观分”；评测轮次统一以「第 N 轮评测」展示，未测试不显示「第 0 轮」）。
+4. **`SubmissionList.vue` & `JudgeResultModal.vue`**：`usePolling.ts`（`TESTING` 1s / `QUEUED` 3s，组件卸载清理）；列表高亮正式计分版并明确展示当前学生个人最终成绩（副标题提示“客观分取截止前各版最高分，重测会更新对应版本分数”；「我的最终成绩」卡片展示生效客观分与来源说明 `gradeObjectiveNote`，若批阅后后台曾重测，分开标注“当前有效客观分/最近一次评测”与“批阅时的客观分”；评测轮次统一以「第 N 轮评测」展示，未测试不显示「第 0 轮」）。`load()` 先停轮询并双序号（`loadSeq`/`gradeLoadSeq`）保护、先拉历史与实验再拉个人成绩，轮询完成后由 `refreshMyGrades` 刷新成绩卡，卸载作废在途请求。
 5. **`admin/SubmissionReview.vue`（桌面端左 PDF / 右批阅栏）**：
    - 左侧 `.review-body` 复用 M1 的 `PdfViewer.vue`（传入 `pdfUrl="/api/submissions/${id}/report"`，`fill` 模式独立滚动）；页面直接 `F5` 刷新时先通过 `GET /api/judge/result/:id` 反查 `experiment_id`/`group_id` 加载同组版本列表；
    - 顶部工具栏（返回进度、组号与名称、正式版/已批阅标签、评测明细、下载源码包按钮）；长 `last_error` 告警限高内滚，避免压扁 PDF 区域；
-   - 右侧常驻 `.review-side` 批阅面板（独立滚动，宽 360px，`≤ 1279px` 收窄至 320px，`≤ 1024px` 回退上下堆叠并限高 45%）：提交版本切换器 +「设为正式版」/「开始测试 / 重新测试」（纯人工实验仅隐藏测试按钮，仍可设为正式版，接入 `usePolling` 轮询）、分数汇总（当前有效客观分 / 批阅时的客观分 / 小组总评）、主观分/加分/评语、可折叠个人系数微调、保存评分按钮；若最新重测为 `SYSTEM_ERROR` 且保留上一次有效分，醒目提示 `last_error` 并标明当前基准轮次；点击「设为正式版」若遇 `40911` 复用相同冲突裁定弹窗附 `conflict_resolutions` 重新提交；遇 `40910` 提示刷新核对新分，遇 `40911` 弹窗逐人勾选“移交本组”或“保留原组”后附 `conflict_resolutions` 重新提交。
+   - 右侧常驻 `.review-side` 批阅面板（独立滚动，宽 360px，`≤ 1279px` 收窄至 320px，`≤ 1024px` 回退上下堆叠并限高 45%）：提交版本切换器 +「设为正式版」/「开始测试 / 重新测试」（纯人工实验仅隐藏测试按钮，仍可设为正式版，接入 `usePolling` 轮询）、分数汇总（当前有效客观分 / 批阅时的客观分 / 「小组总评预览」，预览按 `previewGroupObjective` 采用当前提交与组最高候选较大值，跨版本取高分时标注来源提交，已批阅版重新保存前后差异标注“重新保存后生效”）、主观分/加分/评语、可折叠个人系数微调、保存评分按钮；若最新重测为 `SYSTEM_ERROR` 且保留上一次有效分，醒目提示 `last_error` 并标明当前基准轮次；点击「设为正式版」若遇 `40911` 复用相同冲突裁定弹窗附 `conflict_resolutions` 重新提交；遇 `40910` 提示刷新核对新分，遇 `40911` 弹窗逐人勾选“移交本组”或“保留原组”后附 `conflict_resolutions` 重新提交。
 
 ---
 
