@@ -48,7 +48,7 @@ services:
       NJU_SSO_ENABLED: ${NJU_SSO_ENABLED:-false}
       JUDGE_WORKERS: ${JUDGE_WORKERS:-6}
       # 仅本机 Docker Socket（unix://）托管宿主机需要，统一配置在 .env；
-      # override 文件只补 socket 挂载与 extra_hosts，见 docs/deployment.md 第九节
+      # override 文件只补 socket 挂载与 extra_hosts，见 docs/guides/deployment.md 第九节
       LOCAL_DOCKER_HOST_ADDR: ${LOCAL_DOCKER_HOST_ADDR:-}
     volumes:
       - files:/data/files

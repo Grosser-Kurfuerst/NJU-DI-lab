@@ -43,7 +43,7 @@
 
 ```dotenv
 # 数据库连接（开发期指向测试机暴露的 PG 端口；Compose 内部用服务名 postgres:5432）
-# 测试机需放开绑定（生产默认 127.0.0.1），详见 docs/deployment.md §四
+# 测试机需放开绑定（生产默认 127.0.0.1），详见 docs/guides/deployment.md §四
 POSTGRES_BIND_ADDR=0.0.0.0
 DB_DSN=postgres://njudilab:test_pass_change_me@<TEST_HOST_IP>:5432/njudilab_test?sslmode=disable
 
@@ -127,10 +127,10 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
    export JWT_SECRET="$(openssl rand -hex 32)"
    export CREDENTIAL_ENC_KEY="$(openssl rand -base64 32)"
    export DOCKER_TLS_TIMEOUT_SEC=10 MAX_MANAGED_GROUP_NO=70   # 按现场放行端口段调整
-   # 测试机需要外部直连 PG 时显式放开绑定（生产默认仅 127.0.0.1，见 docs/deployment.md §四）
+   # 测试机需要外部直连 PG 时显式放开绑定（生产默认仅 127.0.0.1，见 docs/guides/deployment.md §四）
    export POSTGRES_BIND_ADDR=0.0.0.0
    # 在仓库根目录执行；以下命令均在 deploy 目录内且不带 -f：
-   # 显式 -f 会跳过 docker-compose.override.yml，可能丢失本机 Docker Socket 挂载（见 docs/deployment.md 第九节）
+   # 显式 -f 会跳过 docker-compose.override.yml，可能丢失本机 Docker Socket 挂载（见 docs/guides/deployment.md 第九节）
    cd deploy
    docker compose -p deploy build backend
    docker compose -p deploy build nginx
@@ -195,8 +195,8 @@ M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机�
 在 `njudilabTest` 启动一个限内存的测试 ClickHouse 容器（例如 `mem_limit: 1536m`，暴露 HTTP `8123` 映射到测试组 `base+1` 或静态端点），按课程实际 MergeTree DDL 建表、灌入含刻意重复/全空/脏数据的教学样本，并创建带最小只读权限的测试账号。
 
 ### 5.2 M3-1 ~ M3-2：预检、双模评测与 10 组并发压测
-1. **迁移与连接预检（M3-1）**：
-   - 从带数据的 `0003` 库升级至 `0004`（验证 `experiments.test_unit_id` 与 `submissions` 复合快照外键成功建立）；
+1. **迁移与连接预检（M3-1 及 `0005` 升级）**：
+   - 从带数据的 `0003` 库升级至 `0004` 再升级至 `0005`（验证 `experiments.test_unit_id`、`submissions` 复合快照外键以及 `base_submission_id` / `changed_fields` / `score_inherited_from_id` 约束成功建立）；
    - 用真实账号实测：账号仅授予所需业务表与系统表 `SELECT`、**不额外固定账号级 `readonly`**（平台请求强制 `readonly=1` 与查询限额）；固定 `readonly=1` 或 `readonly=2` 都会触发 `Code: 164`，预检应给出「请使用仅授予所需 SELECT 权限、且未固定 readonly 的专用评测账号」提示；
    - 验证控制台无 `experiment_id` 预检成功、提交弹窗三阶段预检（连通失败/认证失败/缺失表名/全匹配）、整次耗时 ≤ 3s、`3s` 冷却限流 `42901`、数据库零提交记录。
 2. **双模正确性、并发与边界（M3-2）**：
@@ -212,11 +212,12 @@ M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机�
    - 验证全宽 PDF 翻页、源码下载与非本组学生访问 `/api/submissions/:id/{report,code}` 返回 `40301`；
    - 模拟打开批阅页后同组重测，提交旧 `expected_run_seq` 被 `40910` 拦截；
    - 覆盖同组先后批两版切正式版、批后调组导致同生跨两组时分别测试 `conflict_resolutions` 选择“保留原组”与“移交本组”；
-   - 构造覆盖“未注册、未入组、零提交、未测试、系统异常、未批阅、已批零分、多版本最高分、批后调组裁定、个人系数微调”的全场景测试名册，逐人比对导出 CSV、XLSX 与学生端页面，确认三方对同一学号的归属、状态与最终得分 100% 一致。
+   - 构造覆盖“未注册、未入组、零提交、未测试、系统异常、未批阅、已批零分、多版本最高分、批后调组裁定、个人系数微调”的全场景测试名册，逐人比对导出 **15 列** CSV、XLSX 与学生端页面，确认三方对同一学号的归属、状态、客观分来源与最终得分 100% 一致；
+   - **M3 优化联合回归（`v1.0-m3-opt`）**：验证 `V1 批阅 → V2 仅换 CSV 重测（总评按最高客观分重算，助教进度显示「仅更新评测材料」）→ V3 基于 V2 仅换 PDF（免重测继承客观分且不覆盖已批阅正式版，助教进度显示「有新报告」，批阅页出现「查看新报告」）`，以及前端逻辑校验 `npm --prefix web run verify:m3-ui`。
 2. **全栈生产部署与配套灾备恢复（M3-4）**：
-   - 从空环境一键拉起中心 `deploy/docker-compose.yml`（项目名 `deploy`，PostgreSQL 默认仅绑定 `127.0.0.1`）配合宿主机清单端到端走通 `UC-01 ~ UC-06`（编号与需求文档一致：建组 / 开通容器 / 预检 / 在线评测 / 离线评测 / 批阅导出；登录注册为前置，灾备恢复为独立验收项）：完整部署、环境变量、升级/停止/日志、宿主机检查清单与用例通过标准见 [生产部署与灾备操作手册](deployment.md)；
+   - 从空环境一键拉起中心 `deploy/docker-compose.yml`（项目名 `deploy`，PostgreSQL 默认仅绑定 `127.0.0.1`）配合宿主机清单端到端走通 `UC-01 ~ UC-06`（编号与需求文档一致：建组 / 开通容器 / 预检 / 在线评测 / 离线评测 / 批阅导出；登录注册为前置，灾备恢复为独立验收项）：完整部署、环境变量、升级/停止/日志、宿主机检查清单与用例通过标准见 [生产部署与灾备操作手册](guides/deployment.md)；
    - 执行 `deploy/scripts/backup_restore.sh backup` 在一致停写窗口内完成 PostgreSQL + `deploy_files` 卷备份（脚本自动校验 dump 可读并生成 `SHA256SUMS`；`CREDENTIAL_ENC_KEY` 不进入备份包，须独立保管）；
-   - 在干净空环境执行 `backup_restore.sh restore --from <备份目录>`：只启动 PostgreSQL、确认库与卷为空后恢复，最后才启动应用；随后按 deployment.md §5.4 核对数据库记录、提交 PDF/源码、成绩快照与凭据解密；
+   - 在干净空环境执行 `backup_restore.sh restore --from <备份目录>`：只启动 PostgreSQL、确认库与卷为空后恢复，最后才启动应用；随后按 [guides/deployment.md §5.4](guides/deployment.md#54-恢复后验证) 核对数据库记录、提交 PDF/源码、成绩快照与凭据解密；
    - 脚本自检（无 Docker 环境也可执行）：`bash -n deploy/scripts/backup_restore.sh`、`deploy/scripts/test_backup_restore.sh`（假 docker 桩覆盖停写顺序与归档校验位置、状态查询失败、停止未生效、数据库参数复用、后端恢复失败退出码、失败清理、损坏备份、库/卷非空、缺卷补建、无标签卷、文件数不一致，以及 compose 调用不带 `-f` 以保留 `docker-compose.override.yml` 自动加载）、`docker compose -p deploy config`（用临时变量，避免输出真实密钥）。
 
 ---

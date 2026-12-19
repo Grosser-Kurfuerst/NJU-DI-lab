@@ -2,7 +2,7 @@
 
 **2026-12-17，M3 功能验收通过，交付版本 `da9bf10`。** 正式中心机已从 M2 升级至 M3。第一组完成在线、离线评测和批阅，人工复核了成绩导出、批阅后重测及容器重新启动。三轮隔离验收发现的账号配置、托管端点和 PDF 遮挡问题均已复验通过。
 
-验收范围见[实施方案第七节](implementation/phase-4-5.md#72-内部子步与验收标准6-次独立验收交付)、[测试指南第五节](testing-guide.md#五m3阶段四五全流程测试步骤)和[部署手册](deployment.md)。下文分别记录正式环境与隔离环境的结果，两处的提交编号、样例规则和分数相互独立。
+验收范围见[实施方案第七节](implementation/phase-4-5.md#72-内部子步与验收标准6-次独立验收交付)、[测试指南第五节](testing-guide.md#五m3阶段四五全流程测试步骤)和[部署手册](guides/deployment.md)。下文分别记录正式环境与隔离环境的结果，两处的提交编号、样例规则和分数相互独立。
 
 ## 正式中心机升级与人工验收
 
@@ -127,7 +127,7 @@
 | 未额外配置，只授予所需 SELECT | 200，生效 0 | 200，生效 1 | 200，生效 2 |
 | 账号固定 readonly=2 | 200，生效 2 | 500，Code 164 | 200，生效 2 |
 
-平台[请求固定发送 readonly=1](../internal/judge/ch_http_client.go#L89)。原先推荐的账号级 `readonly=2` 会拒绝这项设置，固定为 1 又会拒绝调整查询限额。修复后，[预检提示](../internal/judge/ch_ping.go#L14)与[学生指南](student-guide.md#三clickhouse-在线评测准备)统一为只授予必要 SELECT 权限，账号不固定 `readonly`。两种误配均实测返回 Code 164 和对应提示。按指南新建账号后，预检命中 2/2，含水印的在线评测获得 20/20。
+平台[请求固定发送 readonly=1](../internal/judge/ch_http_client.go#L89)。原先推荐的账号级 `readonly=2` 会拒绝这项设置，固定为 1 又会拒绝调整查询限额。修复后，[预检提示](../internal/judge/ch_ping.go#L14)与[学生指南](guides/student-guide.md#三clickhouse-在线评测准备)统一为只授予必要 SELECT 权限，账号不固定 `readonly`。两种误配均实测返回 Code 164 和对应提示。按指南新建账号后，预检命中 2/2，含水印的在线评测获得 20/20。
 
 ### 2. 本机 Docker Socket 地址误作 ClickHouse 主机名（已解决）
 
@@ -159,7 +159,7 @@
 
 - **在途与停写备份**：升级前确认数据库中 `submissions`（`QUEUED` / `TESTING`）与 `group_environments`（`PROVISIONING` / `RESETTING`）均为 `0` 条。先执行 `docker compose -p deploy stop backend` 进入连续停写，再运行 `/opt/njudilab/deploy/scripts/backup_restore.sh backup` 完成一致性备份与 `SHA256SUMS` 校验（`backend` 全程保持停止）。
 - **镜像与迁移（`da9bf10 → b3720f1`）**：在 `njudilabTest` 串行构建并核对传输包 `SHA-256`（`a0417b2284fcb475b5ba852f97c7723149180971396ae26e23b5dced3563193d`）及完整 Image ID，仅替换 `backend` 与 `nginx` 镜像并分步执行 `up -d --no-build --no-deps`。`backend` 启动自动应用迁移 `0005_incremental_submissions.sql` 并进入 `healthy`；`postgres` 未重启，原 `5432:5432` 映射、数据卷、文件卷、`.env` 与 mTLS 证书全部保留；既有 3 条提交记录与 2 个学生容器完好无损。
-- **验收后微调（前端 `d62cd84`）**：人工验收反馈学生端「我的最终成绩」卡片中 `批阅时 X` 冗余，经 `d62cd84` 调整为仅在跨版本取分时显示来源提交（如 `客观 10（来自 #3）`），同步更新 `verify-m3-ui.mjs`（210 项全通过）与[学生指南](student-guide.md)。仅重打并替换 `nginx` 镜像（传输包 `SHA-256`：`678f90117b82192cd4bf45797192dd4d3f2d2f665842f3a03f9e5b8e51119c98`），`backend` 与 `postgres` 未重启。
+- **验收后微调（前端 `d62cd84`）**：人工验收反馈学生端「我的最终成绩」卡片中 `批阅时 X` 冗余，经 `d62cd84` 调整为仅在跨版本取分时显示来源提交（如 `客观 10（来自 #3）`），同步更新 `verify-m3-ui.mjs`（210 项全通过）与[学生指南](guides/student-guide.md)。仅重打并替换 `nginx` 镜像（传输包 `SHA-256`：`678f90117b82192cd4bf45797192dd4d3f2d2f665842f3a03f9e5b8e51119c98`），`backend` 与 `postgres` 未重启。
 
 | 服务 | 线上镜像 | Image ID | 说明 |
 | --- | --- | --- | --- |

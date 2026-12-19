@@ -108,15 +108,15 @@ flowchart TB
    - **持久化双保险与磁盘规划**：平时容器只做 `start/stop/restart` 而不销毁，系统盘（`/usr`, `/etc`, `/var`）环境持久保留；同时挂载 `/data/lab_groups/env_{env_id}:/workspace`（按不可复用的 `env_id` 命名避免组号复用串卷），即便学生主动点击“重置初始系统”（二次确认并绑定原 `host_id`、固定 IP、端口和工作目录），写入 `/workspace` 的代码与流数据仍完好保留（实验指导书需明确数据落盘路径为 `/workspace`）。部署前须按每组 Kafka 流数据、ClickHouse 存储与日志估算宿主机总磁盘空间并预留告警。
 2. **两段式环境开通、网络隔离与访问边界**：
    - **两段式开通防并发超卖与崩溃恢复**：先在 PostgreSQL 短事务中同时锁定目标小组与候选 `lab_hosts` 宿主机行，复查宿主机剩余容量并预占 `group_environments`（状态置为 `PROVISIONING`，`enabled=true` 且满足该组端口段承接约束的负载最低宿主机），冻结成员变更；随后在**数据库事务外**调用 Docker API（携带稳定标签 `lab_env_id={env_id}`，请求超时后可幂等识别已建容器）；成功后发布 3 条锁定映射、置 `RUNNING` 并置 `lab_groups.locked = true`，失败则清理容器并释放预占（保留因既有提交或助教设置产生的锁）。若进程在开通中途异常退出导致残留 `PROVISIONING`，后端启动对账或同组再次点击开通时按 `env_id` 核对远端容器与 3 条锁定映射，补完开通或清理释放预占。
-   - 每台宿主机建立自定义 Bridge 网络 `lab_net`（`172.28.0.0/16`，上线前核对与校内路由无重叠；**关闭容器间互通 `com.docker.network.bridge.enable_icc=false`**）。
-   - 第 `g` 组容器创建时不绑定 `-p`、不授予 `--privileged` 与 `--net=host`，直接指定固定内网 IP `172.28.1.{g}`（按宿主机范围限制 `g` 在预放行容量内），并通过 `HostConfig.Resources` 强制限制 CPU 与内存硬上限（如 `8 vCPU / 16GB RAM`）。
+   - 每台宿主机建立自定义 Bridge 网络 `lab_net`（`192.168.240.0/22`，规避校内路由与默认 `172.17.0.0/16` 冲突；**关闭容器间互通 `com.docker.network.bridge.enable_icc=false`**）。
+   - 第 `g` 组容器创建时不绑定 `-p`、不授予 `--privileged` 与 `--net=host`，直接指定固定内网 IP `192.168.241.{g}`（按宿主机范围限制 `g` 在预放行容量内），并通过 `HostConfig.Resources` 强制限制 CPU 与内存硬上限（现网每组 `4 vCPU / 4096MiB RAM`，每台 13 组）。
    - **宿主机网络访问边界矩阵**（宿主机防火墙与 Docker 网络共同执行）：
 
 | 来源 | 目标 | 策略与说明 |
 | --- | --- | --- |
 | 平台 Go 后端 | 实验宿主机 `:2376` (Docker API) | 允许；防火墙仅放行平台后端 IP，启用 mTLS 双向证书校验，客户端私钥仅挂载到后端 |
 | 平台 Go 后端 | 实验宿主机 `base+1` (ClickHouse HTTP) | 允许；用于连接预检与在线只读 SQL 评测 |
-| 宿主机 Nginx 网关 | 同机学生容器 `172.28.1.{g}:*` | 允许；经 `lab_net` 四层转发，仅按已校验配置监听目标端口 |
+| 宿主机 Nginx 网关 | 同机学生容器 `192.168.241.{g}:*` | 允许；经 `lab_net` 四层转发，仅按已校验配置监听目标端口 |
 | 学生容器 | 中心数据源 (`192.168.0.216`) / 校内源 | 允许；须在现场实测 Hive 读表与 Kafka 消费（确认 broker 广告地址可达） |
 | 学生容器 | 同机/跨机其他学生容器及宿主机管理面 (`:2376`/SSH) | 禁止；`enable_icc=false` + 宿主机防火墙拦截容器子网访问宿主机管理口与跨组入口 |
 | 校园网学生端 | 宿主机对外入口 `base+0~19` | 允许；学生自建 Web UI（如 Flink UI）自身无认证时的访问控制由学生配置与课程规范承担 |
@@ -198,7 +198,7 @@ data-integration-platform/
 | `group_environments` | `id`, `group_id` (FK, UK), `host_id` (FK, IDX), `container_id`, `container_ip`, `base_port`, `port_mappings` (JSONB), `port_config_version` (INT), `ssh_user`, `ssh_password_enc`, `static_endpoint` (JSONB), `status` (`PROVISIONING`/`RUNNING`/`STOPPED`/`STATIC`), `updated_at` | 托管模式 `(host_id, container_ip)` 唯一约束；`ssh_password_enc` 与静态凭据应用层 AES-GCM 加密（密钥独立于 DB）；`port_config_version` 乐观锁防并发覆盖 |
 | `experiments` | `id`, `category`, `title`, `description`, `markdown_content`, `pdf_path`, `attachment_path`, `eval_mode` (`ONLINE`/`OFFLINE`/`BOTH`), `auto_max_score`, `manual_max_score`, `score_cap` (NULLABLE), `deadline`, `test_unit_id` (NULLABLE; 阶段四补 FK), `archived` (BOOL), `created_at` | 实验元数据、双格式文档与附件路径、封顶配置与截止时间；阶段二先建可空列 `test_unit_id`，阶段四创建 `test_units` 后再建外键；已有提交的实验仅归档不硬删 |
 | `test_units` | `id`, `version` (INT), `description`, `expected_tables` (JSONB), `watermark_rule` (JSONB), `online_rules` (JSONB), `offline_slots_and_rules` (JSONB), `export_script_hint`, `updated_at` | 声明式评测规则（含版本号与预检目标表名列表），发布时校验在线/离线同构 `check_id`、槽位与满分一致 |
-| `submissions` | `id`, `experiment_id` (FK), `group_id` (FK), `submitter_id` (FK), `used_eval_mode`, `is_final` (BOOL), `final_manual_selected` (BOOL), `report_path`, `code_path`, `watermark_path`, `offline_files` (JSONB), `ch_auth_params_enc`, `test_unit_version`, `run_seq` (INT), `test_status`, `judged_at`, `auto_score`, `validation_results` (JSONB), `graded_auto_score`, `graded_run_seq`, `manual_score`, `bonus_score`, `review_comment`, `reviewer_id` (FK, NULLABLE), `reviewed_at` (NULLABLE), `member_snapshot` (JSONB), `member_adjustments` (JSONB), `created_at`, `updated_at` | 独立提交与不可覆盖文件清单；部分唯一索引 `(experiment_id, group_id) WHERE is_final = true`（未人工指定/批阅前默认取 `auto_score` 最高版）；`graded_run_seq` 防并发重测串分；`reviewed_at` 区分未批与 0 分；批阅固化 `graded_auto_score` 与 `member_snapshot`；`ch_auth_params_enc` 应用层加密；建 `(experiment_id, group_id, created_at)` 与 `test_status` 索引 |
+| `submissions` | `id`, `experiment_id` (FK), `group_id` (FK), `submitter_id` (FK), `used_eval_mode`, `is_final` (BOOL), `final_manual_selected` (BOOL), `base_submission_id` (FK, NULLABLE), `changed_fields` (JSONB), `score_inherited_from_id` (FK, NULLABLE), `report_path`, `code_path`, `watermark_path`, `offline_files` (JSONB), `ch_auth_params_enc`, `test_unit_version`, `run_seq` (INT), `valid_run_seq` (INT, NULLABLE), `test_status`, `judged_at`, `auto_score`, `validation_results` (JSONB), `graded_auto_score`, `graded_run_seq`, `manual_score`, `bonus_score`, `review_comment`, `reviewer_id` (FK, NULLABLE), `reviewed_at` (NULLABLE), `member_snapshot` (JSONB), `member_adjustments` (JSONB), `created_at`, `updated_at` | 独立提交与不可覆盖文件清单；支持单表增量更新（`base_submission_id`、`changed_fields`、`score_inherited_from_id`，同卷硬链接复用未改动文件）；部分唯一索引 `(experiment_id, group_id) WHERE is_final = true`（未人工指定/批阅前默认取 `auto_score` 最高版）；`graded_run_seq` 防并发重测串分；`reviewed_at` 区分未批与 0 分；保留 `graded_auto_score` 与 `member_snapshot`；`ch_auth_params_enc` 应用层加密；建 `(experiment_id, group_id, created_at)` 与 `test_status` 索引 |
 
 ### 3.3 核心 API 分组概览
 
@@ -227,7 +227,7 @@ data-integration-platform/
 | **FR-03.2** | Markdown（高亮+复制）+ PDF 文档与附件包分发 | `internal/pkg/filestore.go`<br/>`web/src/views/ExperimentDetail.vue` | `marked + shiki`、`pdfjs-dist`；`/data/files/experiments/` 哈希存储与流式下载接口 | 阶段二 |
 | **FR-03.3** | 远程 Hive/Kafka 30s 定时探活与组参数渲染 | `internal/pkg/datasource_probe.go`<br/>`web/src/components/DataSourceCard.vue` | 后台 30s 定时 TCP 拨号探测 `192.168.0.216:{10000,9092}`；`GET /api/datasource/status` | 阶段二 |
 | **FR-04.1** | 多宿主机登记启停与 `managed` 托管开关 | `internal/api/admin_host_handler.go`<br/>`web/src/views/admin/HostManage.vue` | `lab_hosts` 表（含 `managed`, `tls_cert_path`, `max_groups`）；`GET/POST/PUT /api/admin/hosts/*` | 阶段三 |
-| **FR-04.2** | 一键创建纯净 SSH 容器、启停与保数据重置 | `internal/envprovider/docker_provider.go`<br/>`deploy/images/lab-base/Dockerfile` | 两段式 DB 预占 + 事务外 Docker 建容器；`172.28.1.{g}` 固定 IP；首次随机密码（应用层加密）；按 `env_id` 挂载 `/workspace` 与 `/opt/packages:ro`；`POST /api/env/{provision,start,stop,reset}` | 阶段三 |
+| **FR-04.2** | 一键创建纯净 SSH 容器、启停与保数据重置 | `internal/envprovider/docker_provider.go`<br/>`deploy/images/lab-base/Dockerfile` | 两段式 DB 预占 + 事务外 Docker 建容器；`192.168.241.{g}` 固定 IP；首次随机密码（应用层加密）；按 `env_id` 挂载 `/workspace` 与 `/opt/packages:ro`；`POST /api/env/{provision,start,stop,reset}` | 阶段三 |
 | **FR-04.3** | 确定性 20 端口池（3 锁定 + 17 网页端热配置） | `internal/envprovider/stream_gateway.go`<br/>`web/src/components/PortMappingTable.vue` | `group_environments.port_mappings` + 版本乐观锁；`PUT /api/env/ports` 校验锁定与范围 + 宿主机串行 4 步发布（先写 `desired` → `CopyToContainer` + `nginx -t` → 原子切换 `reload` + 版本常量探活 → 写 `applied`）；页面展示 `0.0.0.0` 提示 | 阶段三 |
 | **FR-04.4** | `managed=false` 静态信息分发无感回退 | `internal/envprovider/static_provider.go`<br/>`web/src/views/MyEnv.vue` | `lab_hosts.managed` 权威开关路由；前端只读展示静态 IP/端口/密码，后端同步返回 `403` 拒绝启停/重置/改端口 | 阶段三 |
 | **FR-05.1** | ClickHouse 评测连接测试模式（预检） | `internal/judge/ch_ping.go`<br/>`web/src/components/ChPingButton.vue` | `POST /api/judge/ping-clickhouse`（整次 3s 超时+限流、禁重定向/代理）；复用唯一端点解析，依次校验连通、`SELECT version()`、参数化 `system.tables` 比对；容器控制台与提交弹窗双入口 | 阶段四 |
@@ -335,7 +335,6 @@ data-integration-platform/
 
 以下 1 项依赖机房现场网络核实，**暂定保留灵活适配能力**（`lab_hosts` 已预留可空 `allowed_group_range` 字段），待现场确认后于阶段三编码前落定：
 
-1. **【暂定】5 台实验宿主机真实 IP 清单与校园网 NAT 拓扑（阻塞阶段三调度实现）**：
-   - 核实实际 5 台宿主机 IP（`10.60.254.38~43` 闭区间为 6 个地址），给出逐台管理 IP、学生入口 IP、已放行端口段与承载容量；
-   - 确认校园网外层 NAT 属于 **模式 A（各机独立入口且均放行端口段，自由按最低负载调度）** 还是 **模式 B（共用入口或按组号/端口段固定转发至特定宿主机，调度须按 `allowed_group_range` 约束）**；
-   - 核实 `172.28.0.0/16` 容器网桥子网与机房/校园网路由无冲突。
+1. **【已落定】实验宿主机真实 IP 清单与校园网拓扑**：
+   - 已核实现网由 4 台实验宿主机（`ECS-DI-A~D`，各 16C/64G，每台 13 组 × 4C/4096MiB，共 52 席）+ 1 台中心机（兼数据源机）组成，采用模式 A（各宿主机独立校园网 IP 并放行 `20020–25019`，自由最低负载调度，保留 `allowed_group_range` 扩展能力）；
+   - 已确认改用 `192.168.240.0/22` 容器网桥子网，避开校内网段冲突（详见 [guides/deployment.md](guides/deployment.md)）。

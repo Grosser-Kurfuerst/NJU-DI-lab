@@ -301,7 +301,7 @@ restore() {
   if ! compose up -d backend >/dev/null || ! compose up -d nginx >/dev/null; then
     die "数据已恢复，但应用服务启动失败（请检查 healthcheck 与 logs），不要重复执行 restore"
   fi
-  log "恢复完成：请按 docs/deployment.md『恢复后验证』核对数据、文件与凭据解密"
+  log "恢复完成：请按 docs/guides/deployment.md『恢复后验证』核对数据、文件与凭据解密"
 }
 
 main() {
