@@ -17,24 +17,24 @@
 
 ### 1.2 编码前置门槛与 M2-0 现场落定参数
 1. **已落定的机房现场拓扑与系统参数**（2026-12-03 实测确认，替代原 [系统设计文档第七节](../system-design.md#L332-L341) 暂定项）：
-   - **宿主机与中心机清单（4 台实验宿主机 + 1 台平台中心机，全部拥有 `root` 权限，位于同一 `192.168.0.0/24` VPC 内网）**：
+   - **宿主机与中心机清单（4 台实验宿主机 + 1 台平台中心机，全部拥有 `root` 权限，位于同一机房 VPC 内网；真实 IP 清单由运维单独维护）**：
      | 角色 | 主机名 | VPC 内网 IP (`ip`) | 校园网入口 IP (`public_ip`) | 硬件与系统规格 |
      | --- | --- | --- | --- | --- |
-     | 学生宿主机 | `ECS-DI-A` | `192.168.0.211` | `10.60.254.43` | BigCloud Euler 21.10 LTS · 16C / 62GiB（Swap 0B）/ 1TB 单盘 `/` · Docker 24.0.6 |
-     | 学生宿主机 | `ECS-DI-B` | `192.168.0.212` | `10.60.254.39` | 同上 |
-     | 学生宿主机 | `ECS-DI-C` | `192.168.0.213` | `10.60.254.38` | 同上 |
-     | 学生宿主机 | `ECS-DI-D` | `192.168.0.214` | `10.60.254.41` | 同上 |
-     | 平台中心机 | 中心平台 | `192.168.0.x`（部署时核对） | `10.60.254.44` | 16C / 32GiB（与 4 台宿主机走 `192.168.0.0/24` 内网直连 `:2376` 与 ClickHouse） |
-   - **外层 NAT 模式与端口放行**：确认为 **模式 A**（每台宿主机拥有独立校园网入口 IP，安全组放行 `20020~21500` TCP；后端按最低负载自由跨机调度，`lab_hosts.allowed_group_range` 保留可空扩展）；为保证可调度组号严格落在已放行端口段内，后端通过环境变量 `MAX_MANAGED_GROUP_NO`（默认 `70`，对应 `20020~21419`，完整落在 `20020~21500` 内；上限允许调至 `250` 配合安全组放行至 `25019`）统一约束；
-   - **容器隔离网段**：为彻底避开校园网常用 `172.16.0.0/12`、`10.0.0.0/8` 与 VPC `192.168.0.0/24`，统一采用 **`192.168.240.0/22`**（网桥网关 `192.168.240.1`，第 `g` 组容器静态 IP 为 `192.168.241.{g}`，`enable_icc=false`）；
-   - **防火墙后端与持久化**：实测为 `iptables v1.8.5 (legacy)`（`firewalld`/`ufw`/`nftables` 均 `inactive`），采用 `iptables` 规则 + `systemd` oneshot 服务 `lab-firewall.service`（`After=docker.service`）实现重启持久化；上线部署时必须填入平台中心机 `10.60.254.44` 实测 `192.168.0.x` 内网 IP 作为 `:2376` 白名单真值；
-   - **软件源、离线包与联网兜底**：宿主机无公网且默认 DNS 不可达，但实测按 IP 直通南大镜像站（`http://210.28.130.3/ubuntu/` + `Host: mirrors.nju.edu.cn` 返回 `200 OK`）。容器创建时默认注入 `ExtraHosts: ["mirrors.nju.edu.cn:210.28.130.3"]`，同时保留宿主机 `/data/public_pkgs:/opt/packages:ro` 只读挂载（预置 JDK/Spark/Flink/ClickHouse 等离线包）以及 `sshd` 的 `AllowTcpForwarding yes`（`ssh -R` 兜底）；
+     | 学生宿主机 | `ECS-DI-A` | `<HOST_A_INTERNAL_IP>` | `<HOST_A_CAMPUS_IP>` | BigCloud Euler 21.10 LTS · 16C / 62GiB（Swap 0B）/ 1TB 单盘 `/` · Docker 24.0.6 |
+     | 学生宿主机 | `ECS-DI-B` | `<HOST_B_INTERNAL_IP>` | `<HOST_B_CAMPUS_IP>` | 同上 |
+     | 学生宿主机 | `ECS-DI-C` | `<HOST_C_INTERNAL_IP>` | `<HOST_C_CAMPUS_IP>` | 同上 |
+     | 学生宿主机 | `ECS-DI-D` | `<HOST_D_INTERNAL_IP>` | `<HOST_D_CAMPUS_IP>` | 同上 |
+     | 平台中心机 | 中心平台 | `<CENTER_INTERNAL_IP>` | `<CENTER_CAMPUS_IP>` | 16C / 32GiB（与 4 台宿主机走 VPC 内网直连 `:2376` 与 ClickHouse） |
+   - **外层 NAT 模式与端口放行**：确认为 **模式 A**（每台宿主机拥有独立校园网入口 IP，安全组放行 `20020~25019` TCP；后端按最低负载自由跨机调度，`lab_hosts.allowed_group_range` 保留可空扩展）；为保证可调度组号严格落在已放行端口段内，后端通过环境变量 `MAX_MANAGED_GROUP_NO`（默认 `70`，上限允许调至 `250` 配合 `20020~25019`）统一约束；
+   - **容器隔离网段**：为彻底避开校园网常用 `172.16.0.0/12`、`10.0.0.0/8` 与机房 VPC 内网段，统一采用 **`192.168.240.0/22`**（网桥网关 `192.168.240.1`，第 `g` 组容器静态 IP 为 `192.168.241.{g}`，`enable_icc=false`）；
+   - **防火墙后端与持久化**：实测为 `iptables v1.8.5 (legacy)`（`firewalld`/`ufw`/`nftables` 均 `inactive`），采用 `iptables` 规则 + `systemd` oneshot 服务 `lab-firewall.service`（`After=docker.service`）实现重启持久化；上线部署时必须填入平台中心机实测内网 IP（`<CENTER_INTERNAL_IP>`）作为 `:2376` 白名单真值；
+   - **软件源、离线包与联网兜底**：宿主机无公网且默认 DNS 不可达，但实测按 IP 直通南大镜像站（`http://<MIRROR_IP>/ubuntu/` + `Host: mirrors.nju.edu.cn` 返回 `200 OK`）。容器创建时默认注入 `ExtraHosts: ["mirrors.nju.edu.cn:<MIRROR_IP>"]`，同时保留宿主机 `/data/public_pkgs:/opt/packages:ro` 只读挂载（预置 JDK/Spark/Flink/ClickHouse 等离线包）以及 `sshd` 的 `AllowTcpForwarding yes`（`ssh -R` 兜底）；
    - **50 组容量与无 Swap 防 OOM 口径**：清理 4 台宿主机上学期遗留容器与 Java 进程后满血可用；单机默认 `max_groups = 13`（4 台合计 **52 个托管名额**，完整覆盖 `NFR-01` 要求的 50 组并保留 2 组冗余）、单组默认 `cpu_limit_cores = 4` / `memory_limit_mb = 4096`（单机满载 13 × 4 GiB = `52 GiB < 62 GiB`，为宿主机内核与网关留出 ~10 GiB 余量，零超卖 OOM 风险；若教学实测需提高单组内存至 `5~6 GiB`，则通过后台调整配额并配合宿主机开启 Swap 或由部分小组走静态/本地模式分流）。
 2. **单台真实宿主机上线前可行性验证（M2 代码测试通过后执行，留存可复现记录以复制到其余 3 台）**：
    - 清理宿主机历史遗留容器与进程；配置 Docker daemon mTLS 监听（`:2376`、`tlsverify=true`），验证后端客户端证书私钥挂载与服务端证书校验；
    - 在有网机预构建并用 `docker save`/`docker load` 离线导入 `lab-base:ubuntu2204-v1` 与 `nginx:1.27-alpine`（确认内置 `ngx_stream_module`、软链原子替换 `ln -sfn && mv -Tf`、Docker Exec 退出码、首次 `v0 → v1` 切换与真实新连接转发）；
    - 验证 `init_host.sh` 生成的 `iptables-legacy` 规则（`INPUT`/`DOCKER-USER`）及 `lab-firewall.service` 重启持久化；
-   - 验证从学生网络 SSH 长连接登录、同机与跨机容器隔离、容器内通过 `mirrors.nju.edu.cn`（`210.28.130.3`）正常 `apt update`、Spark 读 1 张远程 Hive 表（`192.168.0.216:10000`）及开课前启动后的远程 Kafka 消费（`192.168.0.216:9092`，确认 broker 广告地址可达）。
+   - 验证从学生网络 SSH 长连接登录、同机与跨机容器隔离、容器内通过 `mirrors.nju.edu.cn`（`<MIRROR_IP>`）正常 `apt update`、Spark 读 1 张远程 Hive 表（`<DATA_SOURCE_IP>:10000`）及开课前启动后的远程 Kafka 消费（`<DATA_SOURCE_IP>:9092`，确认 broker 广告地址可达）。
 
 ---
 
@@ -188,7 +188,7 @@ CREATE UNIQUE INDEX uq_group_environments_host_ip
    - **宿主机防火墙规则（适配 BigCloud Euler 21.10 `iptables-legacy` + `systemd` 持久化服务 `lab-firewall.service`）**：
      - 端口公式统一边界：`group_no ∈ [1, 250]` 对应端口段 `20020..25019`（规则与测试统一由公式 `20000 + g*20 .. 20000 + g*20 + 19` 生成，不硬编码截断在 `25000`）；
      - `INPUT` 链：放行 `lo` 与 `ESTABLISHED,RELATED` 回包；Docker TLS `:2376` 仅放行平台中心机内网 IP，其余 `DROP`；拦截来自 `192.168.240.0/22` 访问宿主机本机 SSH `:22`、`:2376` 与组端口段 `20000:25019`；
-     - `FORWARD` / `DOCKER-USER` 链：放行 `ESTABLISHED,RELATED` 回包、放行 `192.168.240.0/22` 访问中心数据源 `192.168.0.216`（Hive/Kafka）与校内源 `210.28.130.3`（`mirrors.nju.edu.cn`）；拦截 `192.168.240.0/22` 访问其他实验宿主机管理口（`:22`, `:2376`）及其他组端口段 `20000:25019`（含跨机 SNAT 出向约束）；
+     - `FORWARD` / `DOCKER-USER` 链：放行 `ESTABLISHED,RELATED` 回包、放行 `192.168.240.0/22` 访问中心数据源 `<DATA_SOURCE_IP>`（Hive/Kafka）与校内源 `<MIRROR_IP>`（`mirrors.nju.edu.cn`）；拦截 `192.168.240.0/22` 访问其他实验宿主机管理口（`:22`, `:2376`）及其他组端口段 `20000:25019`（含跨机 SNAT 出向约束）；
      - 持久化：脚本写入 `/usr/local/sbin/lab-firewall-apply.sh` 并安装启用 `lab-firewall.service`（`Type=oneshot`，`After=docker.service`），保证宿主机重启后自动恢复规则。
 
 ### 4.3 `EnvProvider` 抽象、两段式开通、`RESETTING` 重置与崩溃收敛
@@ -210,7 +210,7 @@ CREATE UNIQUE INDEX uq_group_environments_host_ip
      - 锁当前候选 `lab_hosts WHERE id = ? FOR UPDATE`，复核 `managed=true`、`enabled=true`、`allowed_group_range` 与真实已占容量（`status IN ('PROVISIONING','RUNNING','STOPPED','RESETTING','ERROR')` `< max_groups`）；不满足则回滚退出本轮循环；全部候选满载返回 `40907`；
      - 无记录时插入新 `group_environments`（`status = 'PROVISIONING'`，`container_ip = 192.168.241.{group_no}`，`base_port = 20000 + group_no*20`，`container_name = lab-group-{group_no}-env-{id}`）并提交短事务（此时 `PROVISIONING` 行已冻结成员变更，尚未提前写 `lab_groups.locked = true`）。
 3. **阶段 2 — 事务外 Docker 建容器、密码初始化、先发布网关再落定 `RUNNING`**：
-   - 创建并启动容器（Labels：`lab_managed=true, lab_env_id={env.ID}, lab_group_no={group.GroupNo}`；`Binds: ["/data/lab_groups/env_{env.ID}:/workspace", "/data/public_pkgs:/opt/packages:ro"]`；`ExtraHosts: ["mirrors.nju.edu.cn:210.28.130.3"]`；`NanoCPUs`/`Memory`/`MemorySwap=Memory`/`PidsLimit=1024`/`Privileged=false`；加入 `lab_net` 固定 IPv4，零 `-p` 绑定）；
+   - 创建并启动容器（Labels：`lab_managed=true, lab_env_id={env.ID}, lab_group_no={group.GroupNo}`；`Binds: ["/data/lab_groups/env_{env.ID}:/workspace", "/data/public_pkgs:/opt/packages:ro"]`；`ExtraHosts: ["mirrors.nju.edu.cn:<MIRROR_IP>"]`；`NanoCPUs`/`Memory`/`MemorySwap=Memory`/`PidsLimit=1024`/`Privileged=false`；加入 `lab_net` 固定 IPv4，零 `-p` 绑定）；
    - 通过 Docker `Exec` stdin 喂入 `chpasswd` 完成首次 root 密码初始化，随后短事务先持久化 `container_id = cid`（**仍保持 `status = 'PROVISIONING'`**）；
    - 调用 `StreamGateway.PublishHost(ctx, host.ID, &env.ID)`，将本次已就绪容器（`id = env.ID AND container_id <> ''`）与该机全部 `status IN ('RUNNING','STOPPED','RESETTING')` 记录一起渲染发布并经 `/version` 探活确认生效（绝不纳入尚未创建容器的半成品 `PROVISIONING` 行）；
    - **仅当网关发布探活确认成功后**，短事务将 `status = 'RUNNING'`、清空 `last_error` 并调用 `LockGroupTx(tx, group.ID)` 固化小组锁定；
@@ -315,7 +315,7 @@ CREATE UNIQUE INDEX uq_group_environments_host_ip
 
 ### 7.2 内部子步与验收标准
 
-- **子步 M2-0（现场参数落定与单台真机验证）**：已完成 4 台宿主机（`ECS-DI-A~D`）与平台中心机清单、NAT 模式 A、`192.168.240.0/22` 子网、`iptables-legacy` 防火墙及 `mirrors.nju.edu.cn (210.28.130.3)` 连通确认；待 M2 代码测试通过后在单台清理完毕的真机完成基础镜像离线导入、Docker mTLS 监听与服务端证书校验、`lab-firewall.service` 重启持久化、校内源 `apt update`、Hive 读表与启动后的 Kafka 消费、`current -> releases/v0` 到 `v1` 首次切换与真实连接转发验证，并复制到其余 3 台宿主机。
+- **子步 M2-0（现场参数落定与单台真机验证）**：已完成 4 台宿主机（`ECS-DI-A~D`）与平台中心机清单、NAT 模式 A、`192.168.240.0/22` 子网、`iptables-legacy` 防火墙及 `mirrors.nju.edu.cn` 连通确认；待 M2 代码测试通过后在单台清理完毕的真机完成基础镜像离线导入、Docker mTLS 监听与服务端证书校验、`lab-firewall.service` 重启持久化、校内源 `apt update`、Hive 读表与启动后的 Kafka 消费、`current -> releases/v0` 到 `v1` 首次切换与真实连接转发验证，并复制到其余 3 台宿主机。
 - **子步 M2-1（迁移、加密、镜像与宿主机脚本）**：从带真实形态用户/小组/实验数据的 `0002` 库平滑升级至 `0003`；验证 AES-256-GCM 每次随机 nonce 且密钥按 Base64 解码 32 字节校验；验证两组容器 SSH 主机指纹不同、同容器重启指纹稳定且自改密码保留、`docker inspect` 不含明文密码；验证 `EnvGroupProtector` 冻结 `PROVISIONING` 且保护历史组。
 - **子步 M2-2（两段式开通、`RESETTING` 重置与 4 步网关热发布）**：
   - 同组并发重复开通只留下 1 个环境；两组并发争抢宿主机最后 1 席仅 1 组成功（且逐台独立短事务预占不跨宿主机持锁）；

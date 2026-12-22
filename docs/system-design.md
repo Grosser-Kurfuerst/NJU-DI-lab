@@ -60,8 +60,8 @@ flowchart TB
     subgraph Infra["存储与实验基础设施"]
         PG[("PostgreSQL 16 (9 张核心表)")]
         LocalFS["本地文件卷 (/data/files/)"]
-        DataSrc["校内中心数据源 (192.168.0.216)<br/>远程 Hive :10000 | 远程 Kafka :9092"]
-        Hosts["5 台实验宿主机 (10.60.254.38~43)<br/>单实例 Nginx Stream 四层网关 (--network=host)<br/>+ 隔离网桥 lab_net 纯净 Ubuntu/Debian SSH 容器"]
+        DataSrc["校内中心数据源 (<DATA_SOURCE_IP>)<br/>远程 Hive :10000 | 远程 Kafka :9092"]
+        Hosts["实验宿主机集群 (4 台)<br/>单实例 Nginx Stream 四层网关 (--network=host)<br/>+ 隔离网桥 lab_net 纯净 Ubuntu SSH 容器"]
     end
 
     Frontend -->|"HTTPS /api/*"| API
@@ -117,7 +117,7 @@ flowchart TB
 | 平台 Go 后端 | 实验宿主机 `:2376` (Docker API) | 允许；防火墙仅放行平台后端 IP，启用 mTLS 双向证书校验，客户端私钥仅挂载到后端 |
 | 平台 Go 后端 | 实验宿主机 `base+1` (ClickHouse HTTP) | 允许；用于连接预检与在线只读 SQL 评测 |
 | 宿主机 Nginx 网关 | 同机学生容器 `192.168.241.{g}:*` | 允许；经 `lab_net` 四层转发，仅按已校验配置监听目标端口 |
-| 学生容器 | 中心数据源 (`192.168.0.216`) / 校内源 | 允许；须在现场实测 Hive 读表与 Kafka 消费（确认 broker 广告地址可达） |
+| 学生容器 | 中心数据源 (`<DATA_SOURCE_IP>`) / 校内源 | 允许；须在现场实测 Hive 读表与 Kafka 消费（确认 broker 广告地址可达） |
 | 学生容器 | 同机/跨机其他学生容器及宿主机管理面 (`:2376`/SSH) | 禁止；`enable_icc=false` + 宿主机防火墙拦截容器子网访问宿主机管理口与跨组入口 |
 | 校园网学生端 | 宿主机对外入口 `base+0~19` | 允许；学生自建 Web UI（如 Flink UI）自身无认证时的访问控制由学生配置与课程规范承担 |
 
@@ -225,7 +225,7 @@ data-integration-platform/
 | **FR-02.3** | 助教强制编组/调人/锁定与解锁/导入 Kafka 水印 | `internal/api/admin_group_handler.go`<br/>`web/src/views/admin/GroupManage.vue` | `lab_groups.expected_watermarks`；`POST /api/admin/groups/watermarks/import` 与成员调度接口 | 阶段一 |
 | **FR-03.1** | 分阶段实验增删改、评测模式与分值/截止配置 | `internal/service/experiment_service.go`<br/>`web/src/views/admin/ExperimentManage.vue` | `experiments` 表；`POST/PUT/DELETE /api/admin/experiments/*` | 阶段二 |
 | **FR-03.2** | Markdown（高亮+复制）+ PDF 文档与附件包分发 | `internal/pkg/filestore.go`<br/>`web/src/views/ExperimentDetail.vue` | `marked + shiki`、`pdfjs-dist`；`/data/files/experiments/` 哈希存储与流式下载接口 | 阶段二 |
-| **FR-03.3** | 远程 Hive/Kafka 30s 定时探活与组参数渲染 | `internal/pkg/datasource_probe.go`<br/>`web/src/components/DataSourceCard.vue` | 后台 30s 定时 TCP 拨号探测 `192.168.0.216:{10000,9092}`；`GET /api/datasource/status` | 阶段二 |
+| **FR-03.3** | 远程 Hive/Kafka 30s 定时探活与组参数渲染 | `internal/pkg/datasource_probe.go`<br/>`web/src/components/DataSourceCard.vue` | 后台 30s 定时 TCP 拨号探测 `<DATA_SOURCE_IP>:{10000,9092}`；`GET /api/datasource/status` | 阶段二 |
 | **FR-04.1** | 多宿主机登记启停与 `managed` 托管开关 | `internal/api/admin_host_handler.go`<br/>`web/src/views/admin/HostManage.vue` | `lab_hosts` 表（含 `managed`, `tls_cert_path`, `max_groups`）；`GET/POST/PUT /api/admin/hosts/*` | 阶段三 |
 | **FR-04.2** | 一键创建纯净 SSH 容器、启停与保数据重置 | `internal/envprovider/docker_provider.go`<br/>`deploy/images/lab-base/Dockerfile` | 两段式 DB 预占 + 事务外 Docker 建容器；`192.168.241.{g}` 固定 IP；首次随机密码（应用层加密）；按 `env_id` 挂载 `/workspace` 与 `/opt/packages:ro`；`POST /api/env/{provision,start,stop,reset}` | 阶段三 |
 | **FR-04.3** | 确定性 20 端口池（3 锁定 + 17 网页端热配置） | `internal/envprovider/stream_gateway.go`<br/>`web/src/components/PortMappingTable.vue` | `group_environments.port_mappings` + 版本乐观锁；`PUT /api/env/ports` 校验锁定与范围 + 宿主机串行 4 步发布（先写 `desired` → `CopyToContainer` + `nginx -t` → 原子切换 `reload` + 版本常量探活 → 写 `applied`）；页面展示 `0.0.0.0` 提示 | 阶段三 |
@@ -283,7 +283,7 @@ data-integration-platform/
 - **具体实现步骤与改动点**：
   1. 迁移 `experiments` 表（**阶段二仅建可空整数列 `test_unit_id`、不建外键约束**，避免 GORM AutoMigrate 提前建表；外键延至阶段四创建 `test_units` 后添加）；实现 `/data/files/experiments/` 哈希命名本地文件存储及受鉴权控制的流式/分段下载读取能力（供阶段五批阅复用）。
   2. 实现管理员实验 CRUD（支持 Markdown 正文、PDF 上传、附件包 ZIP 上传、评测模式、封顶分与截止时间配置；阶段二删除实验路径不直接查询尚不存在的 `submissions` 表，阶段四接入提交后再启用“已有提交仅归档不硬删”）及学生端实验列表/详情查询接口。
-  3. 实现后台每 30 秒定时 TCP 探活协程，检测 `192.168.0.216:10000`（Hive）与 `192.168.0.216:9092`（Kafka）状态并缓存，暴露 `GET /api/datasource/status`。
+  3. 实现后台每 30 秒定时 TCP 探活协程，检测 `<DATA_SOURCE_IP>:10000`（Hive）与 `<DATA_SOURCE_IP>:9092`（Kafka）状态并缓存，暴露 `GET /api/datasource/status`。
   4. 前端集成 `marked + shiki`（安全渲染防 XSS、代码块一键复制）与 `pdfjs-dist`（PDF 分段在线预览），在实验详情页展示数据源实时在线状态卡片，并自动渲染当前学生所属小组的专属 Kafka 参数（如 `group_student_01`）。
 - **明确验收条件**：
   - 从空库可独立迁移至阶段二并正常执行实验增删与文档发布；未绑定 `TestUnit` 时管理员即可发布《数据集成作业三》Markdown/PDF 与附件包，学生端代码高亮正确且支持一键复制，PDF 预览清晰，附件 ZIP 下载完整。

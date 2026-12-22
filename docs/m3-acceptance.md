@@ -8,7 +8,7 @@
 
 ### 2026-12-15 升级
 
-- 正式中心机 `di-homework4` 沿用镜像部署，运行 `njudilab/backend:da9bf10` 和 `njudilab/nginx:da9bf10`。两份镜像与测试机验收版本一致，摘要前缀分别为 `0ea2b9686424` 和 `a4e5999a4e72`。后端使用 6 个评测 Worker。
+- 正式中心机沿用镜像部署，运行 `njudilab/backend:da9bf10` 和 `njudilab/nginx:da9bf10`。两份镜像与测试机验收版本一致，摘要前缀分别为 `0ea2b9686424` 和 `a4e5999a4e72`。后端使用 6 个评测 Worker。
 - 停写后备份 PostgreSQL 和文件卷，核对 SHA-256、数据库归档目录和文件包可读性。升级前文件卷内有 0 个普通文件。原镜像、Compose 配置及独立保管的密钥和证书均已留存。此备份只覆盖升级前的 M2 数据。
 - 仅重建后端和 Nginx。迁移 `0004_phase4_5_judge_and_review.sql` 成功，原 7 张业务表内容摘要一致，PostgreSQL 未重启，数据卷和文件卷沿用原卷。现场保留 M2 的 `5432:5432` 映射，仓库中新部署的默认值为仅本机可访问。
 - 4 台远程 Docker 宿主机均通过双向 TLS 探活，网关版本一致。升级前后 4 个网关和 2 个学生容器的 ID 及启动时间一致。正式环境未挂载本机 Docker Socket。
@@ -40,7 +40,7 @@
 
 ## 隔离验收环境和操作顺序
 
-2026-12-14 在测试机 `njudilabTest` 上对 `d5dc8cb` 开展以下三轮验收。所有账号、规则、数据和成绩均为隔离环境的合成样本。性能和灾备数据来自本轮，正式中心机未执行压测或清库恢复。
+2026-12-14 在独立测试机上对 `d5dc8cb` 开展以下三轮验收。所有账号、规则、数据和成绩均为隔离环境的合成样本。性能和灾备数据来自本轮，正式中心机未执行压测或清库恢复。
 
 1. 复用已部署的 M3 前端和后端镜像，摘要前缀分别为 `65e6aa5cc66a`、`73d203c1265e`。创建独立 Compose 项目 `qam3614`、数据库、文件卷和随机密钥。HTTP 仅绑定测试机回环地址，未挂载 Docker Socket。
 2. 在独立网络启动 ClickHouse 25.8.33.6，限制内存 1536 MiB。建立 MergeTree 样本表，账号仅有测试库及 `system.parts`、`system.tables` 的 SELECT 权限。小组通过静态端点访问。
@@ -155,10 +155,10 @@
 
 [M3 使用反馈与优化清单](optimization/m3-feedback.md)中的全部 6 项优化（页面文案精简、提交按钮对齐、增量更新提交材料、实验管理批阅入口、批阅页桌面端左右分栏、轻量主客观分离计分）均已完成独立代码、数据库（PostgreSQL 16）、真实 ClickHouse、隔离灾备恢复及 Chromium 浏览器验收（含 `1280×720`、`1366×768`、`1920×1080`）。本次相对 `da9bf10` 无 `deploy/` 配置或环境变量变更，4 台学生宿主机（`ECS-DI-A~D`）未改动或重启。
 
-### 正式中心机升级（`di-homework4`）
+### 正式中心机升级
 
 - **在途与停写备份**：升级前确认数据库中 `submissions`（`QUEUED` / `TESTING`）与 `group_environments`（`PROVISIONING` / `RESETTING`）均为 `0` 条。先执行 `docker compose -p deploy stop backend` 进入连续停写，再运行 `/opt/njudilab/deploy/scripts/backup_restore.sh backup` 完成一致性备份与 `SHA256SUMS` 校验（`backend` 全程保持停止）。
-- **镜像与迁移（`da9bf10 → b3720f1`）**：在 `njudilabTest` 串行构建并核对传输包 `SHA-256`（`a0417b2284fcb475b5ba852f97c7723149180971396ae26e23b5dced3563193d`）及完整 Image ID，仅替换 `backend` 与 `nginx` 镜像并分步执行 `up -d --no-build --no-deps`。`backend` 启动自动应用迁移 `0005_incremental_submissions.sql` 并进入 `healthy`；`postgres` 未重启，原 `5432:5432` 映射、数据卷、文件卷、`.env` 与 mTLS 证书全部保留；既有 3 条提交记录与 2 个学生容器完好无损。
+- **镜像与迁移（`da9bf10 → b3720f1`）**：在独立构建机串行构建并核对传输包 `SHA-256`（`a0417b2284fcb475b5ba852f97c7723149180971396ae26e23b5dced3563193d`）及完整 Image ID，仅替换 `backend` 与 `nginx` 镜像并分步执行 `up -d --no-build --no-deps`。`backend` 启动自动应用迁移 `0005_incremental_submissions.sql` 并进入 `healthy`；`postgres` 未重启，原 `5432:5432` 映射、数据卷、文件卷、`.env` 与 mTLS 证书全部保留；既有 3 条提交记录与 2 个学生容器完好无损。
 - **验收后微调（前端 `d62cd84`）**：人工验收反馈学生端「我的最终成绩」卡片中 `批阅时 X` 冗余，经 `d62cd84` 调整为仅在跨版本取分时显示来源提交（如 `客观 10（来自 #3）`），同步更新 `verify-m3-ui.mjs`（210 项全通过）与[学生指南](guides/student-guide.md)。仅重打并替换 `nginx` 镜像（传输包 `SHA-256`：`678f90117b82192cd4bf45797192dd4d3f2d2f665842f3a03f9e5b8e51119c98`），`backend` 与 `postgres` 未重启。
 
 | 服务 | 线上镜像 | Image ID | 说明 |
@@ -168,6 +168,6 @@
 
 ### 冒烟与人工验收
 
-- **基础冒烟**：`http://10.60.254.44/` 与 `assets/index-CiYf3tGk.js` 返回 HTTP 200；未登录访问 `/api/admin/test-units`、`/api/submissions/my-grades`、`/api/submissions/group` 均返回 HTTP 401；`schema_migrations` 共 5 条（含 `0005`）。
+- **基础冒烟**：中心机 Web 首页与 `assets/index-CiYf3tGk.js` 返回 HTTP 200；未登录访问 `/api/admin/test-units`、`/api/submissions/my-grades`、`/api/submissions/group` 均返回 HTTP 401；`schema_migrations` 共 5 条（含 `0005`）。
 - **人工复核通过**：4 台远程宿主机 mTLS 探活正常；实验管理列表出现「批阅与成绩」入口；实验 #1 导出 15 列 CSV/XLSX 正常、第一组总评仍为 18；在专用测试小组与独立验收实验上按 `V1 批阅 → V2 仅换 CSV（总评自动按最高客观分重算，助教进度显示「仅更新评测材料」）→ V3 基于 V2 仅换 PDF（免重测继承客观分，助教进度显示「有新报告」，批阅页出现「查看新报告」）` 验证通过，桌面端左右分栏布局正常。
-- **清理**：按运维确认，清理了 `njudilabTest` 的历史镜像、传包与构建缓存（`/` 占用 `18G → 12G`），以及中心机的临时镜像包、历史升级与备份目录和旧版平台镜像（仅保留运行中的 `backend:b3720f1`、`nginx:d62cd84`、`postgres:16-alpine`、`alpine:3.20` 及宿主机无关镜像）。
+- **清理**：按运维确认，清理了构建测试机的历史镜像、传包与构建缓存（`/` 占用 `18G → 12G`），以及中心机的临时镜像包、历史升级与备份目录和旧版平台镜像（仅保留运行中的 `backend:b3720f1`、`nginx:d62cd84`、`postgres:16-alpine`、`alpine:3.20` 及宿主机无关镜像）。

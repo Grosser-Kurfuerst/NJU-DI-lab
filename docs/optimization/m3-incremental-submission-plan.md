@@ -533,6 +533,6 @@ go test -count=1 ./...
 npm --prefix web run verify:m3-ui
 npm --prefix web run build
 
-# 3. 测试机（192.168.254.106，4C4G 无 Swap）串行构建部署，避免并行 OOM
+# 3. 低配测试机（4C4G 无 Swap）串行构建部署，避免并行 OOM
 # (cd deploy && docker compose -p deploy build backend && docker compose -p deploy build nginx && docker compose -p deploy up -d --no-build backend nginx && docker compose -p deploy ps)
 ```

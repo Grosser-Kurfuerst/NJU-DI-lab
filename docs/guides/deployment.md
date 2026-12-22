@@ -125,10 +125,10 @@
 
    ```bash
    cd /opt/njudilab/deploy
-   docker compose -p deploy exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
-     SELECT count(*) AS inflight_judge FROM submissions WHERE test_status IN (\x27QUEUED\x27,\x27TESTING\x27);
-     SELECT count(*) AS inflight_env   FROM group_environments WHERE status IN (\x27PROVISIONING\x27,\x27RESETTING\x27);
-   "'
+   docker compose -p deploy exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' <<'SQL'
+   SELECT count(*) AS inflight_judge FROM submissions WHERE test_status IN ('QUEUED', 'TESTING');
+   SELECT count(*) AS inflight_env   FROM group_environments WHERE status IN ('PROVISIONING', 'RESETTING');
+   SQL
    ```
 
    两项均应为 `0`（若仅升级前端 `nginx` 静态资源，可跳过停写后端，仅替换 `nginx`）。
@@ -276,7 +276,7 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1/
 | 检查项 | 要求 |
 | --- | --- |
 | 系统 | 现场既定发行版（BigCloud Euler 21.10）+ Docker ≥24.0.6 + Compose v2，`iptables-legacy` 可用 |
-| 参数 | `CENTER_IP`（中心机内网 IP）、`DATA_SOURCE_IP`（默认 `192.168.0.216`）、`MIRROR_IP`（默认 `210.28.130.3`） |
+| 参数 | `CENTER_IP`（中心机内网 IP）、`DATA_SOURCE_IP`（中心数据源内网 IP）、`MIRROR_IP`（校内镜像源 IP） |
 | 网络 | `lab_net` 网段 `192.168.240.0/22` 且 `enable_icc=false`（容器互 ping 不通） |
 | 端口 | 每组 `base = 20000 + group_no*20`，对外放行 `base+0~19`（锁定槽位 `base+0` SSH、`base+1` ClickHouse HTTP、`base+2` ClickHouse TCP，学生自定义槽位 `base+3~19`），现场总放行段 `20020~25019`（支持最高 250 组，默认 `MAX_MANAGED_GROUP_NO=70`）；外层安全组负责放行，`init_host.sh` 只做 `2376` 白名单与容器子网阻断 |
 | 目录 | `/data/lab_groups`（700）、`/data/public_pkgs`（只读挂载到容器 `/opt/packages`）、`/data/gateway`（网关容器挂载） |

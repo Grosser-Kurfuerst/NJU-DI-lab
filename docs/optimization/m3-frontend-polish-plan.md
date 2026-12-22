@@ -470,6 +470,6 @@ const sourceNote = computed(() => {
 npm --prefix web run verify:m3-ui
 npm --prefix web run build
 
-# 2. 若需同步到测试机验证（192.168.254.106；已有 backend 运行且仅更新前端时，在仓库根目录执行）
+# 2. 若需同步到测试机验证（<TEST_HOST_IP>；已有 backend 运行且仅更新前端时，在仓库根目录执行）
 # (cd deploy && docker compose -p deploy up -d --no-deps --build nginx)
 ```

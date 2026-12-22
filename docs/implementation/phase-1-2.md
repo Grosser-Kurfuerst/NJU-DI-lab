@@ -216,8 +216,8 @@ CREATE INDEX idx_experiments_category_archived ON experiments(archived, category
 | `FILE_STORAGE_DIR` | `/data/files` | 本地文件存储根目录（仅后端容器挂载） |
 | `MAX_PDF_SIZE_MB` | `50` | 实验 PDF 文档上传上限 |
 | `MAX_ATTACHMENT_SIZE_MB` | `200` | 实验附件包上传上限（Nginx `client_max_body_size` 须设为 `210m` 留出 multipart 开销） |
-| `HIVE_ADDR` | `192.168.0.216:10000` | 远程 Hive 探活地址 |
-| `KAFKA_ADDR` | `192.168.0.216:9092` | 远程 Kafka 探活地址 |
+| `HIVE_ADDR` | `<DATA_SOURCE_IP>:10000` | 远程 Hive 探活地址 |
+| `KAFKA_ADDR` | `<DATA_SOURCE_IP>:9092` | 远程 Kafka 探活地址 |
 | `DATASOURCE_PROBE_INTERVAL_SEC` | `30` | 数据源 TCP 探活周期 |
 | `NJU_SSO_ENABLED` | `false` | NJU SSO 开关（M1 暂未实现，若误配为 `true` 启动时直接 fail-fast 报错退出） |
 

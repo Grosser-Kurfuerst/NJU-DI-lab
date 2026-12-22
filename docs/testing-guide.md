@@ -14,7 +14,7 @@
 
 ```text
 ┌────────────────────────────────────┐        ┌──────────────────────────────────────────┐
-│ 本地开发机（编写代码 / 跑 go test）   │        │ 远程测试机（如 njudilabTest, 4C4G / 40G） │
+│ 本地开发机（编写代码 / 跑 go test）   │        │ 远程测试机（如 4C4G / 40G 测试节点）      │
 │ - Go 1.23+ (实测 1.27.3)            │        │ - Debian 13 + Docker 26 + Compose v2     │
 │ - Node 20+ / npm (实测 24)          │        │ - 阶段开发期：只起依赖容器（PG / CK）     │
 │ - 无需本地装 Docker / PostgreSQL    │───LAN──▶│ - 阶段验收期：Compose 一键起 3 个独立容器 │
@@ -167,13 +167,13 @@ M1 测试分为 **开发自测期（M1-1 ~ M1-3）** 与 **全栈及浏览器验
 M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机平台机制验证（M2-1 ~ M2-3）**。
 
 ### 4.1 M2-0：实验室单台真实宿主机参数确认与真机验证
-1. **已落定现场参数**：4 台学生宿主机 `ECS-DI-A~D`（内网 `192.168.0.211~214` / 校园网入口 `10.60.254.{43,39,38,41}`，BigCloud Euler 21.10、16C62G 1TB、Docker 24.0.6、`iptables-legacy`）+ 平台中心机 `10.60.254.44`（16C32G）；外层为 **NAT 模式 A**（安全组放行 `20020~21500` TCP）；容器隔离网段固定为 **`192.168.240.0/22`**（避开校园网 `172.x`、`10.x`）；校内镜像源通过 `ExtraHosts: mirrors.nju.edu.cn:210.28.130.3` 直连；
+1. **已落定现场参数**：4 台学生宿主机 `ECS-DI-A~D`（BigCloud Euler 21.10、16C62G 1TB、Docker 24.0.6、`iptables-legacy`）+ 1 台平台中心机（16C32G，具体内网/校园网 IP 见运维清单）；外层为 **NAT 模式 A**（安全组放行 `20020~25019` TCP）；容器隔离网段固定为 **`192.168.240.0/22`**（避开校园网 `172.x`、`10.x`）；校内镜像源通过 `ExtraHosts: mirrors.nju.edu.cn:<MIRROR_IP>` 直连；
 2. 清理单台真机历史遗留容器后，离线导入 `lab-base:ubuntu2204-v1` 与 `nginx:1.27-alpine`，配置 Docker daemon mTLS `:2376` 并校验服务端证书；
 3. 执行 `deploy/host-init/init_host.sh` 初始化 `lab_net`（`192.168.240.0/22`，`enable_icc=false`）、`current -> releases/v0` 软链与 `iptables-legacy` + `lab-firewall.service` 规则（重启后验证防火墙持久化）；
-4. 实测网关 `v0 → v1` 首次切换与真实 TCP 转发、从学生网络 SSH 长连接登录、容器内通过 `mirrors.nju.edu.cn` 执行 `apt update`、Spark 读 1 张远程 Hive 表（`192.168.0.216:10000`）及启动后的远程 Kafka 消费（`192.168.0.216:9092`），留存记录供其余 3 台宿主机复用。
+4. 实测网关 `v0 → v1` 首次切换与真实 TCP 转发、从学生网络 SSH 长连接登录、容器内通过 `mirrors.nju.edu.cn` 执行 `apt update`、Spark 读 1 张远程 Hive 表（`<DATA_SOURCE_IP>:10000`）及启动后的远程 Kafka 消费（`<DATA_SOURCE_IP>:9092`），留存记录供其余 3 台宿主机复用。
 
 ### 4.2 M2-1 ~ M2-3：测试机机制与故障恢复验证
-*(在 `njudilabTest` 上测试时，将 `lab_hosts` 配额临时调小为 `cpu_limit_cores=1, memory_limit_mb=512`，容器内用轻量 Python/BusyBox HTTP 服务监听 `0.0.0.0:8081` 模拟 Flink UI。)*
+*(在低配测试机上测试时，将 `lab_hosts` 配额临时调小为 `cpu_limit_cores=1, memory_limit_mb=512`，容器内用轻量 Python/BusyBox HTTP 服务监听 `0.0.0.0:8081` 模拟 Flink UI。)*
 
 1. **升级迁移与镜像安全（M2-1）**：
    - 从带真实数据的 `0002` 库升级至 `0003`；
@@ -192,7 +192,7 @@ M2 测试拆为 **单台真实宿主机前置验证（M2-0）** 与 **测试机�
 ## 五、M3（阶段四、五）全流程测试步骤
 
 ### 5.1 启动临时 ClickHouse 测试库（测试机）
-在 `njudilabTest` 启动一个限内存的测试 ClickHouse 容器（例如 `mem_limit: 1536m`，暴露 HTTP `8123` 映射到测试组 `base+1` 或静态端点），按课程实际 MergeTree DDL 建表、灌入含刻意重复/全空/脏数据的教学样本，并创建带最小只读权限的测试账号。
+在测试机启动一个限内存的测试 ClickHouse 容器（例如 `mem_limit: 1536m`，暴露 HTTP `8123` 映射到测试组 `base+1` 或静态端点），按课程实际 MergeTree DDL 建表、灌入含刻意重复/全空/脏数据的教学样本，并创建带最小只读权限的测试账号。
 
 ### 5.2 M3-1 ~ M3-2：预检、双模评测与 10 组并发压测
 1. **迁移与连接预检（M3-1 及 `0005` 升级）**：
